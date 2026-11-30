@@ -60,6 +60,9 @@ non_shipping = [
   '\.claude/',
   '\.cargo/audit\.toml$',
   'crates/[^/]+/(examples|tests|benches)/',
+  # a generator with a human step, built by hand and never by the Dockerfile:
+  # Application Tooling (programme applications/tile-lite-elite/3.1.2)
+  'crates/wordlist-tools/',
   'LICENSE',
   '\.gitignore$',
   '\.markdownlint',
@@ -246,8 +249,10 @@ programme_exact = ["docs/diagrams/roadmap.svg"]  # generated from the roadmap
 programme_prefixes = ["docs/4.1.4-"]
 # Documents outside docs/ that describe the application.
 application_outside_docs = ["README.md"]
-# (The change documents already in a flat folder, which stay, are the programme file's
-# `records.grandfathered_changes`: the programme repository's CI needs them without an application.)
+# (The change documents already in a flat folder, which stay, are listed in the
+# programme profile's *Grandfathered change documents* table (3.1.6), which
+# `board-profile.py grandfathered` reads: the programme repository's CI needs
+# them without an application.)
 # What the markdown linter skips, besides the programme's own folders.
 lint_ignore = ["#target", "#**/node_modules", "#old-crates", "#pipeline.md"]
 
