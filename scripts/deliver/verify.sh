@@ -60,6 +60,8 @@ source "$HERE/scripts/deliver/shipping-paths.sh"
 
 declare -A RESULT DETAIL LABEL
 failures=0
+# Set by `deploys`, read by `gates`.
+REHEARSAL_COMMIT=""
 
 green() { printf '\033[32m%s\033[0m' "$1"; }
 red()   { printf '\033[31m%s\033[0m' "$1"; }
@@ -78,7 +80,8 @@ skip() { RESULT[$1]=skipped; DETAIL[$1]="${3:-}"; printf '  %s %s\n' "$(amber '-
 note() { RESULT[$1]=note;    DETAIL[$1]="${3:-}"; printf '  %s %s\n' "$(amber 'note')" "$2"; }
 
 # ---------------------------------------------------------------------------
-# The checks. Each sets its own verdict; none depends on another having run.
+# The checks. Each sets its own verdict; only `gates` reads what others found,
+# `unreleased`'s count and the commit `deploys` read on rehearsal.
 # ---------------------------------------------------------------------------
 
 LABEL[tree]="Working tree clean"

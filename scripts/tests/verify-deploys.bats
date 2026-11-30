@@ -24,7 +24,7 @@ env="$2"
 [[ "${CURRENT_NONE:-}" != "$env" ]] || { printf 'environment: %s\nstate: %s\ncurrent: none\n' "$env" "${STATE:-none (no turpin deploy yet)}"; exit 0; }
 echo "environment: $env"
 echo "state: ${STATE:-deployed}"
-echo "current: deploy 3 commit abc version 0.10.2 record 0.10.2 smoke passed t"
+echo "current: deploy 3 commit $([[ $env == rehearsal ]] && echo abc || echo def) version 0.10.2 record 0.10.2 smoke passed t"
 echo "image server sha256:aa"
 if [[ "${IMAGE_DIFFERS:-}" == "$env" ]]; then echo "running: DIFFERS from the current digests (sha256:bb)"
 else echo "running: the current digests"; fi
