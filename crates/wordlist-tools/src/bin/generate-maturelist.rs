@@ -1,20 +1,20 @@
-//! Proposes `greylist.txt` — the words no engine will choose.
+//! Proposes `maturelist.txt` — the words no engine will choose.
 //!
 //! ```text
-//! cargo run --release -p wordlist-tools --bin generate-greylist > crates/rules-shared/src/wordlists/greylist.txt
+//! cargo run --release -p wordlist-tools --bin generate-maturelist > crates/rules-shared/src/wordlists/maturelist.txt
 //! ```
 //!
 //! Two sources, unioned:
 //!
 //! 1. **rustrict**, `is(Type::ANY)` — anything it flags at all, at any severity.
-//! 2. **`greylist-stems.txt`**, the curated stems and their exclusions.
+//! 2. **`maturelist-stems.txt`**, the curated stems and their exclusions.
 //!
 //! The stems exist because rustrict's recall gaps are arbitrary: it flags
 //! NEGROES, NEGROID and NEGROIDS but not NEGRO, POOFTER but not POOF, SMUTTY
 //! but not SMUT, and misses MONG entirely. A base word slipping through while
-//! its inflections are caught is exactly what the greylist exists to prevent.
+//! its inflections are caught is exactly what the mature list exists to prevent.
 //!
-//! Erring long is deliberate and close to free — a wrongly greyed word is one
+//! Erring long is deliberate and close to free — a word wrongly put on the mature list is one
 //! the bot declines to play, which nobody can observe, and the cost of the list
 //! no longer scales with its length (see `GreedyEngine::best_move`).
 //!
@@ -28,7 +28,7 @@ use std::collections::BTreeSet;
 
 use rustrict::{CensorStr, Type};
 
-const STEMS: &str = include_str!("../../../rules-shared/src/wordlists/greylist-stems.txt");
+const STEMS: &str = include_str!("../../../rules-shared/src/wordlists/maturelist-stems.txt");
 
 /// The version this list was generated with, recorded in the output header.
 /// Pinned in `Cargo.toml` — a regenerated list that silently differs is worse
@@ -42,7 +42,7 @@ struct Stems {
     exclusions: BTreeSet<String>,
 }
 
-/// `WORD` exact · `PREFIX*` expand · `!WORD` never grey.
+/// `WORD` exact · `PREFIX*` expand · `!WORD` never list.
 fn parse_stems(text: &str) -> Stems {
     let mut stems = Stems::default();
     for line in text.lines() {
@@ -87,11 +87,11 @@ fn main() {
         }
     }
 
-    let mut greylist: BTreeSet<&str> = flagged.union(&from_stems).copied().collect();
-    greylist.retain(|w| !stems.exclusions.contains(*w));
+    let mut maturelist: BTreeSet<&str> = flagged.union(&from_stems).copied().collect();
+    maturelist.retain(|w| !stems.exclusions.contains(*w));
     // A denied word is gone from the dictionaries anyway; listing it here as
     // well would be noise in a file meant to be read.
-    greylist.retain(|w| !rules_shared::wordlists::is_denied(w));
+    maturelist.retain(|w| !rules_shared::wordlists::is_denied(w));
 
     // Checks on the stem file itself, so a typo or a stale exclusion is
     // reported rather than silently doing nothing.
@@ -113,9 +113,9 @@ fn main() {
         from_stems.difference(&flagged).count()
     );
     eprintln!(
-        "GREYLIST           : {} ({:.2}% of the dictionary)",
-        greylist.len(),
-        greylist.len() as f64 * 100.0 / words.len() as f64
+        "MATURELIST         : {} ({:.2}% of the dictionary)",
+        maturelist.len(),
+        maturelist.len() as f64 * 100.0 / words.len() as f64
     );
     if !unknown.is_empty() {
         eprintln!("\nexact stems in no dictionary (typos?): {unknown:?}");
@@ -127,21 +127,21 @@ fn main() {
     println!("# Words a person may still play, and an engine will not choose.");
     println!("#");
     println!("# GENERATED — do not edit by hand. Regenerate with:");
-    println!("#   cargo run --release -p wordlist-tools --bin generate-greylist \\");
-    println!("#     > crates/rules-shared/src/wordlists/greylist.txt");
+    println!("#   cargo run --release -p wordlist-tools --bin generate-maturelist \\");
+    println!("#     > crates/rules-shared/src/wordlists/maturelist.txt");
     println!("#");
     println!("# Sources: rustrict {RUSTRICT_VERSION} `is(Type::ANY)`, plus the curated stems");
-    println!("# in greylist-stems.txt. Edit the stems, not this file.");
+    println!("# in maturelist-stems.txt. Edit the stems, not this file.");
     println!("#");
     println!(
         "# {} words, {:.2}% of the {} in sowpods and enable2k combined.",
-        greylist.len(),
-        greylist.len() as f64 * 100.0 / words.len() as f64,
+        maturelist.len(),
+        maturelist.len() as f64 * 100.0 / words.len() as f64,
         words.len()
     );
     println!("#");
-    println!("# See docs/3.5-word-lists-and-dictionaries.md.");
-    for word in &greylist {
+    println!("# See docs/4.3.5-word-lists-and-dictionaries.md.");
+    for word in &maturelist {
         println!("{word}");
     }
 }

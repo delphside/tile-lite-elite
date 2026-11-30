@@ -1,8 +1,8 @@
-# Stems the greylist generator expands, and the words it must not catch.
+# Stems the mature list generator expands, and the words it must not catch.
 #
 # Nothing here is generated: this file is the judgement, which is why it is
 # committed and reviewed rather than recomputed. See
-# docs/3.5-word-lists-and-dictionaries.md, "Generating the greylist".
+# docs/4.3.5-word-lists-and-dictionaries.md, "Generating the mature list".
 #
 # REVIEWED IN FULL by the owner, 2026-08-12. ESCORT* and DOMINATION* struck as
 # ordinary words; everything else kept, including the contested rows — WELCH*,
@@ -13,21 +13,21 @@
 # safe; removing one lets the bot play those words, so it wants the same look
 # these got.
 #
-# WHY THIS FILE EXISTS. rustrict catches most of what the greylist wants, but
+# WHY THIS FILE EXISTS. rustrict catches most of what the mature list wants, but
 # its recall gaps are arbitrary: it flags NEGROES, NEGROID and NEGROIDS but not
 # NEGRO; POOFTER but not POOF or POOFTAH; POONTANG but not POON; SMUTTY but not
 # SMUT; and misses MONG entirely. A base word slipping through while its
-# inflections are caught is exactly the case the greylist exists to prevent.
+# inflections are caught is exactly the case the mature list exists to prevent.
 #
 # SYNTAX
-#   WORD      grey this word, exactly
-#   PREFIX*   grey every dictionary word starting with PREFIX
-#   !WORD     never grey this word, whatever else matched it
+#   WORD      list this word, exactly
+#   PREFIX*   list every dictionary word starting with PREFIX
+#   !WORD     never list this word, whatever else matched it
 #
-# ERR LONG. A wrongly greyed word is one the bot declines to play, which nobody
-# can observe; a missed one is a bot playing something a child should not read.
-# The two are not comparable, so entries below lean towards greying. Striking an
-# entry is cheap — that is what this draft is for.
+# ERR LONG. A word wrongly put on the mature list is one the bot declines to
+# play, which nobody can observe; a missed one is a bot playing something a
+# child should not read. The two are not comparable, so entries below lean
+# towards listing. Striking an entry is cheap — that is what this draft is for.
 #
 # ENGLISH ONLY. Applies to sowpods and enable2k. German and Spanish are out of
 # scope: neither can be reviewed by somebody who does not speak the language,
@@ -46,7 +46,7 @@ NEGRO*          # 20 words. NEGROES/NEGROID/NEGROIDS were already flagged.
 !NEGRONIS
 
 POOF*           # 7 words. POOFTER/POOFTERS were already flagged.
-POON*           # 8 words, incl. POONCE. POONAC is cattle feed, harmless to grey.
+POON*           # 8 words, incl. POONCE. POONAC is cattle feed, harmless to list.
 LEZ*            # 6 words: LEZ LEZES LEZZ LEZZA LEZZAS LEZZES
 
 WOG*            # WOG WOGGISH WOGS
@@ -103,7 +103,7 @@ NONGS
 # ---------------------------------------------------------------------------
 
 SMUT*           # 16 words. Includes the SMUTCH family (a variant of smudge);
-                # harmless to grey and not worth eight exclusions to save.
+                # harmless to list and not worth eight exclusions to save.
 SNATCH*         # 12 words
 BAREBACK*       # 4 words
 BIMBO*          # 3 words
@@ -116,7 +116,7 @@ SNOWBALLING     # 1 word
 THROATING       # 1 word
 BUSTY
 
-SKEET*          # 4 words. SKEETER is a mosquito — greyed, harmless.
+SKEET*          # 4 words. SKEETER is a mosquito — listed, harmless.
 
 # SCAT* would catch 67 words: SCATTER, SCATHE, SCATHELESS. Exact only.
 SCAT
@@ -156,15 +156,16 @@ TWINKIE*        # 2 words
 
 # ---------------------------------------------------------------------------
 # PLURALS OF WORDS ALREADY HERE. Added 2026-08-29, after the bot played JISMS
-# while JISM was greylisted.
+# while JISM was on the mature list.
 #
 # This is this file's own rule the other way round. The header above says a
 # base word slipping through while its inflections are caught is exactly what
-# the greylist exists to prevent — rustrict flagging NEGROES but not NEGRO.
+# the mature list exists to prevent — rustrict flagging NEGROES but not NEGRO.
 # The reverse hole was never checked for: the base caught, the plural loose.
 #
-# Found by generating plural forms of every greylist entry and keeping those
-# that are in SOWPODS or ENABLE2K and not already greylisted. 93 of them.
+# Found by generating plural forms of every mature list entry and keeping those
+# that are in SOWPODS or ENABLE2K and not already on the mature list. 93 of
+# them.
 #
 # Not done for other inflections. That check returns 371 and is dominated by
 # false derivations — HO/HOIST, SPIC/SPICED, SCAT/SCATTER — because short bases
@@ -212,7 +213,7 @@ WENCHES         # plural of WENCH
 
 # ---------------------------------------------------------------------------
 # THE SAME, WHERE THE BASE ITSELF MAY BE WRONG. Separated so a review of the
-# greylist can find them in one place — see #116.
+# mature list can find them in one place — see #116.
 #
 # Each of these is the plural of an entry that looks like a substring catch
 # rather than a judgement: DEBUGGER for *bugger*, ANNAL for *anal*, BLACKBUTT
@@ -221,11 +222,11 @@ WENCHES         # plural of WENCH
 # would choose deliberately.
 #
 # **They are added anyway**, and the argument is consistency rather than
-# offence: while the base is greylisted, the plural being playable is the list
-# disagreeing with itself. Whether the base belongs at all is a separate
+# offence: while the base is on the mature list, the plural being playable is
+# the list disagreeing with itself. Whether the base belongs at all is a separate
 # question, and it is #116's.
 #
-# The cost of being wrong here is small and one-sided. The greylist removes
+# The cost of being wrong here is small and one-sided. The mature list removes
 # 0.96% of SOWPODS from what an engine will choose, and 0.99% with these — a
 # bot that never plays MOMMIES loses a hundredth of its vocabulary; a bot that
 # plays a slur costs something else entirely.
