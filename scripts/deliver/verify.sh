@@ -330,6 +330,19 @@ check_gates() {
     pass gates "nothing on main ships beyond production, so there is no deploy to judge"
     return
   fi
+  # **Nothing to judge when rehearsal runs a build off main.** A branch under
+  # test, or a tested tip a rebase merge replaced, is not a release candidate:
+  # `release --check` would refuse it at `on-main` whatever else is true, a red
+  # line with nothing wrong. A release is made from the commit rehearsal runs,
+  # on main (programme docs/1.2 *Making a release, then deploying it*), so this
+  # says to deploy main there first, and blocks nothing.
+  # `deploys` runs first and reads the commit.
+  if [[ -n "${REHEARSAL_COMMIT:-}" ]] \
+     && ! git merge-base --is-ancestor "$REHEARSAL_COMMIT" origin/main 2>/dev/null; then
+    note gates "rehearsal runs ${REHEARSAL_COMMIT:0:12}, which is not on origin/main, so there is no release candidate to judge" \
+      "a branch under test, or a tip a rebase merge replaced: deploy main to rehearsal before a release is made"
+    return
+  fi
   local out status=0
   # `turpin release --check` runs the release's gates and changes nothing: the
   # commit, CI, the milestone and the application's release-check hook. Bounded,
@@ -386,6 +399,10 @@ check_deploys() {
     if grep -q '^current: none' <<< "$out"; then
       case "$state" in changing*|failed*) ;; *) waiting="$waiting $env" ;; esac
       continue
+    fi
+    # The commit rehearsal runs, for `gates`, which judges it as a release.
+    if [[ "$env" == rehearsal ]]; then
+      REHEARSAL_COMMIT="$(sed -n 's/^current: deploy [0-9]* commit \([0-9a-f]*\) .*/\1/p' <<< "$out" | head -1)"
     fi
     while IFS= read -r l; do
       [[ -n "$l" ]] || continue

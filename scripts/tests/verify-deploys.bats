@@ -42,6 +42,7 @@ check() {   # FUNCTION
     cd "$BATS_TEST_TMPDIR"
     source <(sed -n "/^$2()/,/^}/p" "$1")
     pass() { echo "PASS $2"; }; fail() { echo "FAIL $2"; echo "$3"; }; skip() { echo "SKIP $2"; }
+    note() { echo "NOTE $2"; echo "$3"; }
     green() { printf %s "$1"; }; red() { printf %s "$1"; }
     QUICK=0
     $2' _ "$VERIFY" "$1"
@@ -140,6 +141,51 @@ check() {   # FUNCTION
   assert_line --regexp '^FAIL '
   assert_output --partial 'the milestone is unconfirmed'
   assert_output --partial 'turpin release --check refused HEAD'
+}
+
+# A repository whose origin/main holds one commit, and a second commit off it.
+main_and_branch() {
+  git -C "$BATS_TEST_TMPDIR" init -q -b main
+  git -C "$BATS_TEST_TMPDIR" -c user.name=t -c user.email=t@t commit -q --allow-empty -m on-main
+  git -C "$BATS_TEST_TMPDIR" update-ref refs/remotes/origin/main HEAD
+  ON_MAIN="$(git -C "$BATS_TEST_TMPDIR" rev-parse HEAD)"
+  git -C "$BATS_TEST_TMPDIR" -c user.name=t -c user.email=t@t commit -q --allow-empty -m off-main
+  OFF_MAIN="$(git -C "$BATS_TEST_TMPDIR" rev-parse HEAD)"
+  git -C "$BATS_TEST_TMPDIR" reset -q --hard "$ON_MAIN"
+}
+
+@test "deploys reads the commit rehearsal runs, for gates" {
+  run bash -c '
+    cd "$BATS_TEST_TMPDIR"
+    source <(sed -n "/^check_deploys()/,/^}/p" "$1")
+    pass() { :; }; fail() { :; }; skip() { :; }
+    check_deploys; echo "commit=$REHEARSAL_COMMIT"' _ "$VERIFY"
+  assert_line 'commit=abc'
+}
+
+@test "gates notes, and does not run the release check, where rehearsal runs a commit off main" {
+  main_and_branch
+  export REHEARSAL_COMMIT="$OFF_MAIN"
+  check check_gates
+  assert_line --regexp '^NOTE rehearsal runs .*not on origin/main'
+  assert_output --partial 'deploy main to rehearsal'
+  refute_line --regexp '^(PASS|FAIL) '
+  assert_equal "$(grep -c '^release --check$' "$CALLS")" 0
+}
+
+@test "gates notes where rehearsal runs a commit this checkout does not have" {
+  main_and_branch
+  export REHEARSAL_COMMIT=cf124130deadbeef
+  check check_gates
+  assert_line --regexp '^NOTE rehearsal runs cf124130dead'
+}
+
+@test "gates still judges a commit on main, and still fails where the check refuses it" {
+  main_and_branch
+  export REHEARSAL_COMMIT="$ON_MAIN" RELEASE_EXIT=1
+  check check_gates
+  assert_line --regexp '^FAIL '
+  assert_equal "$(grep -c '^release --check$' "$CALLS")" 1
 }
 
 @test "gates under --quick says what it skipped, turpin release --check, and not deploy gates" {
