@@ -257,7 +257,7 @@ lint_ignore = ["#target", "#**/node_modules", "#old-crates", "#pipeline.md"]
 [[documents.reference]]
 document = "docs/4.4.1-configuration.md"
 files = ["crates/", "docker-compose.yml", "docker-compose.preview.yml", "Dockerfile", "Caddyfile", "Caddyfile.preview", "Cargo.lock", "rust-toolchain.toml", ".cargo/config.toml", ".dockerignore", ".gitignore", "turpin/hooks/"]
-read = "every `env::var`, `option_env!` and `*_from_env` in `crates/`; `docker-compose.yml`, `docker-compose.preview.yml`, `Dockerfile`, `Caddyfile`, `Caddyfile.preview`, `rust-toolchain.toml`, `.cargo/config.toml`, `.dockerignore`, `.gitignore`, `turpin/hooks/`; `crates/server-game/src/persistence.rs` (`connect`); `crates/server-game/src/app/throttle.rs`; for sqlx defaults, `sqlx-sqlite`'s `src/options/mod.rs` under `~/.cargo/registry/src/` at the version in `Cargo.lock`"
+read = "every `env::var`, `option_env!` and `*_from_env` in `crates/`; `docker-compose.yml`, `docker-compose.preview.yml`, `Dockerfile`, `Caddyfile`, `Caddyfile.preview`, `rust-toolchain.toml`, `.cargo/config.toml`, `.dockerignore`, `.gitignore`, `turpin/hooks/`; `crates/server-game/src/persistence.rs` (`connect`); `crates/server-game/src/app/throttle.rs`; every `const` in `crates/server-game/src/` holding a period, interval, timeout, limit or default (not test modules); for sqlx defaults, `sqlx-sqlite`'s `src/options/mod.rs` under `~/.cargo/registry/src/` at the version in `Cargo.lock`"
 
 [[documents.reference]]
 document = "docs/4.4.2-database-schema.md"
@@ -267,7 +267,7 @@ read = "`crates/server-game/migrations/*.sql`, applied in order to a scratch SQL
 [[documents.reference]]
 document = "docs/4.4.3-api-schema.md"
 files = ["crates/server-game/src/app.rs", "crates/server-game/src/app/", "crates/api/src/lib.rs"]
-read = "the `.route(` calls in `crates/server-game/src/app.rs` and `app/*.rs` (not test modules); each handler's body for how it authenticates; `crates/api/src/lib.rs` for every DTO"
+read = "the `row(` entries of `routes::all` in `crates/server-game/src/app/routes.rs`; each handler's body for how it authenticates; `crates/api/src/lib.rs` for every DTO"
 
 [[documents.reference]]
 document = "docs/4.4.4-snapshot-json-schema.md"
