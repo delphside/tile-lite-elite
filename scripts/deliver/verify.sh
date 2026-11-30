@@ -80,7 +80,7 @@ skip() { RESULT[$1]=skipped; DETAIL[$1]="${3:-}"; printf '  %s %s\n' "$(amber '-
 note() { RESULT[$1]=note;    DETAIL[$1]="${3:-}"; printf '  %s %s\n' "$(amber 'note')" "$2"; }
 
 # ---------------------------------------------------------------------------
-# The checks. Each sets its own verdict; only `gates` reads what others found,
+# The checks. Each sets its own verdict; only `gates` reads what others found:
 # `unreleased`'s count and the commit `deploys` read on rehearsal.
 # ---------------------------------------------------------------------------
 
