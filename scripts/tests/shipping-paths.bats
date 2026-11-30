@@ -257,3 +257,9 @@ profile_edit_range() {   # <sed expression> -> the status of `board-shipping.py 
   assert_line "Dockerfile"
   assert_line "crates/server-game/src/app.rs"
 }
+
+@test "under the real profile, wordlist-tools does not reach the image" {
+  run real_paths crates/wordlist-tools/src/main.rs crates/server-game/src/app.rs
+  assert_success
+  assert_output "crates/server-game/src/app.rs"
+}
