@@ -3,18 +3,15 @@ name = "wordlist-tools"
 version.workspace = true
 edition.workspace = true
 
-# Generators for the word lists that ship. Their output is `include_str!`d into
-# the binary, so a change here changes what production plays with — which is
-# why they are a crate and not examples: `.githooks/pre-commit` excludes
-# `crates/*/examples/` from the rule that an image change takes a branch and a
-# pull request, and that exclusion is only honest if nothing in `examples/`
-# produces something the binary compiles in. Writing a results CSV that is
-# committed is fine, and three benchmarks do it; writing a file that is
-# `include_str!`d is not.
-#
-# A workspace member but not a default member, so `cargo build` at the root
-# does not build it and the Dockerfile's `-p server-game -p admin-cli` never
-# sees it.
+# Generators for the word lists that ship. What they write,
+# `crates/rules-shared/src/wordlists/`, is `include_str!`d into the binary and
+# ships; the crate itself is Application Tooling (programme 3.1.2), and the
+# Dockerfile's `-p server-game -p admin-cli` never builds it. They are a crate
+# and not examples because `.githooks/pre-commit` excludes `crates/*/examples/`
+# from the rule that an image change takes a branch and a pull request, and
+# that exclusion is only honest if nothing in `examples/` produces something
+# the binary compiles in. Writing a results CSV that is committed is fine, and
+# three benchmarks do it; writing a file that is `include_str!`d is not.
 
 [dependencies]
 rules-shared = { path = "../rules-shared" }
