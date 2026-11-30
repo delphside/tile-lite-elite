@@ -15,7 +15,7 @@ edition.workspace = true
 
 [dependencies]
 rules-shared = { path = "../rules-shared" }
-# Classifies a word as offensive/profane/sexual/mean, for generate-greylist
+# Classifies a word as offensive/profane/sexual/mean, for generate-maturelist
 # only. It lived in rules-shared's dev-dependencies, which compiles to wasm and
 # has the tightest reason of any crate here not to carry a classifier it never
 # calls. Pinned because a regenerated list that silently differs is worse than

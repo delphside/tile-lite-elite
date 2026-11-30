@@ -1,15 +1,15 @@
 # Words a person may still play, and an engine will not choose.
 #
 # GENERATED — do not edit by hand. Regenerate with:
-#   cargo run --release -p wordlist-tools --bin generate-greylist \
-#     > crates/rules-shared/src/wordlists/greylist.txt
+#   cargo run --release -p wordlist-tools --bin generate-maturelist \
+#     > crates/rules-shared/src/wordlists/maturelist.txt
 #
 # Sources: rustrict 0.7.38 `is(Type::ANY)`, plus the curated stems
-# in greylist-stems.txt. Edit the stems, not this file.
+# in maturelist-stems.txt. Edit the stems, not this file.
 #
 # 2666 words, 0.99% of the 268214 in sowpods and enable2k combined.
 #
-# See docs/3.5-word-lists-and-dictionaries.md.
+# See docs/4.3.5-word-lists-and-dictionaries.md.
 ABO
 ABORTION
 ABORTIONAL

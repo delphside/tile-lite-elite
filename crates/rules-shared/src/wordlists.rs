@@ -89,7 +89,7 @@ const DENYLIST_FILE: &str = include_str!("wordlists/denylist.txt");
 
 /// Left in the dictionaries, so a person may play them; never chosen by an
 /// engine.
-const GREYLIST_FILE: &str = include_str!("wordlists/greylist.txt");
+const MATURELIST_FILE: &str = include_str!("wordlists/maturelist.txt");
 
 /// One word per line, uppercase; `#` comments and blank lines ignored.
 ///
@@ -110,9 +110,9 @@ pub fn denylist() -> &'static HashSet<String> {
 }
 
 /// The words an engine will not choose.
-pub fn greylist() -> &'static HashSet<String> {
-    static GREYLIST: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
-    GREYLIST.get_or_init(|| parse(GREYLIST_FILE))
+pub fn maturelist() -> &'static HashSet<String> {
+    static MATURELIST: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    MATURELIST.get_or_init(|| parse(MATURELIST_FILE))
 }
 
 /// Both lookups take the word exactly as given, with no allocation.
@@ -157,7 +157,7 @@ pub fn is_denied(word: &str) -> bool {
 /// enumerate them — but this includes them anyway rather than relying on that,
 /// so an engine reading a dictionary from somewhere else still behaves.
 pub fn is_avoided_by_engines(word: &str) -> bool {
-    contains(greylist(), word) || contains(denylist(), word)
+    contains(maturelist(), word) || contains(denylist(), word)
 }
 
 /// Removes the denied words from a word list, keeping everything else exactly
@@ -236,25 +236,25 @@ mod tests {
         assert_eq!(kept, vec!["ASSASSIN", "BASEMENT", "SCUNTHORPE"]);
     }
 
-    /// What actually ships: a populated greylist and an empty denylist.
+    /// What actually ships: a populated mature list and an empty denylist.
     ///
     /// That combination is deliberate rather than half-finished. What an engine
-    /// will never play is the *union* of the two lists, so a full greylist
+    /// will never play is the *union* of the two lists, so a full mature list
     /// alone already stops a bot playing anything offensive; the denylist only
     /// decides what a *person* may play, and taking words away from people is
-    /// the half that needs somebody's judgement. Filling the greylist first is
+    /// the half that needs somebody's judgement. Filling the mature list first is
     /// therefore the whole protection at none of the risk, and this pins it so
-    /// an empty greylist cannot return unnoticed.
+    /// an empty mature list cannot return unnoticed.
     #[test]
-    fn the_greylist_ships_populated_and_the_denylist_empty() {
+    fn the_maturelist_ships_populated_and_the_denylist_empty() {
         assert!(
             denylist().is_empty(),
             "the denylist is still to be curated — see wordlists/README.md"
         );
         assert!(
-            greylist().len() > 2_000,
-            "the greylist is generated and should hold ~2,500 words, found {}",
-            greylist().len()
+            maturelist().len() > 2_000,
+            "the mature list is generated and should hold ~2,500 words, found {}",
+            maturelist().len()
         );
 
         // An empty denylist must be a no-op rather than an accidental filter.
@@ -268,10 +268,10 @@ mod tests {
     /// MONGOOSE, `SCAT*` catching SCATTER, `GYP*` catching GYPSUM, `ABO*`
     /// catching ABOARD. Each is an ordinary word, and each was a real candidate
     /// during drafting — the exclusions and exact-match entries in
-    /// `greylist-stems.txt` exist because of them. If somebody later loosens a
+    /// `maturelist-stems.txt` exist because of them. If somebody later loosens a
     /// stem, this says so.
     ///
-    /// The words below are only ever *greyed*, never denied, so being wrong
+    /// The words below are only ever *listed*, never denied, so being wrong
     /// here costs the bot some vocabulary rather than costing a person a move.
     /// It is still worth holding: a bot that will not play BUTTERFLY is a bug.
     #[test]
@@ -298,8 +298,8 @@ mod tests {
             "CLASSROOM",
         ] {
             assert!(
-                !greylist().contains(innocent),
-                "{innocent} is an ordinary word — a stem in greylist-stems.txt has gone too wide"
+                !maturelist().contains(innocent),
+                "{innocent} is an ordinary word — a stem in maturelist-stems.txt has gone too wide"
             );
         }
     }
@@ -309,16 +309,16 @@ mod tests {
     ///
     /// rustrict flags NEGROES, NEGROID and NEGROIDS but not NEGRO; POOFTER but
     /// not POOF; SMUTTY but not SMUT; and misses MONG entirely. A bot playing
-    /// one of these in front of a child is the failure the greylist is for, so
+    /// one of these in front of a child is the failure the mature list is for, so
     /// the gap being closed is worth asserting rather than assuming.
     #[test]
-    fn the_base_words_rustrict_misses_are_greylisted() {
+    fn the_base_words_rustrict_misses_are_on_the_maturelist() {
         for missed in [
             "NEGRO", "MONG", "POOF", "POON", "SMUT", "ABO", "WOG", "DAGO", "LEZ",
         ] {
             assert!(
-                greylist().contains(missed),
-                "{missed} is not greylisted — regenerate with wordlist-tools generate-greylist"
+                maturelist().contains(missed),
+                "{missed} is not on the mature list — regenerate with wordlist-tools generate-maturelist"
             );
         }
     }
@@ -341,18 +341,18 @@ mod tests {
         assert!(!super::contains(&empty, "HONKY"));
     }
 
-    /// Engines avoid both lists, not only the grey one.
+    /// Engines avoid both lists, not only the mature one.
     #[test]
     fn engines_avoid_denied_words_too() {
-        let grey = parse("DAMN");
+        let mature = parse("DAMN");
         let denied = parse("HONKY");
         // Mirrors `is_avoided_by_engines` without depending on the committed
         // files being non-empty.
         let avoided = |word: &str| {
             let w = word.to_uppercase();
-            grey.contains(&w) || denied.contains(&w)
+            mature.contains(&w) || denied.contains(&w)
         };
-        assert!(avoided("damn"), "the grey list");
+        assert!(avoided("damn"), "the mature list");
         assert!(avoided("HONKY"), "and the denied one, belt and braces");
         assert!(!avoided("BASEMENT"));
     }

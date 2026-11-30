@@ -97,21 +97,21 @@ means upstream moved.
   origin. Replacing the list with one of known origin remains an open
   question; the edition is known, so a replacement can be compared against it.
 
-## Greylist generation
+## Mature list generation
 
-`crates/rules-shared/src/wordlists/greylist.txt` is generated, not written. It
+`crates/rules-shared/src/wordlists/maturelist.txt` is generated, not written. It
 is the list of words no engine will choose. Every dictionary stays as
 *Word lists* gives it, so a person may play any word in it.
 
 - **Tool:** [`rustrict`](https://github.com/finnbear/rustrict) **0.7.38**,
   pinned exactly in `crates/wordlist-tools/Cargo.toml`
 - **Licence:** MIT OR Apache-2.0
-- **Used as:** a dependency of `wordlist-tools`, for `generate-greylist` only.
+- **Used as:** a dependency of `wordlist-tools`, for `generate-maturelist` only.
   It is absent from the server, the desktop client and the wasm client: the
   generated list is committed as plain text and that is what ships.
 - **Predicate:** `is(Type::ANY)` — anything it flags, at any severity — over
   `sowpods.txt` and `enable2k.txt` combined, plus the curated stems in
-  `greylist-stems.txt`. 2,666 words, 0.99% of the 268,214 in those two lists.
+  `maturelist-stems.txt`. 2,666 words, 0.99% of the 268,214 in those two lists.
 
 The version is pinned because the output is committed: a regenerated list that
 silently differed would be indistinguishable from an edited one. Changing the
@@ -119,7 +119,7 @@ version follows
 [4.3.5](docs/4.3.5-word-lists-and-dictionaries.md#changing-the-rustrict-version),
 which records the new version and count here.
 
-The stems in `greylist-stems.txt` are the project's own judgement, drafted
+The stems in `maturelist-stems.txt` are the project's own judgement, drafted
 against measured recall gaps in the tool (it flags `NEGROES` but not `NEGRO`),
 except one section. That section, "Sexual and vulgar base words rustrict
 misses", is taken from the `en` list of LDNOOBW (List of Dirty, Naughty,
@@ -138,7 +138,7 @@ for why the denylist is empty.
   the `LICENSE` file in that repository, read 2026-11-11. The attribution is
   this entry.
 - **Modified:** yes. A selection of its entries, those playable on a board, is
-  written as stems into `greylist-stems.txt`, which the generator expands to
+  written as stems into `maturelist-stems.txt`, which the generator expands to
   dictionary words.
 
 ## Rules and board

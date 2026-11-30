@@ -6,18 +6,18 @@ and slurs from the dictionaries.
 | File | Contains | A player may play it | An engine may choose it |
 | --- | --- | --- | --- |
 | [`denylist.txt`](denylist.txt) | slurs and hate speech only | no: removed from the dictionaries, so it is not a valid word | no: no engine can enumerate it |
-| [`greylist.txt`](greylist.txt) | what `rustrict` flags as `Type::ANY` (`PROFANE`, `OFFENSIVE`, `SEXUAL`, `MEAN`, `EVASIVE` and `SPAM`), adjusted by `greylist-stems.txt` ([how it is generated](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-greylist)) | yes: the dictionaries are unchanged | no |
-| [`greylist-stems.txt`](greylist-stems.txt) | the stems and exclusions the generator reads, which make `greylist.txt` reproducible | yes | no for a stem, yes for an exclusion (`!WORD`), once regenerated into `greylist.txt` |
+| [`maturelist.txt`](maturelist.txt) | what `rustrict` flags as `Type::ANY` (`PROFANE`, `OFFENSIVE`, `SEXUAL`, `MEAN`, `EVASIVE` and `SPAM`), adjusted by `maturelist-stems.txt` ([how it is generated](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-mature-list)) | yes: the dictionaries are unchanged | no |
+| [`maturelist-stems.txt`](maturelist-stems.txt) | the stems and exclusions the generator reads, which make `maturelist.txt` reproducible | yes | no for a stem, yes for an exclusion (`!WORD`), once regenerated into `maturelist.txt` |
 
 `is_avoided_by_engines` (`crates/rules-shared/src/wordlists.rs`) consults
-`denylist.txt` and `greylist.txt`. The bundled dictionaries contain slurs:
+`denylist.txt` and `maturelist.txt`. The bundled dictionaries contain slurs:
 `HONKY` and `WOP` are both in `sowpods.txt`, which predates *the slur
 removals* made by the North American Scrabble Players Association (NASPA) in 2020
 and by Collins Scrabble Words from its 2021 edition.
-The greylist holds `HONKY`; `WOP` is on neither list.
+The mature list holds `HONKY`; `WOP` is on neither list.
 
 [4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md)
-owns how the greylist is generated, how the denylist is curated and the
+owns how the mature list is generated, how the denylist is curated and the
 runbooks for changing them.
 
 **Who plays a rude word decides whether it is allowed.** A player who plays a
@@ -32,15 +32,15 @@ narrow line is the one the slur removals drew.
 
 ## Format
 
-`denylist.txt` and `greylist.txt` are read the same way:
+`denylist.txt` and `maturelist.txt` are read the same way:
 
 - one word per line, upper or lower case;
 - blank lines, and lines starting with `#`, are ignored;
 - each entry is trimmed and uppercased;
 - a lookup is exact: callers pass the uppercase words the board forms.
 
-`greylist-stems.txt` has its own syntax, which
-[4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-greylist)
+`maturelist-stems.txt` has its own syntax, which
+[4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-mature-list)
 gives.
 
 **A word is matched whole, never as a substring.** A substring match removes
@@ -66,7 +66,7 @@ again 2026-10-20):
 | `Type::OFFENSIVE \| Type::SEVERE` | flags 938 words, including `HOLOCAUST`, `SLAVERY`, `JEW`, `ANTIRACIST`, `AUTISTIC`, `NIGGARDLY` and `QUEER` |
 | `is(Type::OFFENSIVE) && is(Type::SEVERE)`: offensive at any level, and severe in any category | 185 words, including `NIGGLE`, `NIGER`, `NIQAB`, `HOAR`, `FAGOTTO` and `TAONGA` |
 
-Why these results confine `rustrict` to the greylist is in
+Why these results confine `rustrict` to the mature list is in
 [4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md#design-notes-on-the-word-lists).
 
 ## Rejecting a denied word as not a word

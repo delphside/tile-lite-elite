@@ -63,7 +63,7 @@ pub struct EngineDiagnostics {
 ///
 /// The list is handed in rather than read here so a test can state the case it
 /// means — which word is declined and which is played — instead of depending on
-/// whichever words the generated greylist happens to hold this month.
+/// whichever words the generated mature list happens to hold this month.
 fn move_is_avoided_by(
     validated: &rules_shared::model::ValidatedMove,
     avoid: &dyn Fn(&str) -> bool,
@@ -137,7 +137,7 @@ impl GreedyEngine {
     /// The list is handed in rather than read here for the same reason
     /// `move_is_avoided_by` takes one: the selection rule below is worth testing
     /// against a list a test controls, rather than against whichever words the
-    /// generated greylist happens to hold.
+    /// generated mature list happens to hold.
     fn best_move(
         request: &EngineRequest<'_>,
         avoid: &dyn Fn(&str) -> bool,
@@ -159,10 +159,10 @@ impl GreedyEngine {
                 let score = validated.score.total;
                 match &best {
                     Some((_, best_score)) if *best_score >= score => {}
-                    // An engine does not play a greylisted word, however well
+                    // An engine does not play a word on the mature list, however well
                     // it scores. A person choosing a rude word is expressing
                     // themselves; a machine doing it reads as the game
-                    // insulting you — which is why the greylist has the engine
+                    // insulting you — which is why the mature list has the engine
                     // as its subject and leaves the dictionary alone.
                     //
                     // Every word the placement forms is checked, not just the
@@ -278,15 +278,15 @@ mod tests {
         );
     }
 
-    /// The engine still plays against the real, populated greylist.
+    /// The engine still plays against the real, populated mature list.
     ///
     /// Worth pinning because the failure mode of a list this size is not a
-    /// wrong move, it is *no* move — a greylist wide enough to eliminate every
+    /// wrong move, it is *no* move — a mature list wide enough to eliminate every
     /// candidate would show up as a bot that passes, which reads as the engine
     /// being broken rather than as the list being too long. This goes through
     /// the shipped list rather than an injected one for exactly that reason.
     #[test]
-    fn the_engine_still_plays_against_the_real_greylist() {
+    fn the_engine_still_plays_against_the_real_maturelist() {
         let rules = VariantRules::official();
         let state = GameState::new(&rules, &*SOWPODS);
         let engine = GreedyEngine::new();
@@ -303,11 +303,11 @@ mod tests {
         });
         assert!(
             matches!(response.action, EngineAction::Place(_)),
-            "the greylist must not leave the engine with nothing to play"
+            "the mature list must not leave the engine with nothing to play"
         );
     }
 
-    /// The end-to-end case: the highest-scoring play is greylisted, so the
+    /// The end-to-end case: the highest-scoring play is on the mature list, so the
     /// engine takes the next best instead of playing it or giving up.
     ///
     /// Written against an injected list, which is what `best_move` takes one
@@ -370,8 +370,8 @@ mod tests {
         );
     }
 
-    /// The case the whole mechanism exists for, against the **real** greylist:
-    /// a position where the highest-scoring move forms a greylisted word, and
+    /// The case the whole mechanism exists for, against the **real** mature list:
+    /// a position where the highest-scoring move forms a word on the mature list, and
     /// the engine takes the lesser one instead.
     ///
     /// Every other test here injects its own predicate, which means none of
@@ -384,16 +384,16 @@ mod tests {
     /// list can.
     ///
     /// An empty board and a rack of Z, E, X, which the dictionary allows
-    /// exactly two words from: ZEX at 38, which is greylisted, and EX at 18,
+    /// exactly two words from: ZEX at 38, which is on the mature list, and EX at 18,
     /// which is not. Two options rather than many, so the assertion is "it
     /// played the other one" rather than "it played something else".
     ///
     /// The control matters as much as the result. Without asserting that the
     /// unrestrained engine really does prefer ZEX, this test would still pass
-    /// if the position stopped being one where a greylisted word wins — and
+    /// if the position stopped being one where a word on the mature list wins — and
     /// would then be proving nothing while looking green.
     #[test]
-    fn the_bot_declines_a_greylisted_word_that_would_have_won() {
+    fn the_bot_declines_a_word_on_the_maturelist_that_would_have_won() {
         use rules_shared::{MoveCandidate, RulesEngine};
 
         let rules = VariantRules::official();
@@ -421,13 +421,13 @@ mod tests {
                 .main_word
         };
 
-        // Control: unrestrained, the best move forms a greylisted word.
+        // Control: unrestrained, the best move forms a word on the mature list.
         let (unrestrained, _) = GreedyEngine::best_move(&request(), &|_| false);
         let (best, best_score) = unrestrained.expect("ZEX is playable on an empty board");
         let best_word = word_of(&best);
         assert!(
             rules_shared::wordlists::is_avoided_by_engines(&best_word),
-            "control failed: the top move here is {best_word}, which is not greylisted, \
+            "control failed: the top move here is {best_word}, which is not on the mature list, \
              so this position no longer tests anything"
         );
 
@@ -443,7 +443,7 @@ mod tests {
 
         assert!(
             !rules_shared::wordlists::is_avoided_by_engines(&played_word),
-            "the engine played {played_word}, which is greylisted"
+            "the engine played {played_word}, which is on the mature list"
         );
         assert!(
             response.diagnostics.chosen_score.unwrap() < best_score,
