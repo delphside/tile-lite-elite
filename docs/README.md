@@ -100,6 +100,8 @@ programme-wide numbering
   restoring
 - [4.3.10 Benchmarking](4.3.10-benchmarking.md) — measuring the engine's
   performance, and reading a run
+- [4.3.11 Benchmark run](4.3.11-benchmark-run.md) — the runbook for the
+  `benchmark-run` activity on rehearsal and production
 
 ## 4.4 Reference
 
