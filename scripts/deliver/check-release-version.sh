@@ -129,7 +129,7 @@ if ! command -v gh > /dev/null 2>&1; then
   could_not_read "gh not available"
 fi
 
-# Milestones are named for the version they ship. `|| true` so an API failure,
+# Milestones are named for the version they ship. `|| ISSUES_RC=$?` so an API failure,
 # an expired token or no network does not abort here under `set -e`: the failure
 # is caught below, where it is a skip by default and exit 2 under
 # CHECK_RELEASE_STRICT=1 (`could_not_read`). The check exists to catch a
@@ -158,7 +158,8 @@ fi
 # `subIssues.totalCount` is how the board tooling tells one (`board/sources.py`
 # reads the same field).
 NWO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
-[[ -n "$NWO" || -z "$STRICT" ]] || could_not_read "gh could not name the repository"
+# An empty name would send an unscoped search, so it is a failed read too.
+[[ -n "$NWO" ]] || could_not_read "gh could not name the repository"
 ISSUES_RC=0
 ISSUES="$(gh api graphql -f query="{
   search(query: \"repo:$NWO is:issue milestone:\\\"$VERSION\\\"\", type: ISSUE, first: 100) {
@@ -175,7 +176,11 @@ ISSUES="$(gh api graphql -f query="{
 # A failed read is never a judgement (#640): with a GraphQL error, gh exits
 # non-zero and prints the whole response on stdout, which would otherwise be
 # read as the list of functional issues. It skips, or under strict exits 2.
-[[ "$ISSUES_RC" == 0 ]] || could_not_read "GitHub's answer for milestone $VERSION was an error"
+if [[ "$ISSUES_RC" != 0 ]]; then
+  # Name the error where the body gh printed carries one (errors[].message).
+  WHY="$(jq -r '[.errors[]?.message] | join("; ")' <<<"$ISSUES" 2>/dev/null || true)"
+  could_not_read "GitHub's answer for milestone $VERSION was an error${WHY:+ ($WHY)}"
+fi
 
 if [[ -z "$ISSUES" ]]; then
   echo "check-release-version: nothing functional in milestone $VERSION — a patch release is right"
