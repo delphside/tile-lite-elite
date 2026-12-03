@@ -259,8 +259,8 @@ profile_edit_range() {   # <sed expression> -> the status of `board-shipping.py 
 }
 
 @test "under the real profile, wordlist-tools does not reach the image" {
-  run real_paths crates/wordlist-tools/src/bin/generate-greylist.rs \
-    crates/rules-shared/src/wordlists/greylist.txt
+  run real_paths crates/wordlist-tools/src/bin/generate-maturelist.rs \
+    crates/rules-shared/src/wordlists/maturelist.txt
   assert_success
-  assert_output "crates/rules-shared/src/wordlists/greylist.txt"
+  assert_output "crates/rules-shared/src/wordlists/maturelist.txt"
 }
