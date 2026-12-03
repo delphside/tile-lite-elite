@@ -213,6 +213,7 @@ STUB
 #!/usr/bin/env bash
 case "$*" in
   *"repo view"*) printf '%s\n' "delphside/tile-lite-elite" ;;
+  # gh skips --jq on an error and prints the raw body, so the stub does too.
   *) printf '%s\n' '{"data":{"search":{"nodes":[]}},"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by personal access token"}]}'; exit 1 ;;
 esac
 STUB
@@ -221,6 +222,7 @@ STUB
   assert_success
   assert_output --partial "skipping"
   refute_output --partial "carries functional change"
+  assert_output --partial "Resource not accessible by personal access token"
   CHECK_RELEASE_STRICT=1 isolated 0.4.26 0.4.25
   assert_equal "$status" 2
   assert_output --partial "was an error"
@@ -239,7 +241,7 @@ STUB
   chmod +x "$BIN/gh"
   isolated 0.4.26 0.4.25
   assert_success
-  assert_output --partial "a patch release is right"
+  assert_output --partial "could not name the repository — skipping"
   CHECK_RELEASE_STRICT=1 isolated 0.4.26 0.4.25
   assert_equal "$status" 2
   assert_output --partial "could not name the repository"
