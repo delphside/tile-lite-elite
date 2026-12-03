@@ -66,7 +66,8 @@ Exits 1 (wrong) only when:
         milestone carries functional change: ..."
 
 Exits 2 (could not judge) when:
-  - CHECK_RELEASE_STRICT=1 and gh is missing or GitHub's answer is an error
+  - CHECK_RELEASE_STRICT=1 and gh is missing, cannot name the repository, or
+    GitHub's answer is an error
   - no version is given
   - <version> is not an X.Y.Z version
     -> "error: 'X' is not an X.Y.Z version"
