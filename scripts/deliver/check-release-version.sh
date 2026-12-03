@@ -172,7 +172,10 @@ ISSUES="$(gh api graphql -f query="{
           | select([.issueFieldValues.nodes[]? | select(.field.name == \"Type of change\") | .value]
                    | any($FUNCTIONAL))
           | \"#\(.number) \(.title)\"] | .[]" 2>/dev/null)" || ISSUES_RC=$?
-[[ "$ISSUES_RC" == 0 || -z "$STRICT" ]] || could_not_read "GitHub's answer for milestone $VERSION was an error"
+# A failed read is never a judgement (#640): with a GraphQL error, gh exits
+# non-zero and prints the whole response on stdout, which would otherwise be
+# read as the list of functional issues. It skips, or under strict exits 2.
+[[ "$ISSUES_RC" == 0 ]] || could_not_read "GitHub's answer for milestone $VERSION was an error"
 
 if [[ -z "$ISSUES" ]]; then
   echo "check-release-version: nothing functional in milestone $VERSION — a patch release is right"

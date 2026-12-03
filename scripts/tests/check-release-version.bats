@@ -199,7 +199,28 @@ STUB
   chmod +x "$BIN/gh"
   isolated 0.4.26 0.4.25
   assert_success
-  assert_output --partial "a patch release is right"
+  assert_output --partial "was an error — skipping"
+  CHECK_RELEASE_STRICT=1 isolated 0.4.26 0.4.25
+  assert_equal "$status" 2
+  assert_output --partial "was an error"
+}
+
+# #640: with a GraphQL error, gh exits non-zero and prints the whole response
+# on stdout. Read as the list of functional issues, that refused a release
+# whose milestone held none: a fault in reading reported as a judgement.
+@test "a GraphQL error printed on stdout is a skip, never a refusal, and exit 2 under strict" {
+  cat > "$BIN/gh" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"repo view"*) printf '%s\n' "delphside/tile-lite-elite" ;;
+  *) printf '%s\n' '{"data":{"search":{"nodes":[]}},"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by personal access token"}]}'; exit 1 ;;
+esac
+STUB
+  chmod +x "$BIN/gh"
+  isolated 0.4.26 0.4.25
+  assert_success
+  assert_output --partial "skipping"
+  refute_output --partial "carries functional change"
   CHECK_RELEASE_STRICT=1 isolated 0.4.26 0.4.25
   assert_equal "$status" 2
   assert_output --partial "was an error"
