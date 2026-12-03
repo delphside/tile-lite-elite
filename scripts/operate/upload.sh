@@ -1,6 +1,5 @@
-# Sourced by backup-to-oci.sh and check-log-hygiene-nightly.sh: the one place
-# that decides where an object goes. Installed beside them in
-# /opt/tile-lite-elite/.
+# Sourced by backup-to-oci.sh: the one place that decides where an object
+# goes. Installed beside it in /opt/tile-lite-elite/.
 #
 # `TLE_UPLOAD`, read from the environment's Turpin `.env`, chooses the adapter:
 #   par         HTTP PUT through the write-only PAR (production)

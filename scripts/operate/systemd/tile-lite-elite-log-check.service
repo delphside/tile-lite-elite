@@ -8,8 +8,8 @@
 #
 # **Four files travel together** into /opt/tile-lite-elite/, because the
 # validator is useless without the schema and the schema is a repository
-# document: check-log-hygiene-nightly.sh, check-log-hygiene.py, upload.sh (shared
-# with the backup), and
+# document: check-log-hygiene-nightly.sh, check-log-hygiene.py, post-metric.sh
+# (shared with the backup and the disk and scheduler jobs), and
 # docs/4.4.7-log-events.md. There is no checkout on this host, so they are the
 # image's payload: Turpin installs them as host files (`[[turpin.host_files]]`
 # in app-profile.toml) at each deploy, and a change to one ships in the image.

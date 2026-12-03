@@ -15,7 +15,8 @@ setup() {
      "$BATS_TEST_DIRNAME/../../docs/4.4.7-log-events.md" "$D/ops/"
   printf '#!/usr/bin/env bash\necho "$*" >> "%s/posts"\nexit "${POST_EXIT:-0}"\n' "$D" > "$D/ops/post-metric.sh"
   printf '#!/usr/bin/env bash\ncat "%s/journal"\n' "$D" > "$D/bin/journalctl"
-  chmod +x "$D/ops/post-metric.sh" "$D/bin/journalctl"
+  printf '#!/usr/bin/env bash\necho "flock $*" >> "%s/locks"\n' "$D" > "$D/bin/flock"
+  chmod +x "$D/ops/post-metric.sh" "$D/bin/journalctl" "$D/bin/flock"
   export EXCEPTIONS="$D/exceptions.log"
   export HOME="$D"
 }
@@ -40,8 +41,15 @@ nightly() { run env PATH="$D/bin:$PATH" bash "$D/ops/check-log-hygiene-nightly.s
   assert_output 1
 }
 
-@test "a clean run whose post fails fails" {
+@test "a clean run whose post fails exits with the post's own status" {
   : > "$D/journal"
-  POST_EXIT=1 nightly
-  assert_failure
+  POST_EXIT=75 nightly
+  assert_equal "$status" 75
+}
+
+@test "it takes no lock: it only reads the journal" {
+  : > "$D/journal"
+  nightly
+  assert_success
+  assert [ ! -e "$D/locks" ]
 }
