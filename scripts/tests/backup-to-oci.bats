@@ -106,11 +106,12 @@ backup() {  # [PAR_URL]
 # reading the body from stdin, so curl sent `Transfer-Encoding: chunked` and
 # OCI Object Storage answered 501 Not Implemented (measured on the production
 # host: stdin 501, the same bytes from a file 200). The alarms watch marker
-# objects for absence of success, so none could ever have been satisfied. What
-# can be checked is the flag, in every script that uploads.
+# objects for absence of success, so none could ever have been satisfied. The
+# markers are gone, but the database copy is still uploaded. What can be
+# checked is the flag, in every script that uploads.
 @test "no script uploads a marker from stdin" {
   local f
-  for f in backup-to-oci.sh restore-backup.sh check-log-hygiene-nightly.sh upload.sh; do
+  for f in backup-to-oci.sh restore-backup.sh upload.sh; do
     [[ -e "$BATS_TEST_DIRNAME/../operate/$f" ]] || fail "$f is not where this test looks"
     # Uncommented occurrences only: the explanatory comments quote the flag.
     run bash -c "grep -vE '^[[:space:]]*#' '$BATS_TEST_DIRNAME/../operate/$f' | grep -c -- '-T -'"

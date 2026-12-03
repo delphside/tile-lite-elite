@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 
-# upload.sh, the one upload function the backup and the log check share. The
+# upload.sh, the one upload function, which the backup sources. The
 # adapter is chosen by TLE_UPLOAD in the one Turpin .env. Only the HTTP PUT
 # through the PAR goes untested before production, and curl is a stub here.
 
