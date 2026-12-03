@@ -28,7 +28,7 @@ with five from other frameworks that C4 lacks:
 | Component | C4 | what is inside one container | [4.2.0](../4.2.0-design-map.md) |
 | Code | C4 | inside one component: the modules and functions that own its logic | none yet |
 | Deployment | C4 | which containers run on which infrastructure, per environment (physical) | [4.1.1](../4.1.1-architecture.md) |
-| Dynamic | C4 | how elements interact over time: a sequence or a collaboration | [4.1.2](../4.1.2-components-and-interactions.md), [4.4.3](../4.4.3-api-schema.md#sequence-diagrams-every-endpoint-with-context)'s sequence diagrams |
+| Dynamic | C4 | how elements interact over time: a sequence or a collaboration | [4.1.2](../4.1.2-components-and-interactions.md), [4.3.4](../4.3.4-production-environment.md#monitoring-and-alerting)'s alert flow, [4.4.3](../4.4.3-api-schema.md#sequence-diagrams-every-endpoint-with-context)'s sequence diagrams |
 | Concurrency | Rozanski and Woods | what can run at the same time and how it is bounded: the semaphores, the sweeps, the scheduler | none yet |
 | Information | Rozanski and Woods | the data: what is stored, its shape and who owns it, and how it flows | [4.4.2](../4.4.2-database-schema.md)'s entity-relationship diagram, [4.4.4](../4.4.4-snapshot-json-schema.md)'s class diagram, [4.3.5](../4.3.5-word-lists-and-dictionaries.md#from-upstream-to-dictionary)'s data flow diagram |
 | State machine | UML | the lifecycle of one thing: its states and the transitions between them | none yet |
