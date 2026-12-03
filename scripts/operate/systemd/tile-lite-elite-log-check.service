@@ -1,9 +1,9 @@
 # The nightly log hygiene check (#174). Reads the day's journal, validates it
-# against docs/4.4.7's schema, writes exceptions to its own log, and refreshes a
-# marker object only on a clean run. It runs on rehearsal and production; it
-# does not take the deploy lock, since it only reads the journal.
+# against docs/4.4.7's schema, writes exceptions to its own log, and posts a
+# `JobSucceeded` metric only on a clean run. It runs on rehearsal and
+# production; it does not take the deploy lock, since it only reads the journal.
 #
-# Reads and writes nothing else (bar TLE_UPLOAD from the .env) — no accounts, no email, no driving of flows.
+# Reads and writes nothing else — no accounts, no email, no driving of flows.
 # The rare events are covered in CI, by the regression suite.
 #
 # **Four files travel together** into /opt/tile-lite-elite/, because the

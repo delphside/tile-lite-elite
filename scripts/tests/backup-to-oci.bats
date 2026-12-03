@@ -8,16 +8,23 @@
 #
 # HOME is a scratch directory, so no real credential can be found; curl is a
 # stub, so nothing reaches a bucket either way. The upload function itself is
-# tested in upload.bats.
+# tested in upload.bats. post-metric.sh is a stub beside a copy of the script
+# (which finds it, and upload.sh, by its own directory) that records its
+# arguments: the metric is on the success path only, so a failing run must leave
+# the record empty (#224 R1).
 
 setup() {
   bats_load_library bats-support
   bats_load_library bats-assert
-  SCRIPT="$BATS_TEST_DIRNAME/../operate/backup-to-oci.sh"
   D="$BATS_TEST_TMPDIR"
-  mkdir -p "$D/bin" "$D/turpin/rehearsal"
+  mkdir -p "$D/bin" "$D/ops" "$D/turpin/rehearsal"
   printf 'OTHER=secret\nTLE_UPLOAD=par\n' > "$D/turpin/rehearsal/.env"
   export CALLS="$D/calls"; : > "$CALLS"
+  SCRIPT="$D/ops/backup-to-oci.sh"
+  cp "$BATS_TEST_DIRNAME/../operate/backup-to-oci.sh" \
+     "$BATS_TEST_DIRNAME/../operate/upload.sh" "$D/ops/"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/posts"\nexit "${POST_EXIT:-0}"\n' "$D" > "$D/ops/post-metric.sh"
+  chmod +x "$D/ops/post-metric.sh"
   # docker: `ps` answers with $PS_OUT (one container by default), `cp`
   # produces a file, anything else succeeds. Every call is recorded.
   cat > "$D/bin/docker" <<'STUB'
@@ -30,9 +37,10 @@ STUB
   chmod +x "$D/bin/docker"
 }
 
-tools() {   # <integrity> <upload-exit> <marker-exit>
+tools() {   # <integrity> <upload-exit> <post-exit>
   printf '#!/usr/bin/env bash\necho "%s"\n' "$1" > "$D/bin/sqlite3"
-  printf '#!/usr/bin/env bash\nif [[ "$*" == *marker-backup-ok* ]]; then exit %s; fi\nexit %s\n' "$3" "$2" > "$D/bin/curl"
+  printf '#!/usr/bin/env bash\nexit %s\n' "$2" > "$D/bin/curl"
+  export POST_EXIT="$3"
   chmod +x "$D/bin/sqlite3" "$D/bin/curl"
 }
 
@@ -42,11 +50,12 @@ backup() {  # [PAR_URL]
     TLE_TURPIN_ROOT="$D/turpin" TLE_LOCK_WAIT=1 bash "$SCRIPT"
 }
 
-@test "a good backup uploads and marks" {
+@test "a good backup uploads and posts JobSucceeded job=backup once" {
   tools ok 0 0
   backup "https://example.invalid/p/x/o/"
   assert_success
   assert_output --partial uploaded
+  assert_equal "$(cat "$D/posts")" "JobSucceeded 1 job=backup"
 }
 
 @test "a corrupt copy is never uploaded" {
@@ -54,6 +63,7 @@ backup() {  # [PAR_URL]
   backup "https://example.invalid/p/x/o/"
   assert_equal "$status" 1
   assert_output --partial "integrity check failed"
+  assert [ ! -e "$D/posts" ]
 }
 
 @test "a failed upload is an error" {
@@ -61,13 +71,24 @@ backup() {  # [PAR_URL]
   backup "https://example.invalid/p/x/o/"
   assert_equal "$status" 1
   assert_output --partial "upload failed"
+  assert [ ! -e "$D/posts" ]
 }
 
-@test "a failed marker warns but does not fail" {
+@test "a failed post warns but does not fail the backup" {
   tools ok 0 1
   backup "https://example.invalid/p/x/o/"
   assert_success
   assert_output --partial "the alarm will fire"
+}
+
+# The metric replaced the marker object: nothing but the database goes to the
+# bucket, and the old name is gone from the script.
+@test "no marker object is uploaded" {
+  tools ok 0 0
+  backup "https://example.invalid/p/x/o/"
+  assert_success
+  run grep -c "marker-" "$SCRIPT"
+  assert_output 0
 }
 
 # The one that would otherwise upload nothing, quietly.
@@ -76,6 +97,7 @@ backup() {  # [PAR_URL]
   backup
   assert_failure
   assert_output --partial "no PAR_URL"
+  assert [ ! -e "$D/posts" ]
 }
 
 # The one thing a stubbed curl can never check. Every case above answers
@@ -166,7 +188,7 @@ backup() {  # [PAR_URL]
   assert_success
 }
 
-@test "local-fail fails the backup; local keeps one database copy and a marker" {
+@test "local-fail fails the backup; local keeps one database copy and posts" {
   tools ok 0 0
   echo 'TLE_UPLOAD=local-fail' > "$D/turpin/rehearsal/.env"
   backup
@@ -178,5 +200,6 @@ backup() {  # [PAR_URL]
   assert_success
   run bash -c "ls '$D'/turpin/rehearsal/uploads/db-*.sqlite3.gz | wc -l"
   assert_output 1
-  [[ -e "$D/turpin/rehearsal/uploads/marker-backup-ok" ]]
+  [[ ! -e "$D/turpin/rehearsal/uploads/marker-backup-ok" ]]
+  assert_equal "$(cat "$D/posts")" "JobSucceeded 1 job=backup"
 }
