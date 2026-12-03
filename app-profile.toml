@@ -53,7 +53,7 @@ carries_payload = true
 # source an entry here and a case in scripts/tests/shipping-paths.bats.
 non_shipping = [
   'docs/(?!4\.4\.7-log-events\.md$)',
-  'scripts/(?!operate/(backup-to-oci\.sh$|check-log-hygiene-nightly\.sh$|check-log-hygiene\.py$|upload\.sh$|systemd/tile-lite-elite-(backup|log-check)\.(service|timer)$|profile\.d/tile-lite-elite-sa\.sh$))',
+  'scripts/(?!operate/(backup-to-oci\.sh$|check-log-hygiene-nightly\.sh$|check-log-hygiene\.py$|upload\.sh$|post-metric\.sh$|post-disk-metrics\.sh$|scheduler-alert\.sh$|record-restore-drill\.sh$|systemd/tile-lite-elite-(backup|log-check|disk|scheduler-alert)\.(service|timer)$|profile\.d/tile-lite-elite-sa\.sh$))',
   'e2e/',
   '\.github/',
   '\.githooks/',
@@ -222,6 +222,48 @@ enable = true
 [[turpin.host_files]]
 src = "scripts/operate/systemd/tile-lite-elite-log-check.timer"
 dest = "/etc/systemd/system/tile-lite-elite-log-check.timer"
+mode = "0644"
+enable = true
+
+[[turpin.host_files]]
+src = "scripts/operate/post-metric.sh"
+dest = "/opt/tile-lite-elite/post-metric.sh"
+mode = "0755"
+
+[[turpin.host_files]]
+src = "scripts/operate/post-disk-metrics.sh"
+dest = "/opt/tile-lite-elite/post-disk-metrics.sh"
+mode = "0755"
+
+[[turpin.host_files]]
+src = "scripts/operate/scheduler-alert.sh"
+dest = "/opt/tile-lite-elite/scheduler-alert.sh"
+mode = "0755"
+
+[[turpin.host_files]]
+src = "scripts/operate/record-restore-drill.sh"
+dest = "/opt/tile-lite-elite/record-restore-drill.sh"
+mode = "0755"
+
+[[turpin.host_files]]
+src = "scripts/operate/systemd/tile-lite-elite-disk.service"
+dest = "/etc/systemd/system/tile-lite-elite-disk.service"
+mode = "0644"
+
+[[turpin.host_files]]
+src = "scripts/operate/systemd/tile-lite-elite-disk.timer"
+dest = "/etc/systemd/system/tile-lite-elite-disk.timer"
+mode = "0644"
+enable = true
+
+[[turpin.host_files]]
+src = "scripts/operate/systemd/tile-lite-elite-scheduler-alert.service"
+dest = "/etc/systemd/system/tile-lite-elite-scheduler-alert.service"
+mode = "0644"
+
+[[turpin.host_files]]
+src = "scripts/operate/systemd/tile-lite-elite-scheduler-alert.timer"
+dest = "/etc/systemd/system/tile-lite-elite-scheduler-alert.timer"
 mode = "0644"
 enable = true
 

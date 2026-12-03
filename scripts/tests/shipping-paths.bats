@@ -187,8 +187,16 @@ real_paths() {   # <path>... -> the ones the real profile says reach the image
     scripts/operate/check-log-hygiene-nightly.sh \
     scripts/operate/check-log-hygiene.py \
     scripts/operate/upload.sh \
+    scripts/operate/post-metric.sh \
+    scripts/operate/post-disk-metrics.sh \
+    scripts/operate/scheduler-alert.sh \
+    scripts/operate/record-restore-drill.sh \
     scripts/operate/systemd/tile-lite-elite-backup.timer \
     scripts/operate/systemd/tile-lite-elite-log-check.service \
+    scripts/operate/systemd/tile-lite-elite-disk.service \
+    scripts/operate/systemd/tile-lite-elite-disk.timer \
+    scripts/operate/systemd/tile-lite-elite-scheduler-alert.service \
+    scripts/operate/systemd/tile-lite-elite-scheduler-alert.timer \
     scripts/operate/profile.d/tile-lite-elite-sa.sh \
     docs/4.4.7-log-events.md \
     turpin/hooks/smoke turpin/hooks/lib.sh
@@ -197,6 +205,14 @@ real_paths() {   # <path>... -> the ones the real profile says reach the image
   assert_line "scripts/operate/check-log-hygiene-nightly.sh"
   assert_line "scripts/operate/check-log-hygiene.py"
   assert_line "scripts/operate/upload.sh"
+  assert_line "scripts/operate/post-metric.sh"
+  assert_line "scripts/operate/post-disk-metrics.sh"
+  assert_line "scripts/operate/scheduler-alert.sh"
+  assert_line "scripts/operate/record-restore-drill.sh"
+  assert_line "scripts/operate/systemd/tile-lite-elite-disk.service"
+  assert_line "scripts/operate/systemd/tile-lite-elite-disk.timer"
+  assert_line "scripts/operate/systemd/tile-lite-elite-scheduler-alert.service"
+  assert_line "scripts/operate/systemd/tile-lite-elite-scheduler-alert.timer"
   assert_line "scripts/operate/systemd/tile-lite-elite-backup.timer"
   assert_line "scripts/operate/systemd/tile-lite-elite-log-check.service"
   assert_line "scripts/operate/profile.d/tile-lite-elite-sa.sh"

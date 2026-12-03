@@ -1,79 +1,47 @@
 #!/usr/bin/env bats
 
-# check-log-hygiene-nightly.sh, against a stubbed journalctl and curl and a
-# temporary Turpin root. A clean run refreshes the marker; a dirty run, or an
-# upload that fails, leaves it alone and exits non-zero. It takes no lock.
+# check-log-hygiene-nightly.sh, with a stub journalctl and a stub post-metric.sh
+# beside a copy of the script, and the real validator and schema. The metric is
+# on the clean path only: a dirty run, which exits 1 and writes its exceptions,
+# posts nothing, and that silence is what the alarm watches for (#224 R1).
 
 setup() {
   bats_load_library bats-support
   bats_load_library bats-assert
-  SCRIPT="$BATS_TEST_DIRNAME/../operate/check-log-hygiene-nightly.sh"
   D="$BATS_TEST_TMPDIR"
-  mkdir -p "$D/bin" "$D/turpin/rehearsal"
-  printf 'SECRET=hush\nTLE_UPLOAD=local\n' > "$D/turpin/rehearsal/.env"
-  export CALLS="$D/calls"; : > "$CALLS"
-  # An empty journal is clean; JOURNAL carries a line for the validator.
-  printf '#!/usr/bin/env bash\nprintf "%%s" "${JOURNAL:-}"\n' > "$D/bin/journalctl"
-  printf '#!/usr/bin/env bash\necho "curl $*" >> "$CALLS"\n' > "$D/bin/curl"
-  printf '#!/usr/bin/env bash\necho "flock $*" >> "$CALLS"\n' > "$D/bin/flock"
-  chmod +x "$D/bin/"*
+  mkdir -p "$D/bin" "$D/ops"
+  cp "$BATS_TEST_DIRNAME/../operate/check-log-hygiene-nightly.sh" \
+     "$BATS_TEST_DIRNAME/../operate/check-log-hygiene.py" \
+     "$BATS_TEST_DIRNAME/../../docs/4.4.7-log-events.md" "$D/ops/"
+  printf '#!/usr/bin/env bash\necho "$*" >> "%s/posts"\nexit "${POST_EXIT:-0}"\n' "$D" > "$D/ops/post-metric.sh"
+  printf '#!/usr/bin/env bash\ncat "%s/journal"\n' "$D" > "$D/bin/journalctl"
+  chmod +x "$D/ops/post-metric.sh" "$D/bin/journalctl"
+  export EXCEPTIONS="$D/exceptions.log"
+  export HOME="$D"
 }
 
-nightly() {
-  run env -u PAR_URL PATH="$D/bin:$PATH" HOME="$D" EXCEPTIONS="$D/exceptions" \
-    TLE_TURPIN_ROOT="$D/turpin" bash "$SCRIPT"
-}
+nightly() { run env PATH="$D/bin:$PATH" bash "$D/ops/check-log-hygiene-nightly.sh"; }
 
-@test "local: a clean run writes the marker into uploads/ and takes no lock" {
+@test "a clean run posts JobSucceeded job=logcheck once and uploads no marker" {
+  : > "$D/journal"
   nightly
   assert_success
-  [[ -s "$D/turpin/rehearsal/uploads/marker-logcheck-ok" ]]
-  assert_equal "$(grep -c . "$CALLS" || true)" 0
+  assert_equal "$(cat "$D/posts")" "JobSucceeded 1 job=logcheck"
+  run grep -c "marker-" "$D/ops/check-log-hygiene-nightly.sh"
+  assert_output 0
 }
 
-@test "par: a clean run PUTs the marker from a file" {
-  echo TLE_UPLOAD=par > "$D/turpin/rehearsal/.env"
-  echo https://example.invalid/p/x/o/ > "$D/.tile-lite-elite-backup-par"
+@test "a dirty run fails, writes its exceptions, and posts nothing" {
+  echo '{"timestamp":"2026-08-21T19:11:15Z","level":"INFO","message":"x","target":"t","email":"a@b.com"}' > "$D/journal"
   nightly
-  assert_success
-  grep -q -- "--max-time 60 -T .* https://example.invalid/p/x/o/marker-logcheck-ok" "$CALLS"
+  assert_equal "$status" 1
+  assert [ ! -e "$D/posts" ]
+  run grep -c EXCEPTIONS "$EXCEPTIONS"
+  assert_output 1
 }
 
-@test "local-fail: the marker is not written and the run fails" {
-  echo TLE_UPLOAD=local-fail > "$D/turpin/rehearsal/.env"
-  nightly
+@test "a clean run whose post fails fails" {
+  : > "$D/journal"
+  POST_EXIT=1 nightly
   assert_failure
-  [[ ! -e "$D/turpin/rehearsal/uploads" ]]
-}
-
-@test "a dirty log fails and leaves the marker alone" {
-  mkdir "$D/turpin/rehearsal/uploads"
-  echo old > "$D/turpin/rehearsal/uploads/marker-logcheck-ok"
-  JOURNAL='{"event":"x","who":"a@b.com"}' nightly
-  assert_failure
-  assert_equal "$(cat "$D/turpin/rehearsal/uploads/marker-logcheck-ok")" old
-  grep -q EXCEPTIONS "$D/exceptions"
-}
-
-@test "an unknown or unset TLE_UPLOAD is refused, naming the key" {
-  echo TLE_UPLOAD=ftp > "$D/turpin/rehearsal/.env"
-  nightly
-  assert_failure
-  assert_output --partial "TLE_UPLOAD"
-  echo OTHER=1 > "$D/turpin/rehearsal/.env"
-  nightly
-  assert_failure
-  assert_output --partial "TLE_UPLOAD"
-}
-
-@test "zero or two .env files are refused" {
-  rm "$D/turpin/rehearsal/.env"
-  nightly
-  assert_failure
-  assert_output --partial "exactly one"
-  mkdir "$D/turpin/b" "$D/turpin/c"
-  echo TLE_UPLOAD=local > "$D/turpin/b/.env"; echo TLE_UPLOAD=local > "$D/turpin/c/.env"
-  nightly
-  assert_failure
-  assert_output --partial "exactly one"
 }
