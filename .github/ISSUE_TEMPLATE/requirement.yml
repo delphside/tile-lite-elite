@@ -24,6 +24,17 @@ body:
         Neither answer is final: triage revisits both — see
         [docs/1.2 §2.18](https://github.com/delphside/programme/blob/main/docs/1.2-change-lifecycle.md).
 
+  - type: input
+    id: raised-from
+    attributes:
+      label: Raised from
+      description: >-
+        Where this came from: a link to the chat thread, an issue as
+        `#N *title*`, a weekly digest, or `owner` for one you raise yourself
+        (docs/1.2 §2.17).
+    validations:
+      required: true
+
   - type: textarea
     id: what
     attributes:
