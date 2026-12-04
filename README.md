@@ -10,7 +10,7 @@ desktop client, are thin presentation layers over one HTTP and WebSocket API.
 
 - **Play by turn or in one sitting**: games persist server-side, so a player
   can take a turn now or next week. The server takes a seat out of the game when it
-  overruns its move time limit; on a limit longer than a day, a player gets an email
+  overruns its move time limit; on a long enough limit, a player gets an email
   reminder first.
 - **Fill a table however you like**: the creator can claim a seat, invite a
   named player to it, open it to anyone signed in or email a join link to
