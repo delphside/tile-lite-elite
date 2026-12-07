@@ -4,8 +4,8 @@ set -euo pipefail
 # check-commit-stamp.sh — Every commit subject must carry the app and api
 # versions, and they must be true of the tree at that commit.
 #
-# The convention is documented in docs/4.3.3-testing-ci-and-release.md
-# ("Version numbers: which to bump, and when"):
+# The convention is documented in docs/4.3.7-how-testing-and-release-work.md
+# (§4, "Version numbers: which to bump, and when"):
 #
 #   app <X.Y.Z> api <M.N>: <subject>
 #
