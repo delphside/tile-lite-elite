@@ -57,8 +57,8 @@ source of truth and denormalised tables alongside it for querying.
 
 [4.1.1 Architecture](docs/4.1.1-architecture.md) has the full picture, including
 deployment and the [crates](docs/4.1.1-architecture.md#crates), and
-[4.1.3 Technology decisions](docs/4.1.3-technology-decisions.md) gives the reason
-for each choice.
+[4.1.3 Technology decisions](docs/4.1.3-technology-decisions.md) gives
+the reason for each choice.
 
 ## Documentation
 
@@ -89,6 +89,6 @@ Dual-licensed, at your option, under either of:
 - Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE))
 - MIT License ([`LICENSE-MIT`](LICENSE-MIT))
 
-Unless you explicitly state
-otherwise, any contribution you intentionally submit for inclusion in this work
-shall be dual-licensed as above, without any additional terms or conditions.
+Unless you explicitly state otherwise, any contribution you intentionally submit
+for inclusion in this work shall be dual-licensed as above, without any
+additional terms or conditions.

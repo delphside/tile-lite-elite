@@ -27,7 +27,7 @@
 - [4.1.6](docs/4.1.6-document-map.md) is generated: after a rebase, run
   `./programme/scripts/docs/document-map.py --write` and commit it, stamped, if
   it changed.
-- This application's stamp is `app X.Y.Z api M.N:`.
+- This application's commit stamp is `app X.Y.Z api M.N:`.
 
 ## Deliveries and releases
 
@@ -46,7 +46,7 @@
   ([4.3.3 §1.7](docs/4.3.3-testing-ci-and-release.md#17-verify-what-is-live)).
 - **`main`'s versions are provisional until a release fixes them** (owner,
   2026-11-16): `turpin release` bumps the app version to the next patch, and
-  only the release build moves it
+  after that only the release build moves it
   ([4.3.7 §4.2](docs/4.3.7-how-testing-and-release-work.md#42-decide-whether-the-app-version-moves)).
 - **When `turpin release` asks about an issue in the milestone that no commit
   names, and the issue is not a project, the owner decides** the question
@@ -73,8 +73,8 @@
   - `turpin status ENV`
   - the `/health` reads
 
-  Rehearsal's access is closed, so `scripts/deliver/seed-rehearsal.sh` falls
-  under the programme's rule on copying production's data.
+  `scripts/deliver/seed-rehearsal.sh` falls under the programme's rule on
+  copying production's data, as rehearsal is closed.
 
 ## Where the detail is
 

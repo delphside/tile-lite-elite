@@ -36,14 +36,14 @@ must know to avoid breaking something on its first change.
   programme documents:
   - `CLAUDE.md`, this file and `docs/README.md`
   - the roadmap, `docs/4.1.4-roadmap.md`
-- **Never touch production**, and never run `turpin` (`deploy`, `release`) or
-  the `scripts/deliver/deploy*.sh` and `rollback*.sh` scripts.
+- **Never touch production**, and never run `turpin` or the
+  `scripts/deliver/deploy*.sh` and `rollback*.sh` scripts.
 
 ## Checking your change
 
 These are the commands in
-[4.3.7 §2](docs/4.3.7-how-testing-and-release-work.md#2-running-tests), with the
-documentation check that CI's `check` job runs
+[4.3.7 §2](docs/4.3.7-how-testing-and-release-work.md#2-running-tests),
+with the documentation check that CI's `check` job runs
 ([4.3.7 §3](docs/4.3.7-how-testing-and-release-work.md#3-continuous-integration)):
 
 ```bash
@@ -56,8 +56,8 @@ cargo test --workspace                                # the application
 ## Reviewing
 
 - **With a review brief**: the brief names what to review and holds the
-  findings. It is, in the programme's live checkout (`delphside/programme`,
-  beside this repository or `PROGRAMME_DIR`):
+  findings. It is in the programme's live checkout (`delphside/programme`,
+  beside this repository or `PROGRAMME_DIR`), at:
 
   ```text
   applications/tile-lite-elite/3.1.7-changes/workstreams/<workstream>/<issue>-<name>/<issue>-review-brief.md

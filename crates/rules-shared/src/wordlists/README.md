@@ -1,17 +1,18 @@
 # The denylist and the mature list
 
-This folder holds the lists that keep rude words from the engines and, once the
-denylist holds words, slurs from the dictionaries. The denylist ships empty.
+This folder holds the lists that keep rude words from the engines and slurs from
+the dictionaries.
 
 | File | Contains | A player may play it | An engine may choose it |
 | --- | --- | --- | --- |
-| [`denylist.txt`](denylist.txt) | empty until curated; reserved for slurs and hate speech ([why](#why-the-denylist-is-empty)) | no, once it holds words: removed from the dictionaries, so it is not a valid word | no: no engine can enumerate it |
+| [`denylist.txt`](denylist.txt) | reserved for slurs and hate speech ([why](#why-the-denylist-is-empty)) | no: removed from the dictionaries, so it is not a valid word | no: no engine can enumerate it |
 | [`maturelist.txt`](maturelist.txt) | what `rustrict` flags as `Type::ANY` (`PROFANE`, `OFFENSIVE`, `SEXUAL`, `MEAN`, `EVASIVE` and `SPAM`), adjusted by `maturelist-stems.txt` ([how it is generated](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-mature-list)) | yes: the dictionaries are unchanged | no |
 | [`maturelist-stems.txt`](maturelist-stems.txt) | the stems and exclusions the generator reads, which make `maturelist.txt` reproducible | n/a: an input to the generator | no for a stem, yes for an exclusion (`!WORD`), once regenerated into `maturelist.txt` |
 
 `is_avoided_by_engines` (`crates/rules-shared/src/wordlists.rs`) consults
 `denylist.txt` and `maturelist.txt`.
-[4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md) owns how the mature list is generated, how the denylist is curated and the
+[4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md)
+owns how the mature list is generated, how the denylist is curated and the
 runbooks for changing them.
 
 **Who plays a rude word decides whether it is allowed.** A player who plays a
@@ -44,15 +45,15 @@ and `ASS` removes `SCUNTHORPE` and `ASSASSIN`, silently.
 
 ## Why the denylist is empty
 
-**The denylist ships empty**: a list assembled from memory is wrong and
+**The denylist ships empty.** A list assembled from memory is wrong and
 unaccountable, so the owner curates it, with each entry's candidates and
 sources
 ([4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md#curating-the-denylist)).
 
 ### What `rustrict` flags in sowpods
 
-The bundled dictionaries contain slurs, because `sowpods.txt` predates the slur
-removals made by the North American Scrabble Players Association in 2020 and by
+The bundled dictionaries contain slurs, because `sowpods.txt` predates the *slur
+removals* made by the North American Scrabble Players Association in 2020 and by
 Collins Scrabble Words from its 2021 edition:
 
 | Word | In `sowpods.txt` | On the denylist | On the mature list |

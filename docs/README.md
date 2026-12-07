@@ -117,8 +117,8 @@ programme-wide numbering
 
 ## Folders
 
-- [`diagrams/`](diagrams/README.md) — the sources of the pre-rendered diagrams,
-  and the diagram conventions
+- [`diagrams/`](diagrams/README.md) — the sources of the pre-rendered
+  diagrams, and the diagram conventions
 - [`design-map/`](design-map/) — the model that 4.2.0 is generated from
 
 ## The programme's documents

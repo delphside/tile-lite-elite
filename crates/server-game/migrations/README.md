@@ -13,7 +13,8 @@ in number order. The tables they create are in
 
 1. **Never edit a migration file once it has been applied anywhere**, a local
    database included. sqlx checksums each applied migration, and a changed file
-   makes the next start fail with `MigrateError::VersionMismatch`.
+   makes the next start fail with `MigrateError::VersionMismatch`
+   ([4.4.2](../../../docs/4.4.2-database-schema.md#notes)).
 2. **To change the schema, add a file** named `NNNN_description.sql`, `NNNN`
    being the next four-digit number and `description` in lower-case snake case.
    - Write ordinary schema statements: `alter table ... add column ...`, or a
@@ -46,6 +47,6 @@ the snapshot taken before it
 - `build.rs` reruns the build when anything in `migrations/` changes, so the
   next `cargo build` or `cargo run` embeds a new file.
 - Each test that needs a database migrates a file of its own
-  (`test_database_url`), because sqlx's cross-connection migration lock is a
-  no-op for SQLite
-  ([4.3.7 §2.1](../../../docs/4.3.7-how-testing-and-release-work.md#21-how-the-tests-are-shaped)).
+  ([4.3.7 §2.1](../../../docs/4.3.7-how-testing-and-release-work.md#21-how-the-tests-are-shaped))
+  (server-game's `test_database_url`), because sqlx's cross-connection migration
+  lock is a no-op for SQLite.

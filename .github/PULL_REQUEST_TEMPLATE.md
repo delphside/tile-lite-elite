@@ -37,7 +37,7 @@ gives:
   replace it with `Recorded on <owner>/<repo>#<N>`;
 - otherwise replace it with the record.
 
-The board tooling reads the headings, the `No review owed`, `None owed` and
+The board tooling reads the `##` headings, the `No review owed`, `None owed` and
 `Recorded on` openings and the `Claims:` line, so keep them as written
 ([1.6](https://github.com/delphside/programme/blob/main/docs/1.6-github-project-board.md#what-the-tooling-reads-and-would-break-on)
 says what reads each).
@@ -74,7 +74,8 @@ dependency not ready or a decision still open. Where nothing is left out, write
 
 ### Any other comments
 
-Anything outside the items, such as *this is fine* or what nobody thought to ask about.
+Anything outside the items, such as approval of the whole, or what nobody
+thought to ask about.
 
 >
 

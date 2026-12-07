@@ -67,9 +67,9 @@ means upstream moved.
 
 ### `sowpods.txt`
 
-- **Upstream**: unrecorded; identified by comparison
-  2026-08-12 as a mirror of SOWPODS, the informal name for the international
-  tournament word list, matched against
+- **Upstream**: unrecorded; identified by comparison 2026-08-12 as a mirror of
+  SOWPODS, the informal name for the international tournament word list,
+  matched against
   <https://raw.githubusercontent.com/jesstess/Scrabble/master/scrabble/sowpods.txt>
   (267,751 words, SHA-256
   `8fa1b8384c6121b2cd16697f68c46569570b788204ca2633a79b2b61ef71886b`)
@@ -100,10 +100,10 @@ of words no engine will choose. Every dictionary stays as
 [*Word lists*](#word-lists) gives it, so a person may play any word in it.
 
 The stems in `maturelist-stems.txt` are the project's own judgement, drafted
-against measured recall gaps in rustrict (it flags `NEGROES` but not `NEGRO`),
-except one section. That section, "Sexual and vulgar base words rustrict
-misses", is taken from the `en` list of LDNOOBW (List of Dirty, Naughty,
-Obscene, and Otherwise Bad Words).
+against measured recall gaps in [rustrict](#rustrict) (it flags `NEGROES` but
+not `NEGRO`), except one section. That section, "Sexual and vulgar base words
+rustrict misses", is taken from the `en` list of LDNOOBW (List of Dirty,
+Naughty, Obscene, and Otherwise Bad Words).
 
 `denylist.txt` is empty and has no attribution to make:
 [why the denylist is empty](crates/rules-shared/src/wordlists/README.md#why-the-denylist-is-empty).
@@ -149,7 +149,7 @@ uses), `north_american` and `german` editions are the standard published sets
 for those games; `spanish` follows the traditional Castilian set including its
 CH/LL/RR digraph tiles. The retired `wordfeud` edition, which `model.rs` keeps
 so that games created under it still resolve, takes the same kind of data.
-These are functional game data.
+These are functional game data rather than creative work.
 
 Scrabble is a trademark of Hasbro in the United States and Canada and of
 Mattel elsewhere. This project is not affiliated with, endorsed by or
