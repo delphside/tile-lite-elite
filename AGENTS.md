@@ -36,8 +36,9 @@ must know to avoid breaking something on its first change.
   programme documents:
   - `CLAUDE.md`, this file and `docs/README.md`
   - the roadmap, `docs/4.1.4-roadmap.md`
-- **Never touch production**, and never run `turpin` or the
-  `scripts/deliver/deploy*.sh` and `rollback*.sh` scripts.
+- **Never touch production**: never run `turpin deploy`, `turpin release` or
+  `turpin rollback`, or the `scripts/deliver/deploy*.sh` and `rollback*.sh`
+  scripts.
 
 ## Checking your change
 

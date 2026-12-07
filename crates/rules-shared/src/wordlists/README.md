@@ -1,7 +1,7 @@
 # The denylist and the mature list
 
-This folder holds the lists that keep rude words from the engines and slurs from
-the dictionaries.
+This folder holds the lists that keep rude words from the engines, and the
+denylist, whose words are removed from the dictionaries.
 
 | File | Contains | A player may play it | An engine may choose it |
 | --- | --- | --- | --- |
