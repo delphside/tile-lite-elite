@@ -5,13 +5,6 @@ one scope. The numbers are Tile Lite Elite's range, `4.x.y`, in the
 programme-wide numbering
 ([1.5](https://github.com/delphside/programme/blob/main/docs/1.5-writing-documents.md#each-range-covers-one-scope)).
 
-| Group | Section |
-| --- | --- |
-| 4.1 | [Overview](#41-overview) |
-| 4.2 | [Functional design](#42-functional-design) |
-| 4.3 | [Development and operation](#43-development-and-operation) |
-| 4.4 | [Reference](#44-reference) |
-
 ## I need to
 
 | Task | Read |
@@ -80,24 +73,24 @@ programme-wide numbering
   to type to take a change from a commit to production
 - [4.3.4 Production environment and operations](4.3.4-production-environment.md)
   — the running system: container topology, secrets, admin CLI, inspecting
-  the database, logging, monitoring, changing production configuration and
-  wiping production
+  the database, logging, monitoring and changing production configuration
 - [4.3.5 Word lists and dictionaries](4.3.5-word-lists-and-dictionaries.md) —
-  how a published word list becomes the trie the engine searches: sourcing,
-  normalising, generating the mature list and curating the denylist, and the
-  runbooks for changing either
+  how a published word list becomes the trie the engine searches, and the
+  runbooks for changing the mature list or the denylist
 - [4.3.6 When a release goes wrong](4.3.6-when-a-release-goes-wrong.md) —
   rolling back, an emergency change, the read-only diagnostics and what to do
   when a release step fails
 - [4.3.7 How testing and release work](4.3.7-how-testing-and-release-work.md)
-  — the environments, the tests, CI, version numbers, how `deploy.sh` ships an
-  image and how a change is merged
+  — the environments, the tests, CI, version numbers, how Turpin and the
+  fallback `deploy.sh` ship an image, what `verify.sh` checks and how a change
+  is merged
 - [4.3.8 Building and maintaining a host](4.3.8-building-and-maintaining-a-host.md)
   — building this application's stack on a production or rehearsal host,
   and keeping the application current
 - [4.3.9 Backups and restores](4.3.9-backups-and-restores.md) — the manual
-  backup, pre-deploy snapshots, the nightly offsite copy, checking them and
-  restoring
+  backup, pre-deploy snapshots, the nightly offsite copy, checking them,
+  restoring and drilling a restore, and replacing or wiping production's
+  database
 - [4.3.10 Benchmarking](4.3.10-benchmarking.md) — measuring the engine's
   performance, and reading a run
 - [4.3.11 Benchmark run](4.3.11-benchmark-run.md) — the runbook for the
@@ -116,19 +109,24 @@ programme-wide numbering
 - [4.4.5 Data dictionary](4.4.5-data-dictionary.md) — where each game field
   lives across the snapshot, the database and the transfer objects, and its
   kind
-- [4.4.6 Client-local storage](4.4.6-client-local-storage.md) — `StoredAuth` and
-  chat watermarks kept on the device
+- [4.4.6 Client-local storage](4.4.6-client-local-storage.md) —
+  `StoredAuth` and chat watermarks kept on the device
 - [4.4.7 Log events](4.4.7-log-events.md) — every event the server writes, the
   field names the whole log uses, and the schema a test compares the code
   against
 
+## Folders
+
+- [`diagrams/`](diagrams/README.md) — the sources of the pre-rendered diagrams,
+  and the diagram conventions
+- [`design-map/`](design-map/) — the model that 4.2.0 is generated from
+
 ## The programme's documents
 
 The processes, the tooling and Tile Lite Elite's records are in the
-[programme repository](https://github.com/delphside/programme). The
-`programme/` folder of this repository is a pinned copy of it, for the rules;
-the records are read in the live checkout (`../programme`, or wherever
-`PROGRAMME_DIR` says).
+[programme repository](https://github.com/delphside/programme). Where this
+repository holds its pinned copy and where to read the records is
+[4.3.1](4.3.1-setup.md#the-two-copies-of-the-programme).
 
 - [1.0 Programme](https://github.com/delphside/programme/blob/main/docs/1.0-programme.md)
   — how the work is organised: who decides, the workstreams, how a change is
