@@ -56,7 +56,7 @@ programme-wide numbering
   players, sessions, passwords and email
 - [4.2.6 Authentication and invitation examples](4.2.6-authentication-examples.md)
   — worked request and response walkthroughs
-- [4.2.7 Authentication and invitations](4.2.7-authentication-and-invitations.md) — how
+- [4.2.7 Seats and invitations](4.2.7-authentication-and-invitations.md) — how
   seats are claimed and a waiting game's roster is managed
 - [4.2.8 Engine performance](4.2.8-engine-performance.md) — what the engine's
   search costs, and where in a game the work falls

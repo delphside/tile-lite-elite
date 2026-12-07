@@ -9,8 +9,8 @@ set -euo pipefail
 # Rust/wasm workspace. So this always builds locally (where there's room)
 # and transfers the finished images instead of the source — `docker save`,
 # scp, `docker load`, `docker compose up`. See docs/4.3.7-how-testing-and-release-work.md
-# §5 for the full story. The Oracle Cloud networking setup this assumes is
-# already in place is Infrastructure's (docs/6.3.4-hosts.md there).
+# §5 for the full story. It assumes the Oracle Cloud networking that
+# Infrastructure sets up (its docs/6.3.4-hosts.md).
 #
 # What gets built is a *fresh checkout of a commit*, never the working
 # tree. The build happens in a throwaway `git worktree`, so nothing on
