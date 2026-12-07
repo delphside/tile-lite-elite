@@ -3,16 +3,16 @@
 # production the `Release Check` issues now waiting are listed. A check, not a
 # gate (Turpin's design §9): the second part reports and never refuses. Where the
 # address does not report the version yet it says not yet (75), since DNS and
-# caches can lag a deploy that has already passed. Rehearsal has no address in
-# the profile, so it is read from scripts/deliver/rehearsal-target.sh (below).
+# caches can lag a deploy that has already passed. Where rehearsal is given no
+# address, it is read from scripts/deliver/rehearsal-target.sh (below).
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 need TURPIN_VERSION TURPIN_SHA
-# Rehearsal's profile gives no address of its own: REHEARSAL_URL where it is set
-# (the profile's `[environments.rehearsal].env`), otherwise the way the profile's
-# `url_from` reads it, from the repository (the working directory), in a
-# subshell. Only rehearsal, and only where Turpin gave no address.
+# Where Turpin gives rehearsal no address (its profile `url`): REHEARSAL_URL
+# where it is set, otherwise TARGET_URL from rehearsal-target.sh, read from the
+# repository (the working directory) in a subshell. Only rehearsal, and only
+# where Turpin gave no address.
 if [[ "${TURPIN_ENV:-}" == rehearsal && -z "${TURPIN_URL:-}" ]]; then
   TURPIN_URL="${REHEARSAL_URL:-}"
   if [[ -z "$TURPIN_URL" && -f "$PWD/scripts/deliver/rehearsal-target.sh" ]]; then

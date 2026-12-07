@@ -99,9 +99,9 @@ join = ["docker-compose.preview.yml", "Caddyfile.preview"]
 
 [environments.rehearsal]
 env = ["REHEARSAL_URL"]
-# The script is sourced in a subshell and `url_variable` read from it.
-url_from = "scripts/deliver/rehearsal-target.sh"
-url_variable = "TARGET_URL"
+# Closed by the access gate, but `/health`, which the hooks and the board read,
+# stays open (Caddyfile, #240).
+url = "https://rehearsal.tileliteelite.com"
 # Turpin's keys. The project is the name docker-compose.yml pins, so the first
 # deploy recreates the running containers in place; the volumes keep their names.
 role = "rehearsal"
