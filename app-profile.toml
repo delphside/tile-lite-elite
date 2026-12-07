@@ -99,11 +99,12 @@ join = ["docker-compose.preview.yml", "Caddyfile.preview"]
 
 [environments.rehearsal]
 env = ["REHEARSAL_URL"]
-# Closed by the access gate, but `/health`, which the hooks and the board read,
-# stays open (Caddyfile, #240).
+# Turpin's keys. `url` is closed by the access gate, but `/health`, which the
+# hooks and the board read, stays open (Caddyfile, #240); the host's
+# SITE_ADDRESS must name it for smoke to pass. The project is the name
+# docker-compose.yml pins, so the first deploy recreates the running containers
+# in place; the volumes keep their names.
 url = "https://rehearsal.tileliteelite.com"
-# Turpin's keys. The project is the name docker-compose.yml pins, so the first
-# deploy recreates the running containers in place; the volumes keep their names.
 role = "rehearsal"
 login = "oci-instance-principal"
 project = "tile-lite-elite"
