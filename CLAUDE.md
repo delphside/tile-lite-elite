@@ -73,6 +73,10 @@
   - `turpin status ENV`
   - the `/health` reads
 
+  The `benchmark-run` activity's production step
+  ([4.3.11](docs/4.3.11-benchmark-run.md)) is Claude's too: the run leaves
+  nothing on the host.
+
   `scripts/deliver/seed-rehearsal.sh` falls under the programme's rule on
   copying production's data, as rehearsal is closed.
 
