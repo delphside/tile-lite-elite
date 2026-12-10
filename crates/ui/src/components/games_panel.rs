@@ -8,12 +8,13 @@ use dioxus::prelude::*;
 use std::collections::HashMap;
 
 const DEFAULT_ENGINE_ID: &str = "greedy-v1";
-const DEFAULT_TIME_LIMIT_HOURS: u32 = 72;
-/// The server's own bounds on `move_time_limit_seconds`, in hours — one hour
-/// to forty days. Kept here so the form can refuse what the server would,
-/// rather than sending it and reporting the refusal afterwards.
-const MIN_TIME_LIMIT_HOURS: u32 = 1;
-const MAX_TIME_LIMIT_HOURS: u32 = 960;
+
+/// The form's default and bounds on the move time limit, in hours: the
+/// server's own limits (`api::settings`), so the form can refuse what the
+/// server would rather than send it and report the refusal afterwards.
+fn hours_from_seconds(seconds: u64) -> u32 {
+    (seconds / 3600) as u32
+}
 
 /// One-click starting shapes for the draft table below — each seeds
 /// `include_creator`/`additional_seats` with a starting roster that's still
@@ -202,7 +203,8 @@ fn start_draft(
     include_creator.set(creator);
     creator_position.set(0);
     additional_seats.set(seats);
-    time_limit_hours.set(DEFAULT_TIME_LIMIT_HOURS.to_string());
+    time_limit_hours
+        .set(hours_from_seconds(api::settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS).to_string());
     variant.set("official".to_string());
     drafting.set(true);
 }
@@ -318,8 +320,10 @@ pub fn GamesPanel(
     let mut additional_seats = use_signal(Vec::<AdditionalSeatDraft>::new);
     // Held as the text in the box rather than a parsed number, so what is
     // shown is always what will be sent. Parsing on every keystroke and
-    // keeping the last good value meant a box reading 0 submitted 72.
-    let mut time_limit_hours = use_signal(|| DEFAULT_TIME_LIMIT_HOURS.to_string());
+    // keeping the last good value meant a box reading 0 submitted the default.
+    let mut time_limit_hours = use_signal(|| {
+        hours_from_seconds(api::settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS).to_string()
+    });
     let mut variant = use_signal(|| "official".to_string());
     // Owned here (see `player_table`/`add_seat_row`'s own doc comments on
     // why they can't create these themselves) — reset per `GamesPanel`
@@ -544,11 +548,13 @@ pub fn GamesPanel(
             }
         });
 
+    let min_time_limit_hours = hours_from_seconds(api::settings::MIN_MOVE_TIME_LIMIT_SECONDS);
+    let max_time_limit_hours = hours_from_seconds(api::settings::MAX_MOVE_TIME_LIMIT_SECONDS);
     let time_limit_hours_value = time_limit_hours()
         .trim()
         .parse::<u32>()
         .ok()
-        .filter(|hours| (MIN_TIME_LIMIT_HOURS..=MAX_TIME_LIMIT_HOURS).contains(hours));
+        .filter(|hours| (min_time_limit_hours..=max_time_limit_hours).contains(hours));
 
     let can_submit_builder = additional_seats().iter().all(|seat| {
         !matches!(
@@ -680,15 +686,15 @@ pub fn GamesPanel(
                             label { "Time per move (hours): " }
                             input {
                                 r#type: "number",
-                                min: "{MIN_TIME_LIMIT_HOURS}",
-                                max: "{MAX_TIME_LIMIT_HOURS}",
+                                min: "{min_time_limit_hours}",
+                                max: "{max_time_limit_hours}",
                                 class: "seat-draft-name-input",
                                 value: "{time_limit_hours()}",
                                 oninput: move |event| time_limit_hours.set(event.value()),
                             }
                             if time_limit_hours_value.is_none() {
                                 div { class: "seat-draft-hint",
-                                    "Between {MIN_TIME_LIMIT_HOURS} and {MAX_TIME_LIMIT_HOURS} hours ({MAX_TIME_LIMIT_HOURS / 24} days)."
+                                    "Between {min_time_limit_hours} and {max_time_limit_hours} hours ({max_time_limit_hours / 24} days)."
                                 }
                             }
                         }

@@ -6980,7 +6980,7 @@ async fn overdue_turn_is_auto_retired_on_next_access() {
                 // irrelevant to what this tests — `turn_started_at` is
                 // rewound to the epoch below, which is overdue against any
                 // limit — so it just has to be one a caller may send.
-                move_time_limit_seconds: Some(crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS),
+                move_time_limit_seconds: Some(api::settings::MIN_MOVE_TIME_LIMIT_SECONDS),
             },
         )
         .await,
@@ -7019,7 +7019,7 @@ async fn overdue_turn_is_auto_retired_on_next_access() {
     .await;
     assert_eq!(
         started.move_time_limit_seconds,
-        crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS
+        api::settings::MIN_MOVE_TIME_LIMIT_SECONDS
     );
     assert_eq!(started.current_seat, 0);
 
@@ -8083,9 +8083,9 @@ async fn create_game_accepts_the_bounds_and_the_default() {
     let alice = register_player(app.clone(), "Alice").await;
 
     for limit in [
-        Some(crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS),
-        Some(crate::game_state::MAX_MOVE_TIME_LIMIT_SECONDS),
-        Some(crate::game_state::DEFAULT_MOVE_TIME_LIMIT_SECONDS),
+        Some(api::settings::MIN_MOVE_TIME_LIMIT_SECONDS),
+        Some(api::settings::MAX_MOVE_TIME_LIMIT_SECONDS),
+        Some(api::settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS),
         None,
     ] {
         let response = send_json_auth(
@@ -8190,4 +8190,270 @@ async fn admin_refuses_to_delete_a_user_with_games() {
     )
     .await;
     assert_eq!(allowed.status(), StatusCode::NO_CONTENT);
+}
+
+// --- A human seat never carries an engine_id (#657 R2) -------------------------
+//
+// `settle_ratings` rates a seat by its `player_id` or its `engine_id`, never
+// both, and skips one that has both. A human seat that arrived with an
+// `engine_id` was therefore silently left unrated, so the server drops the
+// field for any seat that is not an engine seat.
+
+/// Lists the caller's invitations to `game_id` and accepts the one for it.
+async fn accept_the_invitation_to(app: Router, game_id: &str, player: &PlayerSessionDto) {
+    let games: Vec<api::GameSummaryDto> = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            "/games",
+            Some(&player.session_token),
+        )
+        .await,
+    )
+    .await;
+    let invitation = games
+        .iter()
+        .find(|summary| summary.id == game_id)
+        .expect("the invitation should appear in the player's games list")
+        .invitation_id
+        .clone()
+        .expect("the entry should carry an invitation id");
+    let response = send_empty_auth(
+        app,
+        Method::POST,
+        &format!("/invitations/{invitation}/accept"),
+        Some(&player.session_token),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn resign(app: Router, game_id: &str, player: &PlayerSessionDto, seat_number: u8) {
+    let response = send_json_auth(
+        app,
+        Method::POST,
+        &format!("/games/{game_id}/actions"),
+        Some(&player.session_token),
+        &GameActionRequest {
+            seat_number,
+            action: PlayerActionDto::Resign,
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+async fn games_rated_for_player(state: &AppState, player: &PlayerSessionDto) -> i64 {
+    stats::get_subject_stats(&state.db, "player", &player.player_id)
+        .await
+        .expect("stats query should succeed")
+        .games_rated
+}
+
+#[tokio::test]
+async fn creating_a_game_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rated() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "AliceR2").await;
+    let bob = register_player(app.clone(), "BobR2").await;
+
+    let created: GameStateDto = read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            &CreateGameRequest {
+                seats: vec![
+                    CreateSeatRequest {
+                        kind: SeatKind::Human,
+                        display_name: "AliceR2".to_string(),
+                        engine_id: Some("greedy-v1".to_string()),
+                        claim: Some(SeatClaim::Creator),
+                    },
+                    CreateSeatRequest {
+                        kind: SeatKind::Human,
+                        display_name: "BobR2".to_string(),
+                        engine_id: Some("greedy-v1".to_string()),
+                        claim: Some(SeatClaim::Named {
+                            display_name: "BobR2".to_string(),
+                        }),
+                    },
+                ],
+                seed: Some(42),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    for participant in &created.participants {
+        assert_eq!(
+            participant.engine_id, None,
+            "a human seat must not keep the engine_id it was sent with"
+        );
+    }
+
+    accept_the_invitation_to(app.clone(), &created.id, &bob).await;
+    send_json_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/games/{}/start", created.id),
+        Some(&alice.session_token),
+        &StartGameRequest::default(),
+    )
+    .await;
+    resign(app, &created.id, &alice, 0).await;
+
+    assert_eq!(games_rated_for_player(&state, &alice).await, 1);
+    assert_eq!(games_rated_for_player(&state, &bob).await, 1);
+    let engine = stats::get_subject_stats(&state.db, "engine", "greedy-v1")
+        .await
+        .expect("stats query should succeed");
+    assert_eq!(
+        engine.games_rated, 0,
+        "no engine played, so the engine must not be rated"
+    );
+}
+
+#[tokio::test]
+async fn creating_a_game_keeps_the_engine_id_on_an_engine_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "AliceR2e").await;
+
+    let created: GameStateDto = read_json(
+        send_json_auth(
+            app,
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            &CreateGameRequest {
+                seats: vec![
+                    CreateSeatRequest {
+                        kind: SeatKind::Human,
+                        display_name: "AliceR2e".to_string(),
+                        engine_id: None,
+                        claim: Some(SeatClaim::Creator),
+                    },
+                    CreateSeatRequest {
+                        kind: SeatKind::Engine,
+                        display_name: "Greedy".to_string(),
+                        engine_id: Some("greedy-v1".to_string()),
+                        claim: None,
+                    },
+                ],
+                seed: Some(42),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        created.participants[1].engine_id.as_deref(),
+        Some("greedy-v1"),
+        "an engine seat keeps its engine_id"
+    );
+}
+
+#[tokio::test]
+async fn adding_a_seat_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rated() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let waiting = create_two_human_game_waiting(app.clone()).await;
+    let carol = register_player(app.clone(), "CarolR2").await;
+
+    let added: GameStateDto = read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            &format!("/games/{}/seats", waiting.game.id),
+            Some(&waiting.alice.session_token),
+            &CreateSeatRequest {
+                kind: SeatKind::Human,
+                display_name: "CarolR2".to_string(),
+                engine_id: Some("greedy-v1".to_string()),
+                claim: Some(SeatClaim::Named {
+                    display_name: "CarolR2".to_string(),
+                }),
+            },
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        added.participants[2].engine_id, None,
+        "a human seat must not keep the engine_id it was sent with"
+    );
+
+    let invited = send_json_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/games/{}/invite", waiting.game.id),
+        Some(&waiting.alice.session_token),
+        &api::InvitePlayerRequest {
+            invited_display_name: Some("CarolR2".to_string()),
+            invited_email: None,
+            seat_number: 2,
+        },
+    )
+    .await;
+    assert_eq!(invited.status(), StatusCode::OK);
+    accept_the_invitation_to(app.clone(), &waiting.game.id, &carol).await;
+    send_json_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/games/{}/start", waiting.game.id),
+        Some(&waiting.alice.session_token),
+        &StartGameRequest::default(),
+    )
+    .await;
+    resign(app.clone(), &waiting.game.id, &waiting.alice, 0).await;
+    resign(app, &waiting.game.id, &waiting.bob, 1).await;
+
+    assert_eq!(
+        games_rated_for_player(&state, &carol).await,
+        1,
+        "the added human seat must be rated at the game's end"
+    );
+    let engine = stats::get_subject_stats(&state.db, "engine", "greedy-v1")
+        .await
+        .expect("stats query should succeed");
+    assert_eq!(engine.games_rated, 0);
+}
+
+#[tokio::test]
+async fn adding_a_seat_keeps_the_engine_id_on_an_engine_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let waiting = create_two_human_game_waiting(app.clone()).await;
+
+    let added: GameStateDto = read_json(
+        send_json_auth(
+            app,
+            Method::POST,
+            &format!("/games/{}/seats", waiting.game.id),
+            Some(&waiting.alice.session_token),
+            &CreateSeatRequest {
+                kind: SeatKind::Engine,
+                display_name: "Greedy".to_string(),
+                engine_id: Some("greedy-v1".to_string()),
+                claim: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        added.participants[2].engine_id.as_deref(),
+        Some("greedy-v1"),
+        "an engine seat keeps its engine_id"
+    );
 }

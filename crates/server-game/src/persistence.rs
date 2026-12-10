@@ -164,7 +164,7 @@ struct PersistedGame {
 }
 
 fn default_move_time_limit_seconds() -> u64 {
-    crate::game_state::DEFAULT_MOVE_TIME_LIMIT_SECONDS
+    api::settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS
 }
 
 pub async fn connect(database_url: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
