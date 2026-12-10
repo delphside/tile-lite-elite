@@ -83,7 +83,8 @@ pub fn save_authenticated(remembered_name: Option<String>, token: &str, stay_log
 }
 
 /// Drops the token from both stores, keeping any remembered display name.
-/// For logging out, and for a token the server has stopped accepting.
+/// For logging out, a password change, and a token the server has stopped
+/// accepting.
 pub fn clear_tokens() {
     let remembered_name = load().remembered_name;
     save(&StoredAuth {
