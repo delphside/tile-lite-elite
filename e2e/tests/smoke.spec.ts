@@ -229,6 +229,32 @@ test('with "Stay logged in", a new tab is already signed in', async ({ context, 
   await other.close();
 });
 
+// A password change ends every session for the player, this one included
+// (ACC-6), so the client drops its token from both stores, as logging out
+// does. The server already refuses the stale token, so a reload would show the
+// login screen whether or not the client cleared it: reading the stores is
+// what can fail (#657 R1).
+for (const stayLoggedIn of [false, true]) {
+  test(`a password change clears the token from both stores${stayLoggedIn ? ' with "Stay logged in"' : ''}`, async ({ page }) => {
+    await register(page, uniqueName(stayLoggedIn ? 'pwstay' : 'pwtab'), { stayLoggedIn });
+
+    await page.getByRole('button', { name: 'Edit user details' }).click();
+    await page.getByPlaceholder('Current password').fill(TEST_PASSWORD);
+    await page.getByPlaceholder('New password', { exact: true }).fill(`${TEST_PASSWORD}-2`);
+    await page.getByPlaceholder('Confirm new password').fill(`${TEST_PASSWORD}-2`);
+    await page.getByRole('button', { name: 'Update password' }).click();
+    await expect(page.locator('.auth-panel')).toBeVisible();
+
+    const stores = await page.evaluate(() => ({
+      persistent: localStorage.getItem('tile_lite_elite_auth'),
+      tab: sessionStorage.getItem('tile_lite_elite_session_token'),
+    }));
+    const persistentToken = stores.persistent === null ? null : JSON.parse(stores.persistent).session_token ?? null;
+    expect(persistentToken, 'localStorage holds no token').toBeNull();
+    expect(stores.tab, 'sessionStorage holds no token').toBeNull();
+  });
+}
+
 test('Play Greedy Bot starts a game and renders the board', async ({ page }) => {
   await register(page, uniqueName('bot'));
 
