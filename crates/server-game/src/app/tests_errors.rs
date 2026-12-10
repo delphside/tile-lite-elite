@@ -934,12 +934,12 @@ async fn a_value_outside_a_stated_limit_names_the_field_value_and_limit() {
         seat(SeatKind::Human, "B", Some(SeatClaim::Open)),
     ];
 
+    use api::settings::{MAX_MOVE_TIME_LIMIT_SECONDS, MIN_MOVE_TIME_LIMIT_SECONDS};
+
+    // One second beyond each limit is refused, naming the limit it broke.
     for (requested, limit) in [
-        (5, crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS),
-        (
-            crate::game_state::MAX_MOVE_TIME_LIMIT_SECONDS + 1,
-            crate::game_state::MAX_MOVE_TIME_LIMIT_SECONDS,
-        ),
+        (MIN_MOVE_TIME_LIMIT_SECONDS - 1, MIN_MOVE_TIME_LIMIT_SECONDS),
+        (MAX_MOVE_TIME_LIMIT_SECONDS + 1, MAX_MOVE_TIME_LIMIT_SECONDS),
     ] {
         let reply = call(
             &app,
@@ -957,19 +957,18 @@ async fn a_value_outside_a_stated_limit_names_the_field_value_and_limit() {
         assert_eq!(violation["reason"], "MOVE_TIME_LIMIT_OUT_OF_RANGE");
     }
 
-    // A value inside the limit succeeds.
-    let ok = call(
-        &app,
-        Method::POST,
-        "/games",
-        Some(&alice.session_token),
-        Some(game_request(
-            seats,
-            Some(crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS),
-        )),
-    )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    // Exactly the minimum and exactly the maximum succeed.
+    for accepted in [MIN_MOVE_TIME_LIMIT_SECONDS, MAX_MOVE_TIME_LIMIT_SECONDS] {
+        let ok = call(
+            &app,
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            Some(game_request(seats.clone(), Some(accepted))),
+        )
+        .await;
+        assert_eq!(ok.status, StatusCode::OK, "{accepted}: {}", ok.text);
+    }
 }
 
 // --- T5, T20, T7, T15: a response is always a result --------------------------

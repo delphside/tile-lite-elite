@@ -116,12 +116,18 @@ pub(crate) async fn add_seat_to_game(
             _ => request.display_name,
         };
 
+        // Only an engine seat has an engine: a human seat with one would not
+        // be rated.
+        let engine_id = match request.kind {
+            api::SeatKind::Engine => request.engine_id,
+            api::SeatKind::Human => None,
+        };
         let participant = ParticipantState {
             seat_number: 0, // GameSession::add_seat assigns the real number
             kind: request.kind,
             display_name,
             player_id: None,
-            engine_id: request.engine_id,
+            engine_id,
             score: 0,
             rack: rules_shared::Rack::default(),
             resigned: false,

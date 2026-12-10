@@ -210,6 +210,12 @@ pub(crate) async fn create_game(
                 Some(api::SeatClaim::Email { email }) => Some(email.clone()),
                 _ => None,
             };
+            // Only an engine seat has an engine; a human seat is rated by its
+            // player_id, and a seat with both is not rated at all.
+            let engine_id = match seat.kind {
+                api::SeatKind::Engine => seat.engine_id,
+                api::SeatKind::Human => None,
+            };
             ParticipantState {
                 seat_number: seat_number as u8,
                 kind: seat.kind,
@@ -225,7 +231,7 @@ pub(crate) async fn create_game(
                     .map(|player| player.display_name.clone())
                     .unwrap_or(seat.display_name),
                 player_id,
-                engine_id: seat.engine_id,
+                engine_id,
                 score: 0,
                 rack: rules_shared::Rack::default(),
                 resigned: false,
@@ -246,27 +252,26 @@ pub(crate) async fn create_game(
     // from them. Not reachable through the UI, which offers a fixed set of
     // choices — this guards what the API accepts from any other client.
     let move_time_limit_seconds = match request.move_time_limit_seconds {
-        None => crate::game_state::DEFAULT_MOVE_TIME_LIMIT_SECONDS,
+        None => api::settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS,
         Some(requested)
-            if (crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS
-                ..=crate::game_state::MAX_MOVE_TIME_LIMIT_SECONDS)
+            if (api::settings::MIN_MOVE_TIME_LIMIT_SECONDS
+                ..=api::settings::MAX_MOVE_TIME_LIMIT_SECONDS)
                 .contains(&requested) =>
         {
             requested
         }
         Some(requested) => {
-            let (limit, field_value) = if requested < crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS
-            {
-                (crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS, requested)
+            let (limit, field_value) = if requested < api::settings::MIN_MOVE_TIME_LIMIT_SECONDS {
+                (api::settings::MIN_MOVE_TIME_LIMIT_SECONDS, requested)
             } else {
-                (crate::game_state::MAX_MOVE_TIME_LIMIT_SECONDS, requested)
+                (api::settings::MAX_MOVE_TIME_LIMIT_SECONDS, requested)
             };
             return Err(ApiProblem::new(
                 Reason::MoveTimeLimitOutOfRange,
                 format!(
                     "move_time_limit_seconds must be between {} and {} seconds (got {requested})",
-                    crate::game_state::MIN_MOVE_TIME_LIMIT_SECONDS,
-                    crate::game_state::MAX_MOVE_TIME_LIMIT_SECONDS,
+                    api::settings::MIN_MOVE_TIME_LIMIT_SECONDS,
+                    api::settings::MAX_MOVE_TIME_LIMIT_SECONDS,
                 ),
             )
             .with_violation("move_time_limit_seconds", field_value, limit));

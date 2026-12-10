@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub mod settings;
+
 /// The API contract version this build implements. Both server and client
 /// binaries embed whatever this constant was at *their own* build time, so
 /// comparing a client's compiled-in value against what a server reports at

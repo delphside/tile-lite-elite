@@ -952,11 +952,7 @@ pub fn RootApp() -> Element {
                         // that made the request — so the client just needs
                         // to drop its own local copy, same as a manual
                         // logout, and prompt a fresh login.
-                        let stored = crate::local_storage::load();
-                        crate::local_storage::save(&crate::local_storage::StoredAuth {
-                            remembered_name: stored.remembered_name,
-                            session_token: None,
-                        });
+                        crate::local_storage::clear_tokens();
                         clear_session_state(
                             session,
                             game,
