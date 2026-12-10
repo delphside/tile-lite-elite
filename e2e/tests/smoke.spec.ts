@@ -233,7 +233,9 @@ test('with "Stay logged in", a new tab is already signed in', async ({ context, 
 // (ACC-6), so the client drops its token from both stores, as logging out
 // does. The server already refuses the stale token, so a reload would show the
 // login screen whether or not the client cleared it: reading the stores is
-// what can fail (#657 R1).
+// what can fail (#657 R1). Main already cleared the localStorage token, so the
+// "Stay logged in" case guards that half; the other case is the one that was
+// red.
 for (const stayLoggedIn of [false, true]) {
   test(`a password change clears the token from both stores${stayLoggedIn ? ' with "Stay logged in"' : ''}`, async ({ page }) => {
     await register(page, uniqueName(stayLoggedIn ? 'pwstay' : 'pwtab'), { stayLoggedIn });
