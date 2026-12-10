@@ -265,7 +265,7 @@ pub struct CreateGameRequest {
     pub language: Option<String>,
     pub board_layout: Option<String>,
     /// How long a seat may sit on its turn before being auto-retired.
-    /// `None` falls back to the server default (72 hours).
+    /// `None` falls back to `settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS`.
     pub move_time_limit_seconds: Option<u64>,
 }
 

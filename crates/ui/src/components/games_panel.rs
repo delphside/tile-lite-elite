@@ -9,9 +9,10 @@ use std::collections::HashMap;
 
 const DEFAULT_ENGINE_ID: &str = "greedy-v1";
 
-/// The form's default and bounds on the move time limit, in hours: the
-/// server's own limits (`api::settings`), so the form can refuse what the
-/// server would rather than send it and report the refusal afterwards.
+/// Whole hours in a move time limit, rounded down. The form takes its default
+/// and bounds from the server's own limits (`api::settings`) through this, so
+/// it refuses what the server would rather than sending it and reporting the
+/// refusal afterwards; that holds while the limits are whole hours.
 fn hours_from_seconds(seconds: u64) -> u32 {
     (seconds / 3600) as u32
 }

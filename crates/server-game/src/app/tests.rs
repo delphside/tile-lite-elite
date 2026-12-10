@@ -8298,7 +8298,7 @@ async fn creating_a_game_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rat
     }
 
     accept_the_invitation_to(app.clone(), &created.id, &bob).await;
-    send_json_auth(
+    let started = send_json_auth(
         app.clone(),
         Method::POST,
         &format!("/games/{}/start", created.id),
@@ -8306,6 +8306,7 @@ async fn creating_a_game_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rat
         &StartGameRequest::default(),
     )
     .await;
+    assert_eq!(started.status(), StatusCode::OK);
     resign(app, &created.id, &alice, 0).await;
 
     assert_eq!(games_rated_for_player(&state, &alice).await, 1);
@@ -8407,7 +8408,7 @@ async fn adding_a_seat_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rated
     .await;
     assert_eq!(invited.status(), StatusCode::OK);
     accept_the_invitation_to(app.clone(), &waiting.game.id, &carol).await;
-    send_json_auth(
+    let started = send_json_auth(
         app.clone(),
         Method::POST,
         &format!("/games/{}/start", waiting.game.id),
@@ -8415,6 +8416,7 @@ async fn adding_a_seat_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rated
         &StartGameRequest::default(),
     )
     .await;
+    assert_eq!(started.status(), StatusCode::OK);
     resign(app.clone(), &waiting.game.id, &waiting.alice, 0).await;
     resign(app, &waiting.game.id, &waiting.bob, 1).await;
 
