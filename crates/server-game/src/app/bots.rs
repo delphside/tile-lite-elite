@@ -288,9 +288,8 @@ impl GameLink for InProcessLink {
         let elapsed_us = self.microseconds_since_view();
         let sent = game_service::submit_with(&self.state, &self.game_id, |game| {
             require_own_engine_seat(game, seat, &message)?;
-            let submission = Submission::new(GameCommand::sent_by(None, message.clone()))
-                .without_state()
-                .with_snapshot();
+            let submission =
+                Submission::new(GameCommand::sent_by(None, message.clone())).with_snapshot();
             Ok(match elapsed_us {
                 Some(elapsed_us) => submission.measured(elapsed_us),
                 None => submission,

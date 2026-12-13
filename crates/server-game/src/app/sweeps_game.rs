@@ -40,12 +40,11 @@ pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
             // process, so this is what tells a reader which game a panic
             // interrupted rather than only which one last succeeded.
             tracing::debug!(game_id = %game.id, "examining for overdue-turn retirement");
-            Ok(Some(
-                Submission::new(GameCommand::System(SystemMessage::TimeOut {
+            Ok(Some(Submission::new(GameCommand::System(
+                SystemMessage::TimeOut {
                     seat: game.current_seat,
-                }))
-                .without_state(),
-            ))
+                },
+            ))))
         })
         .await;
         match result {
@@ -137,10 +136,9 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
             });
             // Recorded in the game so it is not sent twice; moves no version, as
             // no client is shown anything.
-            Ok(Some(
-                Submission::new(GameCommand::System(SystemMessage::ReminderSent { seat }))
-                    .without_state(),
-            ))
+            Ok(Some(Submission::new(GameCommand::System(
+                SystemMessage::ReminderSent { seat },
+            ))))
         })
         .await;
         match (result, found) {
@@ -215,12 +213,11 @@ pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
         _ => return,
     }
     let result = submit_if(state, game_id, |game| {
-        Ok(Some(
-            Submission::new(GameCommand::System(SystemMessage::TimeOut {
+        Ok(Some(Submission::new(GameCommand::System(
+            SystemMessage::TimeOut {
                 seat: game.current_seat,
-            }))
-            .without_state(),
-        ))
+            },
+        ))))
     })
     .await;
     if let Ok(Some(_)) = result {

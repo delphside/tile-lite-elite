@@ -704,10 +704,10 @@ fn run_games(
             );
         }
         GamesAction::ForceEnd { game_id } => {
-            // The server returns the whole finished game, not just a status
-            // code — worth showing, since the scores are the one thing an
-            // operator wants to see after ending a game by hand.
-            let finished: api::GameStateDto = check_response(
+            // The server returns the game as the force-end left it, not just
+            // a status code — worth showing, since the scores are the one
+            // thing an operator wants to see after ending a game by hand.
+            let finished: api::AdminGameSummaryDto = check_response(
                 client
                     .post(format!("{server}/admin/games/{game_id}/force-end"))
                     .send()
@@ -726,8 +726,8 @@ fn run_games(
     Ok(())
 }
 
-fn describe_final_scores(game: &api::GameStateDto) -> String {
-    let mut seats: Vec<&api::ParticipantDto> = game.participants.iter().collect();
+fn describe_final_scores(game: &api::AdminGameSummaryDto) -> String {
+    let mut seats: Vec<&api::AdminParticipantDto> = game.participants.iter().collect();
     seats.sort_by_key(|seat| seat.seat_number);
     seats
         .iter()

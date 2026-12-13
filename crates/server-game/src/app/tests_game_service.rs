@@ -99,8 +99,14 @@ pub(super) async fn version_of(state: &AppState, game_id: &str) -> i64 {
         .version()
 }
 
-fn published(events: &mut broadcast::Receiver<GameEventDto>) -> Vec<GameEventDto> {
-    std::iter::from_fn(|| events.try_recv().ok()).collect()
+/// A subscription to a game's channel, as `ALICE` sees it, with the opening
+/// state taken: what [`published`] returns is what was told after it.
+pub(super) async fn subscribed(state: &AppState, game_id: &str) -> super::events::GameUpdates {
+    let mut updates = super::events::updates_for(state, game_id, &PlayerId(ALICE.to_string()))
+        .await
+        .expect("the creator may watch the game");
+    assert!(updates.next().await.is_some(), "the opening state");
+    updates
 }
 
 pub(super) fn fail_next_saves(state: &AppState, errors: impl IntoIterator<Item = sqlx::Error>) {
@@ -244,7 +250,7 @@ async fn a_force_end_after_the_start_logs_finished_for_the_administrator_and_a_s
 async fn a_hide_and_a_reminder_log_a_row_without_moving_the_version_or_publishing() {
     let state = create_test_state(&test_database_url()).await;
     let id = started_game(&state).await;
-    let mut events = state.events.subscribe();
+    let mut events = subscribed(&state, &id).await;
     let version = version_of(&state, &id).await;
 
     submit(&state, &id, system(SystemMessage::ReminderSent { seat: 0 }))
@@ -254,7 +260,7 @@ async fn a_hide_and_a_reminder_log_a_row_without_moving_the_version_or_publishin
         .await
         .expect("the game ends");
     let ended = version_of(&state, &id).await;
-    published(&mut events);
+    published(&mut events).await;
     submit(&state, &id, from(ALICE, GameMessage::Hide { seat: None }))
         .await
         .expect("a creator with no seat hides a finished game");
@@ -277,7 +283,7 @@ async fn a_hide_and_a_reminder_log_a_row_without_moving_the_version_or_publishin
     assert_eq!(rows[4].seq, 5);
     assert_eq!(version_of(&state, &id).await, ended);
     assert!(
-        published(&mut events).is_empty(),
+        published(&mut events).await.is_empty(),
         "no client is shown a hide"
     );
 }
@@ -286,7 +292,7 @@ async fn a_hide_and_a_reminder_log_a_row_without_moving_the_version_or_publishin
 async fn an_answer_that_changes_nothing_saves_logs_and_publishes_nothing() {
     let state = create_test_state(&test_database_url()).await;
     let id = started_game(&state).await;
-    let mut events = state.events.subscribe();
+    let mut events = subscribed(&state, &id).await;
     let (rows, version) = (log(&state, &id).await.len(), version_of(&state, &id).await);
 
     // A second start, and a keep after the start: successes that apply nothing.
@@ -304,14 +310,14 @@ async fn an_answer_that_changes_nothing_saves_logs_and_publishes_nothing() {
 
     assert_eq!(log(&state, &id).await.len(), rows);
     assert_eq!(version_of(&state, &id).await, version);
-    assert!(published(&mut events).is_empty());
+    assert!(published(&mut events).await.is_empty());
 }
 
 #[tokio::test]
 async fn a_refused_message_changes_nothing_and_leaves_no_row_and_no_flag() {
     let state = create_test_state(&test_database_url()).await;
     let id = started_game(&state).await;
-    let mut events = state.events.subscribe();
+    let mut events = subscribed(&state, &id).await;
     let (rows, version) = (log(&state, &id).await.len(), version_of(&state, &id).await);
 
     // Bob's seat is not on turn.
@@ -329,47 +335,51 @@ async fn a_refused_message_changes_nothing_and_leaves_no_row_and_no_flag() {
     assert_eq!(game.version(), version);
     assert!(!game.is_unsaved());
     drop(game);
-    assert!(published(&mut events).is_empty());
+    assert!(published(&mut events).await.is_empty());
 }
 
 #[tokio::test]
-async fn a_change_is_published_once_it_is_saved_as_the_event_the_old_broadcasts_were() {
+async fn a_change_is_published_once_it_is_saved_with_the_event_that_made_it() {
     let state = create_test_state(&test_database_url()).await;
     let id = waiting_game(&state).await;
-    let mut events = state.events.subscribe();
+    let mut events = subscribed(&state, &id).await;
 
+    let mut told = Vec::new();
     submit(&state, &id, from(ALICE, GameMessage::Start))
         .await
         .unwrap();
+    told.extend(published(&mut events).await);
     submit(&state, &id, from(ALICE, GameMessage::Pass { seat: 0 }))
         .await
         .unwrap();
+    told.extend(published(&mut events).await);
     submit(&state, &id, system(SystemMessage::AdminForceEnd))
         .await
         .unwrap();
+    told.extend(published(&mut events).await);
 
-    let sent = published(&mut events);
-    assert!(
-        matches!(sent[0], GameEventDto::GameStarted { .. }),
-        "{sent:?}"
-    );
-    assert!(
-        matches!(sent[1], GameEventDto::StateUpdated { .. }),
-        "{sent:?}"
-    );
-    assert!(
-        matches!(sent[2], GameEventDto::GameFinished { .. }),
-        "{sent:?}"
-    );
-    assert_eq!(sent.len(), 3);
-    let versions: Vec<i64> = sent
+    let states: Vec<_> = told
         .iter()
-        .map(|event| match event {
-            GameEventDto::GameStarted { game }
-            | GameEventDto::StateUpdated { game }
-            | GameEventDto::GameFinished { game } => game.version,
+        .map(|update| match update {
+            game_wire::GameUpdate::Game { view, because } => (view.version, view.status, because),
+            other => panic!("only states are told of a change: {other:?}"),
         })
         .collect();
+    assert_eq!(states.len(), 3, "{told:?}");
+    assert!(matches!(
+        states[0].2,
+        Some(api::game::GameEventDto::Started)
+    ));
+    assert!(matches!(
+        states[1].2,
+        Some(api::game::GameEventDto::Passed { .. })
+    ));
+    assert!(matches!(
+        states[2].2,
+        Some(api::game::GameEventDto::Finished { .. })
+    ));
+    assert_eq!(states[2].1, game_wire::GameStatus::Finished);
+    let versions: Vec<i64> = states.iter().map(|state| state.0).collect();
     assert_eq!(versions, [2, 3, 4], "each carries the version it made");
 }
 
@@ -426,7 +436,7 @@ async fn deleting_a_game_deletes_its_log_and_a_message_after_it_saves_nothing() 
 async fn a_save_that_fails_for_good_is_not_retried_and_answers_503_with_the_game_reloaded() {
     let state = create_test_state(&test_database_url()).await;
     let id = started_game(&state).await;
-    let mut events = state.events.subscribe();
+    let mut events = subscribed(&state, &id).await;
     let (rows, version) = (log(&state, &id).await.len(), version_of(&state, &id).await);
     fail_next_saves(&state, [broken(), broken()]);
 
@@ -460,7 +470,7 @@ async fn a_save_that_fails_for_good_is_not_retried_and_answers_503_with_the_game
     assert!(!game.is_unsaved());
     drop(game);
     assert_eq!(log(&state, &id).await.len(), rows);
-    assert!(published(&mut events).is_empty());
+    assert!(published(&mut events).await.is_empty());
 
     // And it can be sent again.
     state.save_failures.lock().unwrap().clear();
@@ -470,14 +480,14 @@ async fn a_save_that_fails_for_good_is_not_retried_and_answers_503_with_the_game
     assert_eq!(version_of(&state, &id).await, version + 1);
     let rows = log(&state, &id).await;
     assert_eq!(rows.last().unwrap().seq, rows.len() as i64, "no gap in seq");
-    assert_eq!(published(&mut events).len(), 1);
+    assert_eq!(published(&mut events).await.len(), 1);
 }
 
 #[tokio::test]
 async fn a_transient_failure_is_retried_in_place_and_the_change_happens_once() {
     let state = create_test_state(&test_database_url()).await;
     let id = started_game(&state).await;
-    let mut events = state.events.subscribe();
+    let mut events = subscribed(&state, &id).await;
     let version = version_of(&state, &id).await;
     fail_next_saves(&state, [busy(), busy()]);
 
@@ -489,14 +499,14 @@ async fn a_transient_failure_is_retried_in_place_and_the_change_happens_once() {
     assert_eq!(version_of(&state, &id).await, version + 1);
     let rows = log(&state, &id).await;
     assert_eq!(kinds(&rows), ["created", "started", "passed"]);
-    assert_eq!(published(&mut events).len(), 1);
+    assert_eq!(published(&mut events).await.len(), 1);
 }
 
 #[tokio::test]
 async fn a_transient_failure_that_remains_gives_up_after_the_attempts_and_reloads() {
     let state = create_test_state(&test_database_url()).await;
     let id = started_game(&state).await;
-    let mut events = state.events.subscribe();
+    let mut events = subscribed(&state, &id).await;
     let version = version_of(&state, &id).await;
     fail_next_saves(&state, (0..game_service::SAVE_ATTEMPTS + 1).map(|_| busy()));
 
@@ -516,7 +526,7 @@ async fn a_transient_failure_that_remains_gives_up_after_the_attempts_and_reload
     );
     assert_eq!(version_of(&state, &id).await, version);
     assert_eq!(log(&state, &id).await.len(), 2);
-    assert!(published(&mut events).is_empty());
+    assert!(published(&mut events).await.is_empty());
 }
 
 #[tokio::test]
@@ -713,7 +723,7 @@ async fn every_message_that_changes_a_game_leaves_a_row_naming_who_made_the_chan
 
     // And the game, read back over the wire, is at the version of its last
     // change that moved one: the hide moved none.
-    let game: api::GameStateDto = read_json(
+    let game: api::game::GameStateDto = read_json(
         send_empty_auth(
             app,
             Method::GET,
@@ -734,7 +744,7 @@ async fn an_engines_turns_are_logged_with_no_actor_and_published_one_at_a_time()
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
     let alice = super::tests::register_player(app.clone(), "Alice").await;
-    let created: api::GameStateDto = read_json(
+    let created: api::game::GameStateDto = read_json(
         send_json_auth(
             app.clone(),
             Method::POST,
@@ -765,7 +775,7 @@ async fn an_engines_turns_are_logged_with_no_actor_and_published_one_at_a_time()
         .await,
     )
     .await;
-    let mut events = state.events.subscribe();
+    let mut events = watch(&state, &created.id, &alice).await;
 
     let started = send_start(app, &alice.session_token, &created.id).await;
     assert_eq!(started.status(), StatusCode::OK);
@@ -787,22 +797,24 @@ async fn an_engines_turns_are_logged_with_no_actor_and_published_one_at_a_time()
             .all(|row| row.actor_id.is_none() && row.kind != "created"),
         "an engine seat has no account: {turns:?}"
     );
-    // One version for each row that moved it, in order, and one broadcast
-    // for each of them.
+    // One version for each row that moved it, in order.
     let versions: Vec<i64> = rows.iter().map(|row| row.version).collect();
     assert_eq!(versions, (1..=rows.len() as i64).collect::<Vec<_>>());
     // The last change is published once its lock is let go, a moment after it
-    // is saved, so wait for it.
-    let mut broadcasts = 0;
+    // is saved, so wait for it: the channel holds the newest state, which is
+    // the one that finished the game.
+    let last = rows.len() as i64;
     tokio::time::timeout(Duration::from_secs(60), async {
-        while broadcasts < rows.len() - 1 {
-            broadcasts += published(&mut events).len();
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        loop {
+            match events.next().await {
+                Some(game_wire::GameUpdate::Game { view, .. }) if view.version == last => break,
+                Some(_) => {}
+                None => panic!("the stream ended"),
+            }
         }
     })
     .await
-    .expect("every change is broadcast");
-    assert_eq!(broadcasts, rows.len() - 1);
+    .expect("the last change is published");
 }
 
 /// What a route that reads the seat it added needs without a second read of the
@@ -905,7 +917,7 @@ async fn every_reader_of_a_game_that_is_stuck_unsaved_gets_503_or_leaves_it_out_
     );
 
     // Lists leave it out, for the player and for the administrator.
-    let listed: Vec<api::GameSummaryDto> = read_json(
+    let listed: Vec<api::game::GameSummaryDto> = read_json(
         send_empty_auth(
             app.clone(),
             Method::GET,
@@ -947,7 +959,7 @@ async fn every_reader_of_a_game_that_is_stuck_unsaved_gets_503_or_leaves_it_out_
         .execute(&state.db)
         .await
         .unwrap();
-    let again: api::GameStateDto = read_json(
+    let again: api::game::GameStateDto = read_json(
         send_empty_auth(
             app,
             Method::GET,

@@ -135,7 +135,7 @@ fn a_player_who_holds_two_seats_sees_both_racks_and_nobody_else_does() {
 }
 
 #[test]
-fn the_creator_without_a_seat_and_an_outsider_see_no_rack_and_no_chat() {
+fn the_creator_without_a_seat_and_an_outsider_see_no_rack_and_only_the_creator_the_chat() {
     let game = started(vec![seat_of(ALICE), seat_of(BOB)], CAROL);
 
     for viewer in [Some(id(CAROL)), Some(id(ERIN)), None] {
@@ -144,7 +144,14 @@ fn the_creator_without_a_seat_and_an_outsider_see_no_rack_and_no_chat() {
             racks(&view).iter().all(|rack| !visible(rack)),
             "no rack for {viewer:?}"
         );
-        assert!(view.messages.is_empty(), "no chat for {viewer:?}");
+        // GAME-12: the chat is read by whoever may post it, and the creator
+        // may, seated or not; a stranger and a visitor with no account may not.
+        let may_chat = viewer == Some(id(CAROL));
+        assert_eq!(
+            view.messages.len(),
+            usize::from(may_chat),
+            "chat for {viewer:?}"
+        );
         // The board, the moves and the seats are shown.
         assert_eq!(view.seats.len(), 2);
         assert_eq!(view.game_id.0, "g1");
@@ -700,59 +707,4 @@ async fn an_update_converts_to_the_state_frame_with_its_game_and_because() {
     assert_eq!(frame["kind"], "state");
     assert_eq!(frame["game"]["id"], game_id);
     assert_eq!(frame["because"], serde_json::Value::Null);
-}
-
-// ---- the old broadcast, unchanged until the ui moves -------------------------
-
-#[tokio::test]
-async fn the_old_broadcast_still_carries_the_whole_game_in_the_old_frame() {
-    let state = create_test_state(&test_database_url()).await;
-    let game_id = started_game(&state).await;
-    let mut events = state.events.subscribe();
-    let mut updates = watching(&state, &game_id, ALICE).await;
-    next(&mut updates).await;
-
-    submit_pass(&state, &game_id).await;
-
-    // One old event for the one change, whatever the watch carries.
-    let event = events.try_recv().expect("the change is broadcast");
-    assert!(events.try_recv().is_err());
-    let text = serde_json::to_string(&redact_event(
-        event,
-        &ViewerAccess::Participant { seat_number: 0 },
-    ))
-    .unwrap();
-    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(frame["type"], "state_updated");
-    // The bytes the served ui reads: the tag first, then the game with its
-    // fields in order. What follows varies with the clock and the dealt racks.
-    let version = frame["game"]["version"].clone();
-    assert!(
-        text.starts_with(&format!(
-            r#"{{"type":"state_updated","game":{{"id":"{game_id}","version":{version},"status":"active","creator_player_id":"{ALICE}","variant":"official","language":"#
-        )),
-        "{text}"
-    );
-    let game = &frame["game"];
-    assert_eq!(game["id"], game_id);
-    for key in [
-        "version",
-        "participants",
-        "racks",
-        "moves",
-        "messages",
-        "turn_number",
-        "bag_count",
-    ] {
-        assert!(game.get(key).is_some(), "the old frame has `{key}`");
-    }
-    assert!(game.get("seats").is_none(), "and none of the new shape's");
-    // Redacted to seat 0: the other seat's rack is empty.
-    assert_eq!(game["racks"][1]["counts"], serde_json::json!([]));
-    assert!(
-        game["racks"][0]["counts"]
-            .as_array()
-            .is_some_and(|c| !c.is_empty())
-    );
-    next(&mut updates).await;
 }

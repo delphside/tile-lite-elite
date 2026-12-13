@@ -439,52 +439,9 @@ pub async fn get_rating_history(
         .collect())
 }
 
-/// Fills in `rating_before`/`rating_after` on every participant of a
-/// `Finished` game's DTO whose subject was actually rated by it — a no-op
-/// (no DB read at all) for a game still in progress, and leaves
-/// `None`/`None` for any seat whose ending skipped rating (see
-/// `settle_ratings`). Called right after `save_game` at the handful of
-/// call sites that can finish a game, so both the acting player's own HTTP
-/// response and the `GameFinished` broadcast carry the same rating info —
-/// letting the client show "your rating just moved" at the moment a game
-/// ends.
-pub async fn attach_rating_deltas(
-    pool: &Pool<Sqlite>,
-    dto: &mut api::GameStateDto,
-) -> Result<(), sqlx::Error> {
-    if dto.status != api::GameStatus::Finished {
-        return Ok(());
-    }
-    let rows = sqlx::query(
-        "select subject_kind, subject_id, rating_before, rating_after from rating_history where game_id = ?1",
-    )
-    .bind(&dto.id)
-    .fetch_all(pool)
-    .await?;
-
-    for row in rows {
-        let kind: String = row.get(0);
-        let id: String = row.get(1);
-        let before: f64 = row.get(2);
-        let after: f64 = row.get(3);
-        for participant in &mut dto.participants {
-            let is_match = match kind.as_str() {
-                "player" => participant.player_id.as_deref() == Some(id.as_str()),
-                "engine" => participant.engine_id.as_deref() == Some(id.as_str()),
-                _ => false,
-            };
-            if is_match {
-                participant.rating_before = Some(before);
-                participant.rating_after = Some(after);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// A player's rating right now: 1500 for one never rated, as
-/// [`attach_current_ratings`] has it. What a game's view shows of each account
-/// it mentions (`GameView::players`).
+/// `get_subject_stats` has it. What a game's view shows of each account it
+/// mentions (`GameView::players`).
 pub async fn current_player_rating(
     pool: &Pool<Sqlite>,
     player_id: &str,
@@ -496,53 +453,4 @@ pub async fn current_player_rating(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|r| r.get::<f64, _>(0)).unwrap_or(DEFAULT_RATING))
-}
-
-/// Fills in `current_rating` on every participant of a game's DTO with a
-/// resolvable subject (a `player_id` or an `engine_id`) — regardless of
-/// the game's own status, unlike `attach_rating_deltas`, since "what's
-/// this opponent's rating right now" is meaningful at any point in a
-/// game, not just once it's over. 1500 for a subject that's never been
-/// rated (matching `get_subject_stats`'s own default), `None` only for
-/// an unclaimed seat. One small query per distinct subject rather than
-/// one per seat, since a self-play game (e.g. a "Bot Showdown") would
-/// otherwise look the same subject up twice.
-pub async fn attach_current_ratings(
-    pool: &Pool<Sqlite>,
-    dto: &mut api::GameStateDto,
-) -> Result<(), sqlx::Error> {
-    let mut seen: std::collections::HashMap<(&'static str, String), f64> =
-        std::collections::HashMap::new();
-    for participant in &dto.participants {
-        let subject = match (&participant.player_id, &participant.engine_id) {
-            (Some(id), None) => Some(("player", id.clone())),
-            (None, Some(id)) => Some(("engine", id.clone())),
-            _ => None,
-        };
-        let Some((kind, id)) = subject else { continue };
-        if seen.contains_key(&(kind, id.clone())) {
-            continue;
-        }
-        let row = sqlx::query(
-            "select rating from player_ratings where subject_kind = ?1 and subject_id = ?2",
-        )
-        .bind(kind)
-        .bind(&id)
-        .fetch_optional(pool)
-        .await?;
-        seen.insert(
-            (kind, id),
-            row.map(|r| r.get::<f64, _>(0)).unwrap_or(DEFAULT_RATING),
-        );
-    }
-
-    for participant in &mut dto.participants {
-        let subject = match (&participant.player_id, &participant.engine_id) {
-            (Some(id), None) => Some(("player", id.clone())),
-            (None, Some(id)) => Some(("engine", id.clone())),
-            _ => None,
-        };
-        participant.current_rating = subject.and_then(|key| seen.get(&key).copied());
-    }
-    Ok(())
 }

@@ -19,8 +19,8 @@ use crate::app::tests::{
     send_admin, test_database_url,
 };
 use api::{
-    CreateSeatRequest, DirectionDto, MoveCandidateDto, PlayerActionDto, PositionDto, SeatClaim,
-    SeatKind, TileDto, TilePlacementDto,
+    CreateSeatRequest, DirectionDto, MoveCandidateDto, PositionDto, SeatClaim, SeatKind, TileDto,
+    TilePlacementDto,
 };
 use axum::body::Body;
 use axum::http::{Method, Request};
@@ -166,46 +166,16 @@ impl World {
                     })
                     .unwrap(),
                 ),
-                "/games/{game_id}/start" => Some(to_value(StartGameRequest::default()).unwrap()),
-                "/games/{game_id}/reorder-seats" => Some(
-                    to_value(SwapSeatsRequest {
-                        seat_a: 0,
-                        seat_b: 1,
-                    })
-                    .unwrap(),
-                ),
-                "/games/{game_id}/seats" => Some(to_value(engine_seat).unwrap()),
-                "/games/{game_id}/actions" => Some(
-                    to_value(GameActionRequest {
-                        seat_number: 1,
-                        action: PlayerActionDto::Pass,
-                    })
-                    .unwrap(),
-                ),
                 // A seat the game has no id for: anybody signed in gets past the
                 // route to `apply`, which answers 400, and a message that
                 // needs more than a session is refused 403 by its own rule.
                 "/games/{game_id}/messages" => {
                     Some(json!({"kind": "invitation_accepted", "seat": 99}))
                 }
-                "/games/{game_id}/chat" => Some(
-                    to_value(PostChatMessageRequest {
-                        body: "hello".to_string(),
-                    })
-                    .unwrap(),
-                ),
                 "/games/{game_id}/preview" => Some(
                     to_value(PreviewMoveRequest {
                         seat_number: 1,
                         candidate: one_tile,
-                    })
-                    .unwrap(),
-                ),
-                "/games/{game_id}/invite" => Some(
-                    to_value(InvitePlayerRequest {
-                        invited_display_name: Some("Bob".to_string()),
-                        invited_email: None,
-                        seat_number: 1,
                     })
                     .unwrap(),
                 ),
@@ -350,21 +320,6 @@ async fn every_handler_meets_the_level_its_route_declares() {
                     Expect::Status(403),
                 ));
                 cases.push(("a seated player", Some(&bob), Expect::Admitted));
-            }
-            Access::Creator => {
-                cases.push(("no token", None, Expect::Status(401)));
-                cases.push(("an unknown token", Some(&unknown), Expect::Status(401)));
-                cases.push((
-                    "a player outside the game",
-                    Some(&mallory),
-                    Expect::Status(403),
-                ));
-                cases.push((
-                    "a seated player who is not the creator",
-                    Some(&bob),
-                    Expect::Status(403),
-                ));
-                cases.push(("the creator", Some(&own), Expect::Admitted));
             }
             Access::Loopback => {
                 let uri = world.uri(&route);

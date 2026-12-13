@@ -1,7 +1,7 @@
+use api::game::{GameMessageDto, NewSeatDto};
 use api::{
-    BoardCellDto, CreateGameRequest, CreateSeatRequest, DirectionDto, GameActionRequest,
-    GameEventDto, GameStateDto, GameStatus, InvitePlayerRequest, MoveCandidateDto, ParticipantDto,
-    PositionDto, RackDto, SeatClaim, SeatKind, StartGameRequest, TileDto, TilePlacementDto,
+    BoardCellDto, CreateGameRequest, DirectionDto, GameStatus, MoveCandidateDto, PositionDto,
+    RackDto, SeatClaim, SeatKind, TileDto, TilePlacementDto,
 };
 use dioxus::prelude::*;
 use futures_util::StreamExt;
@@ -18,6 +18,9 @@ use tokio_tungstenite::connect_async;
 
 use crate::components::auth_panel::AuthPanel;
 use crate::components::games_panel::GamesPanel;
+use crate::game_adapter::{
+    self, Frame, GameStateDto, GameSummaryDto, InvitationPreviewDto, ParticipantDto, SeatInvitation,
+};
 use crate::views::{Home, ResetPassword, StatsView};
 
 const MAIN_CSS: Asset = asset!("/assets/styling/main.css");
@@ -47,6 +50,9 @@ const WEBSOCKET_RETRY_MS: u64 = 3000;
 /// The close code the server sends when the game being watched is deleted:
 /// 4000 plus the status (docs/4.4.3 *WebSocket*).
 const WEBSOCKET_GAME_DELETED: u16 = 4404;
+/// The close code the server sends when the account is not in the game it
+/// asked to watch, or no longer is: 4000 plus the status.
+const WEBSOCKET_NOT_IN_GAME: u16 = 4403;
 
 /// How a game's WebSocket ended, for the loop that keeps it open.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,7 +66,7 @@ enum Subscription {
 
 /// What a close code means for the reconnect loop.
 fn subscription_after_close(code: u16) -> Subscription {
-    if code == WEBSOCKET_GAME_DELETED {
+    if code == WEBSOCKET_GAME_DELETED || code == WEBSOCKET_NOT_IN_GAME {
         Subscription::GameGone
     } else {
         Subscription::Ended
@@ -176,7 +182,7 @@ pub fn RootApp() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let server_url = crate::config::server_url();
     let mut game = use_signal(|| None::<GameStateDto>);
-    let mut game_summaries = use_signal(Vec::<api::GameSummaryDto>::new);
+    let mut game_summaries = use_signal(Vec::<GameSummaryDto>::new);
     // Per-game "last seen chat message" watermark, for the unread-messages
     // indicator in the games list — purely local to this device/browser,
     // no server-side read-receipt concept. Loaded once at startup; kept in
@@ -236,7 +242,7 @@ pub fn RootApp() -> Element {
     // in `AuthPanel`'s logged-out modal has an inviter name to show even
     // before the visitor does anything.
     let mut pending_invite_id = use_signal(invite_id_from_url);
-    let mut invite_preview = use_signal(|| None::<api::InvitationPreviewDto>);
+    let mut invite_preview = use_signal(|| None::<InvitationPreviewDto>);
     let mut invite_preview_error = use_signal(|| None::<String>);
     let mut invite_preview_requested = use_signal(|| false);
 
@@ -420,7 +426,8 @@ pub fn RootApp() -> Element {
                     websocket_game_id,
                 )
                 .await;
-                // `4404`: the game was deleted. Stop, as docs/4.4.3 says,
+                // `4404`: the game was deleted; `4403`: it is not the
+                // account's to watch. Stop, as docs/4.4.3 says,
                 // rather than mark the app offline and retry every 3 s.
                 if matches!(ended, Ok(Subscription::GameGone)) {
                     break;
@@ -823,7 +830,6 @@ pub fn RootApp() -> Element {
     let server_url_for_chat = server_url.clone();
     let server_url_for_remove = server_url.clone();
     let server_url_for_reorder = server_url.clone();
-    let server_url_for_send_invitation = server_url.clone();
     let server_url_for_add_seat = server_url.clone();
     let server_url_for_remove_seat = server_url.clone();
     let server_url_for_withdraw_seat = server_url.clone();
@@ -1041,10 +1047,11 @@ pub fn RootApp() -> Element {
                                             let server_url = server_url_for_invite_accept.clone();
                                             let token = session().map(|current| current.session_token.clone());
                                             let Some(invitation_id) = pending_invite_id() else { return; };
+                                            let visitor = session().map(|current| current.player_id.clone()).unwrap_or_default();
                                             spawn(async move {
                                                 is_loading.set(true);
                                                 error_message.set(None);
-                                                match accept_invitation(&server_url, &invitation_id, token.as_deref()).await {
+                                                match accept_invitation_link(&server_url, &invitation_id, &visitor, token.as_deref()).await {
                                                     Ok(joined) => {
                                                         info_message.set(None);
                                                         websocket_game_id.set(None);
@@ -1242,13 +1249,13 @@ pub fn RootApp() -> Element {
                             is_loading.set(false);
                         });
                     },
-                    on_accept_invitation: move |invitation_id: String| {
+                    on_accept_invitation: move |invitation: SeatInvitation| {
                         let server_url = server_url_for_accept.clone();
                         let token = session().map(|current| current.session_token.clone());
                         spawn(async move {
                             is_loading.set(true);
                             error_message.set(None);
-                            match accept_invitation(&server_url, &invitation_id, token.as_deref()).await {
+                            match accept_invitation(&server_url, &invitation, token.as_deref()).await {
                                 Ok(joined) => {
                                     info_message.set(None);
                                     websocket_game_id.set(None);
@@ -1262,13 +1269,13 @@ pub fn RootApp() -> Element {
                             is_loading.set(false);
                         });
                     },
-                    on_reject_invitation: move |invitation_id: String| {
+                    on_reject_invitation: move |invitation: SeatInvitation| {
                         let server_url = server_url_for_reject.clone();
                         let token = session().map(|current| current.session_token.clone());
                         spawn(async move {
                             is_loading.set(true);
                             error_message.set(None);
-                            match reject_invitation(&server_url, &invitation_id, token.as_deref()).await {
+                            match reject_invitation(&server_url, &invitation, token.as_deref()).await {
                                 Ok(_) => {
                                     if let Ok(summaries) = load_game_summaries(&server_url, token.as_deref()).await {
                                         game_summaries.set(summaries);
@@ -1282,10 +1289,19 @@ pub fn RootApp() -> Element {
                     on_remove_game: move |game_id: String| {
                         let server_url = server_url_for_remove.clone();
                         let token = session().map(|current| current.session_token.clone());
+                        // The caller's own seat in the game, which the message
+                        // names; none for a creator who holds no seat.
+                        let viewer = session().map(|current| current.player_id.clone());
+                        let seat = game_summaries()
+                            .iter()
+                            .find(|summary| summary.id == game_id)
+                            .and_then(|summary| {
+                                game_adapter::viewers_seat(&summary.participants, viewer.as_deref())
+                            });
                         spawn(async move {
                             is_loading.set(true);
                             error_message.set(None);
-                            match remove_game(&server_url, &game_id, token.as_deref()).await {
+                            match remove_game(&server_url, &game_id, seat, token.as_deref()).await {
                                 Ok(_) => {
                                     // The removed game's row is about to
                                     // disappear from the list — if it was
@@ -1313,53 +1329,10 @@ pub fn RootApp() -> Element {
                             spawn(async move {
                                 is_loading.set(true);
                                 error_message.set(None);
-                                match swap_seats(&server_url, &current_game.id, seat_a, seat_b, token.as_deref())
+                                match swap_seats(&server_url, &current_game, seat_a, seat_b, token.as_deref())
                                     .await
                                 {
                                     Ok(updated) => apply_game_update(game, updated),
-                                    Err(error) => error_message.set(Some(error)),
-                                }
-                                is_loading.set(false);
-                            });
-                        }
-                    },
-                    // "Open seat" is the exact placeholder `add_seat_row`
-                    // (and the original pre-creation draft builder,
-                    // `build_seats`) both use for an Open-claim seat's
-                    // `display_name` — there's no dedicated field on
-                    // `ParticipantDto` recording a Named seat's claim, so
-                    // this reuses that same already-established convention
-                    // to tell "resend to this named person" from "this is an
-                    // open invitation" apart, rather than introducing a
-                    // second way to encode it. An Email seat *does* have a
-                    // dedicated field (`invited_email`), so that one's
-                    // unambiguous.
-                    on_send_invitation: move |seat_number: u8| {
-                        let server_url = server_url_for_send_invitation.clone();
-                        let current_game = game().clone();
-                        let token = session().map(|current| current.session_token.clone());
-                        if let Some(current_game) = current_game {
-                            let participant = current_game
-                                .participants
-                                .iter()
-                                .find(|participant| participant.seat_number == seat_number);
-                            let invited_email = participant.and_then(|p| p.invited_email.clone());
-                            let invited_display_name = if invited_email.is_some() {
-                                None
-                            } else {
-                                participant
-                                    .filter(|participant| participant.display_name != "Open seat")
-                                    .map(|participant| participant.display_name.clone())
-                            };
-                            spawn(async move {
-                                is_loading.set(true);
-                                error_message.set(None);
-                                match invite_player(&server_url, &current_game.id, seat_number, invited_display_name, invited_email, token.as_deref()).await {
-                                    Ok(_) => {
-                                        if let Ok(loaded) = load_game_by_id(&server_url, &current_game.id, token.as_deref()).await {
-                                            apply_game_update(game, loaded);
-                                        }
-                                    }
                                     Err(error) => error_message.set(Some(error)),
                                 }
                                 is_loading.set(false);
@@ -1396,7 +1369,7 @@ pub fn RootApp() -> Element {
                             spawn(async move {
                                 is_loading.set(true);
                                 error_message.set(None);
-                                match remove_seat(&server_url, &current_game.id, seat_number, token.as_deref()).await {
+                                match withdraw_seat(&server_url, &current_game, seat_number, token.as_deref()).await {
                                     Ok(updated) => apply_game_update(game, updated),
                                     Err(error) => error_message.set(Some(error)),
                                 }
@@ -1412,7 +1385,7 @@ pub fn RootApp() -> Element {
                             spawn(async move {
                                 is_loading.set(true);
                                 error_message.set(None);
-                                match withdraw_from_seat(&server_url, &current_game.id, seat_number, token.as_deref()).await {
+                                match withdraw_seat(&server_url, &current_game, seat_number, token.as_deref()).await {
                                     Ok(updated) => apply_game_update(game, updated),
                                     Err(error) => error_message.set(Some(error)),
                                 }
@@ -2137,10 +2110,12 @@ fn empty_live_game() -> GameStateDto {
         move_time_limit_seconds: 0,
         turn_started_at: 0,
         participants: vec![ParticipantDto {
+            seat_id: 0,
             seat_number: 0,
             kind: SeatKind::Human,
             display_name: "Open a game".to_string(),
             player_id: None,
+            addressee_id: None,
             engine_id: None,
             score: 0,
             invitation_status: None,
@@ -2185,7 +2160,7 @@ fn empty_live_game() -> GameStateDto {
 fn clear_session_state(
     mut session: Signal<Option<api::PlayerSessionDto>>,
     mut game: Signal<Option<GameStateDto>>,
-    mut game_summaries: Signal<Vec<api::GameSummaryDto>>,
+    mut game_summaries: Signal<Vec<GameSummaryDto>>,
     mut websocket_game_id: Signal<Option<String>>,
     dragging_tile_id: Signal<Option<usize>>,
     selected_blank_letter: Signal<Option<String>>,
@@ -2313,11 +2288,19 @@ pub(crate) async fn logout(server_url: &str, token: &str) {
     let _ = post_no_content(&format!("{server_url}/auth/logout"), Some(token), &()).await;
 }
 
+/// The caller's games and the seats anybody may take, as one list: the
+/// server keeps the two apart.
 async fn load_game_summaries(
     server_url: &str,
     token: Option<&str>,
-) -> Result<Vec<api::GameSummaryDto>, String> {
-    get_json_auth::<Vec<api::GameSummaryDto>>(&format!("{server_url}/games"), token).await
+) -> Result<Vec<GameSummaryDto>, String> {
+    let games =
+        get_json_auth::<Vec<api::game::GameSummaryDto>>(&format!("{server_url}/games"), token)
+            .await?;
+    let open_seats =
+        get_json_auth::<Vec<api::game::OpenSeatDto>>(&format!("{server_url}/open-seats"), token)
+            .await?;
+    Ok(game_adapter::list_from_dtos(&games, &open_seats))
 }
 
 pub(crate) async fn register_player(
@@ -2416,32 +2399,13 @@ pub(crate) async fn reset_password(
 
 /// Unauthenticated — see `api::game::InvitationPreviewDto`'s doc comment for
 /// why this is safe to call before the visitor has registered or logged in.
-///
-/// The server answers the new shape, tagged by what the link is for the
-/// visitor; this page still reads the old one, so it is mapped here until
-/// #268 moves the page onto the new DTOs (WP B). A link the visitor cannot use
-/// reads as one that is no longer pending, which the page already treats as
-/// unavailable.
 pub(crate) async fn preview_invitation(
     server_url: &str,
     invitation_id: &str,
-) -> Result<api::InvitationPreviewDto, String> {
-    use api::game::InvitationPreviewDto as Preview;
-    let preview: Preview =
+) -> Result<InvitationPreviewDto, String> {
+    let preview: api::game::InvitationPreviewDto =
         get_json(&format!("{server_url}/invitations/{invitation_id}/preview")).await?;
-    let (inviter, status) = match preview {
-        Preview::Open { inviter, .. } => (inviter, api::InvitationStatus::Pending),
-        // The page does not name the inviter for the addressee's own seat.
-        Preview::Yours { .. } => ("A player".to_string(), api::InvitationStatus::Pending),
-        Preview::Spent { inviter } => (inviter, api::InvitationStatus::Accepted),
-        Preview::Aborted { inviter } | Preview::Started { inviter } => {
-            (inviter, api::InvitationStatus::Cancelled)
-        }
-    };
-    Ok(api::InvitationPreviewDto {
-        inviting_player_display_name: inviter,
-        status,
-    })
+    Ok(game_adapter::preview_from_dto(preview))
 }
 
 async fn validate_session(server_url: &str, session_token: &str) -> Result<api::PlayerDto, String> {
@@ -2456,7 +2420,10 @@ async fn load_game_by_id(
     game_id: &str,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    get_json_auth::<GameStateDto>(&format!("{server_url}/games/{game_id}"), token).await
+    let game =
+        get_json_auth::<api::game::GameStateDto>(&format!("{server_url}/games/{game_id}"), token)
+            .await?;
+    Ok(game_adapter::game_from_dto(&game))
 }
 
 /// A bare reachability probe — unlike `get_json`, doesn't care about the
@@ -2775,7 +2742,7 @@ async fn load_summaries_and_game(
     token: Option<&str>,
     preferred_game_id: Option<String>,
     game: Signal<Option<GameStateDto>>,
-    mut game_summaries: Signal<Vec<api::GameSummaryDto>>,
+    mut game_summaries: Signal<Vec<GameSummaryDto>>,
     mut info_message: Signal<Option<String>>,
     mut error_message: Signal<Option<String>>,
     dragging_tile_id: Signal<Option<usize>>,
@@ -2838,46 +2805,98 @@ async fn create_custom_game(
         board_layout: None,
         move_time_limit_seconds: submission.move_time_limit_seconds,
     };
-    post_json(&format!("{server_url}/games"), token, &request).await
+    let created: api::game::GameStateDto =
+        post_json(&format!("{server_url}/games"), token, &request).await?;
+    Ok(game_adapter::game_from_dto(&created))
 }
 
-/// Neither endpoint takes a request body (the invitation id in the path is
-/// all the server needs), but `post_json` always serializes a payload — `()`
-/// serializes to `null`, which the handlers simply never look at.
-async fn accept_invitation(
+/// Sends one message about a game and answers the game it produced, as the
+/// sender now sees it (71-03, *Closed by the client waiting*).
+async fn send_game_message(
     server_url: &str,
-    invitation_id: &str,
+    game_id: &str,
+    message: GameMessageDto,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/invitations/{invitation_id}/accept"),
+    let accepted: api::game::AcceptedDto = post_json(
+        &format!("{server_url}/games/{game_id}/messages"),
         token,
-        &(),
+        &message,
+    )
+    .await?;
+    Ok(game_adapter::game_from_dto(&accepted.game))
+}
+
+/// Takes a seat that was offered: the caller's own, which names them, or one
+/// anybody may take.
+async fn accept_invitation(
+    server_url: &str,
+    invitation: &SeatInvitation,
+    token: Option<&str>,
+) -> Result<GameStateDto, String> {
+    send_game_message(
+        server_url,
+        &invitation.game_id,
+        GameMessageDto::InvitationAccepted {
+            seat: invitation.seat,
+        },
+        token,
     )
     .await
 }
 
 async fn reject_invitation(
     server_url: &str,
-    invitation_id: &str,
+    invitation: &SeatInvitation,
     token: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    post_json(
-        &format!("{server_url}/invitations/{invitation_id}/reject"),
+) -> Result<GameStateDto, String> {
+    send_game_message(
+        server_url,
+        &invitation.game_id,
+        GameMessageDto::InvitationDeclined {
+            seat: invitation.seat,
+        },
+        token,
+    )
+    .await
+}
+
+/// Follows an emailed invitation link: claims it, which names the visitor the
+/// seat's addressee, then takes the seat. The claim accepts nothing for them
+/// (INV-5), so the two are two calls.
+async fn accept_invitation_link(
+    server_url: &str,
+    invitation_id: &str,
+    visitor_player_id: &str,
+    token: Option<&str>,
+) -> Result<GameStateDto, String> {
+    let claimed: api::game::AcceptedDto = post_json(
+        &format!("{server_url}/invitations/{invitation_id}/claim"),
         token,
         &(),
+    )
+    .await?;
+    let seat = game_adapter::seat_to_accept(&claimed.game, visitor_player_id)
+        .ok_or_else(|| "This invitation is no longer available.".to_string())?;
+    send_game_message(
+        server_url,
+        &claimed.game.id,
+        GameMessageDto::InvitationAccepted { seat },
+        token,
     )
     .await
 }
 
 /// Hides a finished game from the caller's own games list — see
-/// `crate::components::games_panel::game_row`'s "Remove" button.
+/// `crate::components::games_panel::game_row`'s "Remove" button. `seat` is the
+/// caller's own seat in it, none for a creator who holds no seat.
 async fn remove_game(
     server_url: &str,
     game_id: &str,
+    seat: Option<u32>,
     token: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    post_json(&format!("{server_url}/games/{game_id}/remove"), token, &()).await
+) -> Result<GameStateDto, String> {
+    send_game_message(server_url, game_id, GameMessageDto::Hide { seat }, token).await
 }
 
 async fn start_game(
@@ -2885,58 +2904,35 @@ async fn start_game(
     game_id: &str,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/games/{game_id}/start"),
-        token,
-        &StartGameRequest::default(),
-    )
-    .await
+    send_game_message(server_url, game_id, GameMessageDto::Start, token).await
 }
 
+/// Swaps two seats by the numbers the roster shows them under; the message
+/// names them by id.
 async fn swap_seats(
     server_url: &str,
-    game_id: &str,
+    game: &GameStateDto,
     seat_a: u8,
     seat_b: u8,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/games/{game_id}/reorder-seats"),
+    let (Some(a), Some(b)) = (
+        game_adapter::seat_id_of(game, seat_a),
+        game_adapter::seat_id_of(game, seat_b),
+    ) else {
+        return Err("That seat is no longer in the game.".to_string());
+    };
+    send_game_message(
+        server_url,
+        &game.id,
+        GameMessageDto::SeatsSwapped { a, b },
         token,
-        &api::SwapSeatsRequest { seat_a, seat_b },
     )
     .await
 }
 
-/// Sends (or resends, after a decline) the invitation for a seat that
-/// already exists in the roster — creator-only server-side. Both `None`
-/// invites any logged-in player (an `Open` seat); `invited_display_name`
-/// targets one specific person by name (a `Named` seat); `invited_email`
-/// targets a join-link address (an `Email` seat) — mutually exclusive, same
-/// as the request DTO itself.
-async fn invite_player(
-    server_url: &str,
-    game_id: &str,
-    seat_number: u8,
-    invited_display_name: Option<String>,
-    invited_email: Option<String>,
-    token: Option<&str>,
-) -> Result<serde_json::Value, String> {
-    post_json(
-        &format!("{server_url}/games/{game_id}/invite"),
-        token,
-        &InvitePlayerRequest {
-            invited_display_name,
-            invited_email,
-            seat_number,
-        },
-    )
-    .await
-}
-
-/// Adds a new seat to an already-created `Waiting` game — creator-only.
-/// Doesn't send its invitation; that's a separate `invite_player` call, so
-/// several additions can be staged before any of them go out.
+/// Adds a new seat to an already-created `Waiting` game — creator-only. An
+/// invited seat's invitation goes out with it.
 async fn add_seat(
     server_url: &str,
     game_id: &str,
@@ -2945,48 +2941,45 @@ async fn add_seat(
     claim: Option<SeatClaim>,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/games/{game_id}/seats"),
-        token,
-        &CreateSeatRequest {
-            kind,
-            display_name,
-            engine_id: None,
-            claim,
+    let seat = match (kind, claim) {
+        (SeatKind::Engine, _) => NewSeatDto::Bot {
+            player_id: "greedy-v1".to_string(),
         },
+        (SeatKind::Human, Some(SeatClaim::Named { display_name })) => {
+            NewSeatDto::ByName { display_name }
+        }
+        (SeatKind::Human, Some(SeatClaim::Email { email })) => NewSeatDto::ByEmail { email },
+        (SeatKind::Human, Some(SeatClaim::Open)) => NewSeatDto::Open,
+        (SeatKind::Human, Some(SeatClaim::Creator)) => NewSeatDto::Own,
+        // A human seat with no claim named by what was typed.
+        (SeatKind::Human, None) => NewSeatDto::ByName { display_name },
+    };
+    send_game_message(
+        server_url,
+        game_id,
+        GameMessageDto::SeatAdded { seat },
+        token,
     )
     .await
 }
 
 /// Removes a seat entirely — creator-only, works whether or not it's
-/// claimed (this is also how the creator kicks a confirmed participant).
-async fn remove_seat(
+/// claimed (this is also how the creator kicks a confirmed participant), and
+/// is how a holder gives their own seat back before the start.
+async fn withdraw_seat(
     server_url: &str,
-    game_id: &str,
+    game: &GameStateDto,
     seat_number: u8,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/games/{game_id}/seats/{seat_number}/remove"),
+    let Some(seat) = game_adapter::seat_id_of(game, seat_number) else {
+        return Err("That seat is no longer in the game.".to_string());
+    };
+    send_game_message(
+        server_url,
+        &game.id,
+        GameMessageDto::SeatWithdrawn { seat },
         token,
-        &(),
-    )
-    .await
-}
-
-/// Gives back a claimed seat voluntarily, before the game starts — only
-/// the seat's own holder may call this (not the creator, and not for the
-/// creator's own seat).
-async fn withdraw_from_seat(
-    server_url: &str,
-    game_id: &str,
-    seat_number: u8,
-    token: Option<&str>,
-) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/games/{game_id}/seats/{seat_number}/withdraw"),
-        token,
-        &(),
     )
     .await
 }
@@ -2999,10 +2992,11 @@ async fn force_resign_seat(
     seat_number: u8,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/games/{game_id}/seats/{seat_number}/force-resign"),
+    send_game_message(
+        server_url,
+        game_id,
+        GameMessageDto::ForceResign { seat: seat_number },
         token,
-        &(),
     )
     .await
 }
@@ -3012,7 +3006,7 @@ async fn abort_game(
     game_id: &str,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(&format!("{server_url}/games/{game_id}/abort"), token, &()).await
+    send_game_message(server_url, game_id, GameMessageDto::Abort, token).await
 }
 
 async fn submit_pass(
@@ -3020,31 +3014,29 @@ async fn submit_pass(
     game: &GameStateDto,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    let request = GameActionRequest {
-        seat_number: game.current_seat,
-        action: api::PlayerActionDto::Pass,
-    };
-    post_json(
-        &format!("{server_url}/games/{}/actions", game.id),
+    send_game_message(
+        server_url,
+        &game.id,
+        GameMessageDto::Pass {
+            seat: game.current_seat,
+        },
         token,
-        &request,
     )
     .await
 }
 
-/// Not routed through `submit_pass`/`submit_resign`'s `GameActionRequest`
-/// shape — chat has its own endpoint, not gated by turn ownership (see the
-/// matching note on the server's `post_chat_message` handler).
+/// Chat is not gated by turn ownership.
 async fn submit_chat_message(
     server_url: &str,
     game: &GameStateDto,
     body: String,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    post_json(
-        &format!("{server_url}/games/{}/chat", game.id),
+    send_game_message(
+        server_url,
+        &game.id,
+        GameMessageDto::ChatPosted { body },
         token,
-        &api::PostChatMessageRequest { body },
     )
     .await
 }
@@ -3058,14 +3050,11 @@ async fn submit_resign(
     // The viewer's *own* seat, not `current_seat` — resigning isn't turn-gated,
     // so on another player's turn this must still be the resigner's seat (the
     // server rejects acting on a seat you don't own).
-    let request = GameActionRequest {
-        seat_number,
-        action: api::PlayerActionDto::Resign,
-    };
-    post_json(
-        &format!("{server_url}/games/{}/actions", game.id),
+    send_game_message(
+        server_url,
+        &game.id,
+        GameMessageDto::Resign { seat: seat_number },
         token,
-        &request,
     )
     .await
 }
@@ -3076,14 +3065,14 @@ async fn submit_exchange(
     tiles: Vec<TileDto>,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    let request = GameActionRequest {
-        seat_number: game.current_seat,
-        action: api::PlayerActionDto::Exchange { tiles },
-    };
-    post_json(
-        &format!("{server_url}/games/{}/actions", game.id),
+    send_game_message(
+        server_url,
+        &game.id,
+        GameMessageDto::Exchange {
+            seat: game.current_seat,
+            tiles,
+        },
         token,
-        &request,
     )
     .await
 }
@@ -3095,13 +3084,8 @@ async fn submit_manual_move(
     direction: DirectionDto,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    let request = build_manual_move_request(game, staged, direction)?;
-    post_json(
-        &format!("{server_url}/games/{}/actions", game.id),
-        token,
-        &request,
-    )
-    .await
+    let message = build_manual_move_request(game, staged, direction)?;
+    send_game_message(server_url, &game.id, message, token).await
 }
 
 async fn post_json<T, R>(url: &str, token: Option<&str>, payload: &T) -> Result<R, String>
@@ -3216,11 +3200,12 @@ fn get_failure(
 mod websocket_close_tests {
     use super::*;
 
-    /// docs/4.4.3 *WebSocket*: `4404` stops the loop; every other close,
-    /// including the server's own `4500` and `1001`, is retried.
+    /// docs/4.4.3 *WebSocket*: `4404` and `4403` stop the loop; every other
+    /// close, including the server's own `4500` and `1001`, is retried.
     #[test]
-    fn only_a_deleted_game_stops_the_reconnect_loop() {
+    fn only_a_game_that_is_gone_or_not_yours_stops_the_reconnect_loop() {
         assert_eq!(subscription_after_close(4404), Subscription::GameGone);
+        assert_eq!(subscription_after_close(4403), Subscription::GameGone);
         for code in [1000, 1001, 1006, 4401, 4500] {
             assert_eq!(
                 subscription_after_close(code),
@@ -4147,15 +4132,12 @@ async fn subscribe_to_game_events_impl(
             Ok(text) => text,
             Err(_) => continue,
         };
-        let event =
-            serde_json::from_str::<GameEventDto>(text).map_err(|error| error.to_string())?;
-        let updated = match event {
-            GameEventDto::StateUpdated { game }
-            | GameEventDto::GameStarted { game }
-            | GameEventDto::GameFinished { game } => game,
-        };
-        if updated.id == game_id {
-            apply_game_update(game_signal, updated);
+        match game_adapter::frame_from_text(text)? {
+            Frame::Game(updated) if updated.id == game_id => {
+                apply_game_update(game_signal, *updated);
+            }
+            Frame::Removed(removed) if removed == game_id => return Ok(Subscription::GameGone),
+            Frame::Game(_) | Frame::Removed(_) | Frame::Other => {}
         }
     }
 
@@ -4195,15 +4177,12 @@ async fn subscribe_to_game_events_impl(
             WsMessage::Text(text) => text,
             WsMessage::Bytes(_) => continue,
         };
-        let event =
-            serde_json::from_str::<GameEventDto>(&text).map_err(|error| error.to_string())?;
-        let updated = match event {
-            GameEventDto::StateUpdated { game }
-            | GameEventDto::GameStarted { game }
-            | GameEventDto::GameFinished { game } => game,
-        };
-        if updated.id == game_id {
-            apply_game_update(game_signal, updated);
+        match game_adapter::frame_from_text(&text)? {
+            Frame::Game(updated) if updated.id == game_id => {
+                apply_game_update(game_signal, *updated);
+            }
+            Frame::Removed(removed) if removed == game_id => return Ok(Subscription::GameGone),
+            Frame::Game(_) | Frame::Removed(_) | Frame::Other => {}
         }
     }
 
@@ -4339,7 +4318,7 @@ fn build_manual_move_request(
     game: &GameStateDto,
     staged: &[StagedPlacementView],
     direction_hint: DirectionDto,
-) -> Result<GameActionRequest, String> {
+) -> Result<GameMessageDto, String> {
     if game.status != GameStatus::Active {
         return Err("Game is not active".to_string());
     }
@@ -4401,17 +4380,15 @@ fn build_manual_move_request(
         .collect::<Vec<_>>();
     tile_placements.sort_by_key(|p| p.offset);
 
-    Ok(GameActionRequest {
-        seat_number: game.current_seat,
-        action: api::PlayerActionDto::Place {
-            candidate: MoveCandidateDto {
-                start: PositionDto {
-                    x: start_x,
-                    y: start_y,
-                },
-                direction,
-                tiles: tile_placements,
+    Ok(GameMessageDto::Place {
+        seat: game.current_seat,
+        candidate: MoveCandidateDto {
+            start: PositionDto {
+                x: start_x,
+                y: start_y,
             },
+            direction,
+            tiles: tile_placements,
         },
     })
 }
@@ -4439,9 +4416,12 @@ fn compute_client_preview(
             });
         }
     };
-    let candidate_dto = match request.action {
-        api::PlayerActionDto::Place { candidate } => candidate,
-        _ => return None,
+    let GameMessageDto::Place {
+        seat,
+        candidate: candidate_dto,
+    } = request
+    else {
+        return None;
     };
 
     // `language`/`board_layout` are vestigial display fields derived from
@@ -4454,7 +4434,7 @@ fn compute_client_preview(
     let state = rules_shared::GameState::from_board(board_state, &rules, dictionary);
     let rack = game
         .racks
-        .get(request.seat_number as usize)
+        .get(seat as usize)
         .map(crate::client_rules::to_rules_rack);
     let candidate = crate::client_rules::to_rules_candidate(&candidate_dto, &rules.alphabet);
 
@@ -5660,6 +5640,8 @@ mod tests {
 
     fn participant(seat_number: u8, player_id: Option<&str>) -> ParticipantDto {
         ParticipantDto {
+            seat_id: u32::from(seat_number),
+            addressee_id: None,
             seat_number,
             kind: SeatKind::Human,
             display_name: format!("Seat {seat_number}"),

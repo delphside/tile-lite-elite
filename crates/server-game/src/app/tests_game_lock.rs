@@ -20,7 +20,8 @@ use super::tests::{
 };
 use super::tests_send::*;
 use super::*;
-use api::{CreateSeatRequest, GameStateDto, SeatClaim, SeatKind};
+use api::game::GameStateDto;
+use api::{CreateSeatRequest, SeatClaim, SeatKind};
 use axum::http::Method;
 use std::time::Duration;
 
@@ -125,7 +126,7 @@ async fn a_message_after_the_game_is_deleted_is_answered_as_for_a_game_that_does
 
     // A save is part-way through: it holds the game's lock. The deleter, which
     // the admin route and the sweep share (`delete_game`), queues behind it.
-    let mut notices = state.deleted_games.subscribe();
+    let mut updates = watch(&state, &game_id, &started.alice).await;
     let busy = hold(&state, &game_id).await;
     let deleter = tokio::spawn({
         let state = state.clone();
@@ -169,16 +170,17 @@ async fn a_message_after_the_game_is_deleted_is_answered_as_for_a_game_that_does
     );
     assert!(!state.games.read().await.contains_key(&game_id));
     assert_eq!(
-        tokio::time::timeout(FINISHES, notices.recv())
+        tokio::time::timeout(FINISHES, updates.next())
             .await
-            .unwrap()
             .unwrap(),
-        game_id,
-        "`delete_game` sends the deleted notice"
+        Some(game_wire::GameUpdate::GameRemoved(game_wire::GameId(
+            game_id.clone()
+        ))),
+        "`delete_game` tells the game's subscribers"
     );
     assert!(
-        notices.try_recv().is_err(),
-        "and sends it once, with no second sender behind it"
+        updates.next().await.is_none(),
+        "and tells them once, with nothing after it"
     );
 }
 

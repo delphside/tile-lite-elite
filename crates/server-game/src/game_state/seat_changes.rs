@@ -981,7 +981,7 @@ mod tests {
         send_as(&mut game, "alice", GameMessage::Abort).unwrap();
         let after: Vec<_> = game.seats().iter().map(|s| s.state.clone()).collect();
         assert_eq!(before, after, "GAME-1: seats are frozen, not changed");
-        assert!(game.to_dto().participants.iter().all(|p| p.resigned));
+        assert!(game.admin_participants().iter().all(|p| p.resigned));
     }
 
     // ---- the account behind a seat goes ------------------------------------

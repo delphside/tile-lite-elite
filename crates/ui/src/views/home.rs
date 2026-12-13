@@ -1,9 +1,10 @@
+use crate::game_adapter::{GameStateDto, MoveRecordDto};
 use crate::{
     app::{MovePreviewView, RackTileView, StagedPlacementView},
     components::{board_view::BoardView, rack_view::RackView},
     edition_label::edition_label,
 };
-use api::{DirectionDto, GameStateDto, GameStatus, TileDto};
+use api::{DirectionDto, GameStatus, TileDto};
 use dioxus::prelude::*;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -518,7 +519,7 @@ pub fn Home(
 /// Board squares to highlight as "the last move" — whatever `moves.last()`
 /// placed, which is empty for a pass/exchange/resign/timeout (nothing on
 /// the board changed) rather than falling back to an earlier placement.
-fn last_move_board_indices(moves: &[api::MoveRecordDto]) -> HashSet<usize> {
+fn last_move_board_indices(moves: &[MoveRecordDto]) -> HashSet<usize> {
     moves
         .last()
         .map(|record| {
@@ -630,7 +631,7 @@ fn seat_labels(names: &[String]) -> Vec<String> {
 /// `None` for a seat that has not played yet, which is different from a seat
 /// that scored nothing — a pass gives `Some(0)`, and showing "+0" says
 /// something true that a blank would not.
-fn last_move_delta(moves: &[api::MoveRecordDto], seat_number: u8) -> Option<i32> {
+fn last_move_delta(moves: &[MoveRecordDto], seat_number: u8) -> Option<i32> {
     moves
         .iter()
         .rev()
@@ -641,8 +642,8 @@ fn last_move_delta(moves: &[api::MoveRecordDto], seat_number: u8) -> Option<i32>
 #[cfg(test)]
 mod tests {
 
-    fn move_by(seat_number: u8, score_delta: i32) -> api::MoveRecordDto {
-        api::MoveRecordDto {
+    fn move_by(seat_number: u8, score_delta: i32) -> MoveRecordDto {
+        MoveRecordDto {
             move_number: 0,
             seat_number,
             move_type: "place".to_string(),
@@ -704,9 +705,10 @@ mod tests {
         assert_eq!(seat_labels(&names), vec!["   ", "Greedy 1"]);
     }
     use super::*;
+    use crate::game_adapter::ParticipantDto;
 
-    fn place_record(positions: Vec<api::PositionDto>) -> api::MoveRecordDto {
-        api::MoveRecordDto {
+    fn place_record(positions: Vec<api::PositionDto>) -> MoveRecordDto {
+        MoveRecordDto {
             move_number: 1,
             seat_number: 0,
             move_type: "place".to_string(),
@@ -718,8 +720,8 @@ mod tests {
         }
     }
 
-    fn pass_record() -> api::MoveRecordDto {
-        api::MoveRecordDto {
+    fn pass_record() -> MoveRecordDto {
+        MoveRecordDto {
             move_number: 2,
             seat_number: 1,
             move_type: "pass".to_string(),
@@ -755,8 +757,10 @@ mod tests {
         assert!(last_move_board_indices(&[]).is_empty());
     }
 
-    fn participant(seat_number: u8, display_name: &str, score: i32) -> api::ParticipantDto {
-        api::ParticipantDto {
+    fn participant(seat_number: u8, display_name: &str, score: i32) -> ParticipantDto {
+        ParticipantDto {
+            seat_id: u32::from(seat_number),
+            addressee_id: None,
             seat_number,
             kind: api::SeatKind::Human,
             display_name: display_name.to_string(),
@@ -776,7 +780,7 @@ mod tests {
         winner_seat: Option<u8>,
         final_bonus_seat: Option<u8>,
         final_bonus_points: Option<i32>,
-        participants: Vec<api::ParticipantDto>,
+        participants: Vec<ParticipantDto>,
     ) -> GameStateDto {
         GameStateDto {
             id: "game-1".to_string(),

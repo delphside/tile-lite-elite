@@ -1,31 +1,7 @@
 use super::*;
 use crate::game_state::{Applied, PlayerLookup, Viewer};
-use game_wire::{GameId, GameUpdate};
+use game_wire::{GameId, GameUpdate, update_to_dto};
 use tokio::sync::watch;
-
-/// Sends a change to every open socket, as today's broadcasts do: the whole
-/// game, unredacted, which each socket redacts to its own viewer (see
-/// `stream_events`). **It publishes only what moved the version**; the Game
-/// service calls it once a change is in the database, and never for an answer
-/// that changed nothing or for a hide or a reminder, which no client is shown.
-///
-/// This is the old transport, which the served ui reads until the ui moves
-/// onto [`updates_for`]; both are driven from the one place the Game service
-/// publishes. The event's type here is the old envelope's: `GameFinished`
-/// where the change ended the game (an abort too), `GameStarted` for the
-/// start, otherwise `StateUpdated`.
-pub(crate) fn publish(state: &AppState, applied: &Applied, game: &api::GameStateDto) {
-    let ended = applied.finished.is_some() || matches!(applied.event, Some(GameEvent::Aborted));
-    let game = game.clone();
-    let event = if ended {
-        GameEventDto::GameFinished { game }
-    } else if matches!(applied.event, Some(GameEvent::Started)) {
-        GameEventDto::GameStarted { game }
-    } else {
-        GameEventDto::StateUpdated { game }
-    };
-    let _ = state.events.send(event);
-}
 
 // ----- the watch channel of each game -------------------------------------------
 
@@ -136,45 +112,72 @@ pub(crate) async fn publish_to_watchers(
 /// to the one the game itself recorded, and an account the game has no name
 /// for is left out of the view's `players`.
 pub(crate) async fn lookup_players(state: &AppState, game: &GameSession) -> PlayerLookup {
-    let mut lookup = PlayerLookup::default();
-    for id in game.mentioned_players() {
-        let recorded = || {
-            game.seats()
-                .iter()
-                .find(|seat| seat.player.as_ref() == Some(&id))
-                .map(|seat| seat.display_name.clone())
-                .or_else(|| {
-                    game.messages
-                        .iter()
-                        .find(|message| message.player_id == id.0)
-                        .map(|message| message.display_name.clone())
-                })
-        };
-        let display_name = match persistence::get_player_by_id(&state.db, &id.0).await {
-            Ok(Some(record)) => Some(record.display_name),
-            Ok(None) => recorded(),
-            Err(error) => {
-                tracing::warn!(game_id = %game.id, %error, "a display name could not be read for a game's view");
-                recorded()
+    PlayerLookupCache::default().of(state, game).await
+}
+
+/// What the database said of each account a pass over several games has met:
+/// the name and the rating, read once however many games mention it.
+#[derive(Default)]
+pub(crate) struct PlayerLookupCache {
+    read: HashMap<PlayerId, (Option<String>, Option<f64>)>,
+}
+
+impl PlayerLookupCache {
+    /// [`lookup_players`] for one game of the pass.
+    pub(crate) async fn of(&mut self, state: &AppState, game: &GameSession) -> PlayerLookup {
+        let mut lookup = PlayerLookup::default();
+        for id in game.mentioned_players() {
+            if !self.read.contains_key(&id) {
+                let read = read_player(state, game, &id).await;
+                self.read.insert(id.clone(), read);
             }
-        };
-        let Some(display_name) = display_name else {
-            continue;
-        };
-        let current_rating = match stats::current_player_rating(&state.db, &id.0).await {
-            Ok(rating) => Some(rating),
-            Err(error) => {
-                tracing::warn!(game_id = %game.id, %error, "a rating could not be read for a game's view");
-                None
-            }
-        };
-        lookup.insert(game_wire::PlayerRef {
-            id,
-            display_name,
-            current_rating,
-        });
+            let (stored_name, current_rating) = &self.read[&id];
+            let recorded = || {
+                game.seats()
+                    .iter()
+                    .find(|seat| seat.player.as_ref() == Some(&id))
+                    .map(|seat| seat.display_name.clone())
+                    .or_else(|| {
+                        game.messages
+                            .iter()
+                            .find(|message| message.player_id == id.0)
+                            .map(|message| message.display_name.clone())
+                    })
+            };
+            let Some(display_name) = stored_name.clone().or_else(recorded) else {
+                continue;
+            };
+            lookup.insert(game_wire::PlayerRef {
+                id,
+                display_name,
+                current_rating: *current_rating,
+            });
+        }
+        lookup
     }
-    lookup
+}
+
+/// One account's stored name, if it can be read, and its rating.
+async fn read_player(
+    state: &AppState,
+    game: &GameSession,
+    id: &PlayerId,
+) -> (Option<String>, Option<f64>) {
+    let display_name = match persistence::get_player_by_id(&state.db, &id.0).await {
+        Ok(record) => record.map(|record| record.display_name),
+        Err(error) => {
+            tracing::warn!(game_id = %game.id, %error, "a display name could not be read for a game's view");
+            None
+        }
+    };
+    let current_rating = match stats::current_player_rating(&state.db, &id.0).await {
+        Ok(rating) => Some(rating),
+        Err(error) => {
+            tracing::warn!(game_id = %game.id, %error, "a rating could not be read for a game's view");
+            None
+        }
+    };
+    (display_name, current_rating)
 }
 
 /// What one account is told of one game, from the channel (71-06). Read with
@@ -188,7 +191,22 @@ pub(crate) struct GameUpdates {
     /// receiver sees versions only forward.
     last_version: i64,
     opening: Option<GameUpdate>,
-    ended: bool,
+    /// Why the stream ended, once it has.
+    end: Option<StreamEnd>,
+}
+
+/// Why a game's updates ended, so the socket can close with the code that says
+/// so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamEnd {
+    /// The game was deleted, and `GameRemoved` was told.
+    GameRemoved,
+    /// The account no longer has a place in the game.
+    NotInGame,
+    /// The game could not be built into a view: a defect.
+    Defect,
+    /// Every sender is gone: the server is stopping.
+    Stopped,
 }
 
 /// The updates one account is told of one game: **the game as it now is, then
@@ -246,7 +264,7 @@ pub(crate) async fn updates_for(
             view,
             because: None,
         }),
-        ended: false,
+        end: None,
     })
 }
 
@@ -275,20 +293,20 @@ impl Drop for GameUpdates {
 impl GameUpdates {
     /// The next update, waiting for it; `None` once the stream has ended: the
     /// game was removed (after `GameRemoved`), the account no longer has a
-    /// place in it, or the server is stopping.
+    /// place in it, or the server is stopping. [`GameUpdates::end`] says which.
     pub(crate) async fn next(&mut self) -> Option<GameUpdate> {
         if let Some(opening) = self.opening.take() {
             return Some(opening);
         }
-        while !self.ended {
+        while self.end.is_none() {
             if self.feed.changed().await.is_err() {
-                self.ended = true;
+                self.end = Some(StreamEnd::Stopped);
                 return None;
             }
             let published = match &*self.feed.borrow_and_update() {
                 Feed::Idle => continue,
                 Feed::Removed => {
-                    self.ended = true;
+                    self.end = Some(StreamEnd::GameRemoved);
                     return Some(GameUpdate::GameRemoved(GameId(self.game_id.clone())));
                 }
                 Feed::State(published) if published.version > self.last_version => {
@@ -298,7 +316,7 @@ impl GameUpdates {
             };
             // Tier follows the account's seat as the game now stands.
             if self.viewer.access(&published.game) == ViewerAccess::Rejected {
-                self.ended = true;
+                self.end = Some(StreamEnd::NotInGame);
                 return None;
             }
             let Some(view) = published
@@ -306,7 +324,7 @@ impl GameUpdates {
                 .view_as(Some(&self.viewer), &published.players)
             else {
                 tracing::error!(game_id = %published.game.id, "a game's variant is unknown to this build");
-                self.ended = true;
+                self.end = Some(StreamEnd::Defect);
                 return None;
             };
             let because = (published.version == self.last_version + 1)
@@ -317,6 +335,12 @@ impl GameUpdates {
         }
         None
     }
+
+    /// Why the stream ended, once [`next`](Self::next) has answered `None` or
+    /// `GameRemoved`.
+    pub(crate) fn end(&self) -> Option<StreamEnd> {
+        self.end
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -324,15 +348,19 @@ pub(crate) struct EventsQuery {
     token: Option<String>,
 }
 
-/// Browsers' native `WebSocket` API can't set custom headers on the
-/// handshake, so unlike every other endpoint the session token travels as
-/// a query parameter here instead of `Authorization: Bearer` — see
-/// `player_id_for_token`. Previously this endpoint had no auth check at
-/// all: anyone who knew or guessed a `game_id`, logged in or not, could
-/// connect and receive that game's full state, including every seat's
-/// rack. Now it's gated by the same `resolve_viewer_access` rule as every
-/// other game-state endpoint, and `stream_events` redacts each outgoing
-/// event to this specific connection's resolved tier.
+/// **The game's live updates over a WebSocket** (71-06, *How the Event stream
+/// uses watch*): each frame is a [`ServerMessageDto`], built for this
+/// connection's account from the game's own channel: `State { game, because }`
+/// on connect, on reconnect and after every change, and `GameRemoved` when the
+/// game is deleted, after which the socket is closed.
+///
+/// Browsers' native `WebSocket` API can't set custom headers on the handshake,
+/// so unlike every other endpoint the session token travels as a query
+/// parameter here instead of `Authorization: Bearer` — see
+/// `player_id_for_token`. The endpoint is gated by the same
+/// `resolve_viewer_access` rule as every other game-state endpoint, and each
+/// frame is built with `view_for` for this connection's account as the game now
+/// stands, so a seat gained or lost in the game is followed.
 pub(crate) async fn game_events(
     Path(game_id): Path<String>,
     State(state): State<AppState>,
@@ -352,32 +380,34 @@ pub(crate) async fn game_events(
         };
         resolve_viewer_access(&game, player_id.as_deref())
     };
-    if access == ViewerAccess::Rejected {
-        // Split as the HTTP routes split it: 401 for no valid credential, 403
-        // for a signed-in caller who is not in the game. A browser cannot read
-        // a refused handshake's status, so the client treats both as a failed
-        // connection.
-        return Err(match (player_id, had_token) {
-            (Some(_), _) => ApiProblem::new(
-                Reason::NotInGame,
-                "Only a player in this game can watch it live",
-            ),
-            (None, true) => {
-                ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired")
-            }
-            (None, false) => ApiProblem::new(
-                Reason::SignInRequired,
-                "Sign in and be part of this game to watch it live",
-            ),
-        });
-    }
+    let player_id = match (access, player_id) {
+        (ViewerAccess::Rejected, player_id) => {
+            // Split as the HTTP routes split it: 401 for no valid credential, 403
+            // for a signed-in caller who is not in the game. A browser cannot read
+            // a refused handshake's status, so the client treats both as a failed
+            // connection.
+            return Err(match (player_id, had_token) {
+                (Some(_), _) => ApiProblem::new(
+                    Reason::NotInGame,
+                    "Only a player in this game can watch it live",
+                ),
+                (None, true) => {
+                    ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired")
+                }
+                (None, false) => ApiProblem::new(
+                    Reason::SignInRequired,
+                    "Sign in and be part of this game to watch it live",
+                ),
+            });
+        }
+        (_, Some(player_id)) => player_id,
+        // Access is resolved from an account, so there is one.
+        (_, None) => return Err(ApiProblem::internal()),
+    };
 
-    let events = state.events.subscribe();
-    let deleted = state.deleted_games.subscribe();
+    let updates = updates_for(&state, &game_id, &PlayerId(player_id)).await?;
     let shutdown = state.shutdown.subscribe();
-    Ok(websocket.on_upgrade(move |socket| {
-        stream_events(socket, game_id, access, events, deleted, shutdown)
-    }))
+    Ok(websocket.on_upgrade(move |socket| stream_events(socket, game_id, updates, shutdown)))
 }
 
 /// Closes the socket with `code`: **4000 plus the HTTP status the failure
@@ -397,6 +427,9 @@ async fn close_with(socket: &mut WebSocket, code: u16) {
 pub(crate) const CLOSE_SERVER_ERROR: u16 = 4500;
 /// Close code for a game deleted under the socket, as a read of it answers 404.
 pub(crate) const CLOSE_GAME_DELETED: u16 = 4404;
+/// Close code for an account that no longer has a place in the game, as a read
+/// of it answers 403.
+pub(crate) const CLOSE_NOT_IN_GAME: u16 = 4403;
 /// Close code for the server stopping.
 pub(crate) const CLOSE_GOING_AWAY: u16 = 1001;
 /// How long the server waits, once it has told the sockets it is stopping, for
@@ -406,62 +439,10 @@ pub(crate) const CLOSE_GOING_AWAY: u16 = 1001;
 /// instance, and short beside the platform's own grace period for a stop.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
-/// How many events the one broadcast channel holds for a socket that is
-/// reading slowly; a socket that falls further behind is closed with `4500`
-/// (the client reconnects for the current state). A setting of the WebSocket
-/// area, listed in 4.4.1. Every game's every change goes through it, and a
-/// game of engines alone is not paced, so a burst is a whole game's moves: at
-/// most its placements, one a tile at the least, 104 for the largest bag (102
-/// tiles and the blanks of the editions), with a pass or an exchange between
-/// some. Two such games at once come to 208, rounded up to 256. A choice, not
-/// a measurement: the channel holds `256` states of the games it carries, a
-/// few tens of kilobytes each, which the 2-CPU host's memory carries
-/// comfortably.
-pub(crate) const EVENT_CHANNEL_CAPACITY: usize = 256;
-
-/// `state.events` is a single broadcast channel shared by every game on the
-/// server, not one per game — every subscriber sees every game's events
-/// unless it filters, which this previously didn't do at all (the path's
-/// `game_id` was captured but never used). That meant a socket opened for
-/// one game silently received full state for every other game in progress
-/// too. The client already discarded non-matching events, so this was
-/// invisible in normal play, but the leak was real on the wire.
-pub(crate) fn event_belongs_to_game(event: &GameEventDto, game_id: &str) -> bool {
-    let game = match event {
-        GameEventDto::StateUpdated { game }
-        | GameEventDto::GameStarted { game }
-        | GameEventDto::GameFinished { game } => game,
-    };
-    game.id == game_id
-}
-
-/// Redacts an event's embedded `GameStateDto` to `access`'s tier before
-/// forwarding it to this specific connection. The broadcast itself always
-/// carries the full, unredacted state (every HTTP handler broadcasts that
-/// way too — see the "broadcast the unredacted dto" notes throughout this
-/// file); redaction only ever happens at the point data actually leaves the
-/// server to a specific caller, which for a WebSocket is here, per message,
-/// not once at connection time.
-pub(crate) fn redact_event(event: GameEventDto, access: &ViewerAccess) -> GameEventDto {
-    match event {
-        GameEventDto::StateUpdated { game } => GameEventDto::StateUpdated {
-            game: redact_game_state(game, access),
-        },
-        GameEventDto::GameStarted { game } => GameEventDto::GameStarted {
-            game: redact_game_state(game, access),
-        },
-        GameEventDto::GameFinished { game } => GameEventDto::GameFinished {
-            game: redact_game_state(game, access),
-        },
-    }
-}
-
 pub(crate) async fn stream_events(
     mut socket: WebSocket,
     game_id: String,
-    access: ViewerAccess,
-    mut rx: broadcast::Receiver<GameEventDto>,
-    mut deleted: broadcast::Receiver<String>,
+    mut updates: GameUpdates,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     // A socket upgraded after the stop was signalled subscribed to a value it
@@ -471,49 +452,27 @@ pub(crate) async fn stream_events(
         return;
     }
     loop {
-        let event = tokio::select! {
+        let update = tokio::select! {
             _ = shutdown.changed() => {
                 close_with(&mut socket, CLOSE_GOING_AWAY).await;
                 return;
             }
-            removed = deleted.recv() => {
-                match removed {
-                    Ok(id) if id == game_id => {
-                        close_with(&mut socket, CLOSE_GAME_DELETED).await;
-                        return;
-                    }
-                    // Another game's, or this receiver fell behind: keep
-                    // listening; a game that is gone stays gone.
-                    _ => continue,
-                }
-            }
-            received = rx.recv() => match received {
-                Ok(event) => event,
-                // The sender is gone: every `AppState` has been dropped, so
-                // the server is stopping.
-                Err(broadcast::error::RecvError::Closed) => {
-                    close_with(&mut socket, CLOSE_GOING_AWAY).await;
-                    return;
-                }
-                // This socket fell behind the broadcast and missed events: a
-                // failure of the server's, which the client answers by
-                // reconnecting for the current state.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    tracing::warn!(game_id, "a WebSocket fell behind the broadcast; closing it");
-                    close_with(&mut socket, CLOSE_SERVER_ERROR).await;
-                    return;
-                }
-            },
+            update = updates.next() => update,
         };
-        if !event_belongs_to_game(&event, &game_id) {
-            continue;
-        }
-        let event = redact_event(event, &access);
+        let Some(update) = update else {
+            let code = match updates.end() {
+                Some(StreamEnd::NotInGame) => CLOSE_NOT_IN_GAME,
+                Some(StreamEnd::Defect) => CLOSE_SERVER_ERROR,
+                _ => CLOSE_GOING_AWAY,
+            };
+            close_with(&mut socket, code).await;
+            return;
+        };
 
-        let message = match serde_json::to_string(&event) {
+        let message = match serde_json::to_string(&update_to_dto(&update)) {
             Ok(message) => message,
             Err(error) => {
-                tracing::error!(game_id, %error, "a game event did not serialise; closing the socket");
+                tracing::error!(game_id, %error, "a game frame did not serialise; closing the socket");
                 close_with(&mut socket, CLOSE_SERVER_ERROR).await;
                 return;
             }
@@ -521,6 +480,10 @@ pub(crate) async fn stream_events(
 
         // A failed send is the peer's: it has gone, and there is nobody to tell.
         if socket.send(Message::Text(message.into())).await.is_err() {
+            return;
+        }
+        if matches!(update, GameUpdate::GameRemoved(_)) {
+            close_with(&mut socket, CLOSE_GAME_DELETED).await;
             return;
         }
     }

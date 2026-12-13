@@ -53,7 +53,7 @@ fn human(name: &str, claim: SeatClaim) -> CreateSeatRequest {
 
 /// A game made through `POST /games`, as its creator's client makes it.
 async fn create(state: &AppState, token: &str, seats: Vec<CreateSeatRequest>) -> String {
-    let created: api::GameStateDto = read_json(
+    let created: api::game::GameStateDto = read_json(
         send_json_auth(
             build_router(state.clone()),
             Method::POST,
@@ -766,7 +766,7 @@ async fn chat_is_for_the_seated_and_a_finished_game_is_hidden_by_its_own_players
     let list = |token: String| {
         let state = state.clone();
         async move {
-            let games: Vec<api::GameSummaryDto> = read_json(
+            let games: Vec<api::game::GameSummaryDto> = read_json(
                 send_empty_auth(build_router(state), Method::GET, "/games", Some(&token)).await,
             )
             .await;
@@ -785,19 +785,22 @@ async fn chat_is_for_the_seated_and_a_finished_game_is_hidden_by_its_own_players
             .iter()
             .any(|game| game.id == game_id)
     );
-    // A creator with no seat is told what any non-participant is.
-    refused(
-        send(
-            &state,
-            &mallory.session_token,
-            &game_id,
-            M::Hide { seat: None },
-        )
-        .await,
-        403,
-        Reason::NotInGame,
-    )
-    .await;
+    // Hiding a game one holds no seat in is the creator's, as every message
+    // the creator alone may send is: a seated player who sends it without a
+    // seat (R14 b) and a stranger are both told so, not that the game is not
+    // theirs.
+    for (who, caller) in [
+        ("a seated non-creator", &bob),
+        ("a stranger", &mallory.session_token),
+    ] {
+        let answer = send(&state, caller, &game_id, M::Hide { seat: None }).await;
+        let error = refused(answer, 403, Reason::NotGameCreator).await;
+        assert!(
+            error.sentence().contains("creator"),
+            "{who} is told whose it is: {}",
+            error.sentence()
+        );
+    }
     let _ = alice_seat;
 }
 
@@ -1455,4 +1458,152 @@ async fn a_message_to_a_game_that_does_not_exist_is_a_404() {
     )
     .await;
     refused(signed_out, 401, Reason::SignInRequired).await;
+}
+
+#[tokio::test]
+async fn the_game_and_the_caller_are_checked_before_a_name_is_looked_up() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let bob = register_player(build_router(state.clone()), "Bob").await;
+    let game_id = alices_open_game(&state, &alice.session_token).await;
+    let by_unknown_name = || M::SeatAdded {
+        seat: NewSeatDto::ByName {
+            display_name: "Nobody".to_string(),
+        },
+    };
+    // R14 a: a stranger is told the seat is the creator's, not that the name
+    // is unknown, which would tell him which names exist.
+    refused(
+        send(&state, &bob.session_token, &game_id, by_unknown_name()).await,
+        403,
+        Reason::NotGameCreator,
+    )
+    .await;
+    // And the game comes first of all.
+    refused(
+        send(
+            &state,
+            &bob.session_token,
+            "no-such-game",
+            by_unknown_name(),
+        )
+        .await,
+        404,
+        Reason::GameNotFound,
+    )
+    .await;
+}
+
+// ---- GAME-12: who may chat --------------------------------------------------------
+
+#[tokio::test]
+async fn a_creator_without_a_seat_and_an_invited_addressee_can_chat_and_a_decliner_cannot() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let bob = register_player(build_router(state.clone()), "Bob").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let mallory = register_player(build_router(state.clone()), "Mallory").await;
+    // Alice creates the game and takes no seat: two seats, each invited by name.
+    let game_id = create(
+        &state,
+        &alice.session_token,
+        vec![
+            human(
+                "Bob",
+                SeatClaim::Named {
+                    display_name: "Bob".to_string(),
+                },
+            ),
+            human(
+                "Carol",
+                SeatClaim::Named {
+                    display_name: "Carol".to_string(),
+                },
+            ),
+        ],
+    )
+    .await;
+    let chat = |body: &str| M::ChatPosted {
+        body: body.to_string(),
+    };
+
+    accepted(
+        send(
+            &state,
+            &alice.session_token,
+            &game_id,
+            chat("from the creator"),
+        )
+        .await,
+    )
+    .await;
+    let answer = accepted(send(&state, &bob.session_token, &game_id, chat("from Bob")).await).await;
+    assert_eq!(answer.game.messages.len(), 2, "both messages are kept");
+    refused(
+        send(&state, &mallory.session_token, &game_id, chat("hi")).await,
+        403,
+        Reason::NotSeated,
+    )
+    .await;
+
+    // Carol, invited and not yet answered, reads what was said.
+    let carol_view: api::game::GameStateDto = read_json(
+        send_empty_auth(
+            build_router(state.clone()),
+            Method::GET,
+            &format!("/games/{game_id}"),
+            Some(&carol.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(carol_view.messages.len(), 2);
+
+    // Bob declines and is no longer one of the game's people.
+    let bob_seat = seat_id(&state, &game_id, 0).await;
+    accepted(
+        send(
+            &state,
+            &bob.session_token,
+            &game_id,
+            M::InvitationDeclined { seat: bob_seat },
+        )
+        .await,
+    )
+    .await;
+    refused(
+        send(&state, &bob.session_token, &game_id, chat("still here")).await,
+        403,
+        Reason::NotSeated,
+    )
+    .await;
+}
+
+// ---- saves at the same moment ------------------------------------------------------
+
+/// Saves of different games at once all succeed: each takes the write lock
+/// before it reads (`BEGIN IMMEDIATE`), so none is refused with
+/// `SQLITE_BUSY_SNAPSHOT` because another committed in between.
+#[tokio::test]
+async fn saves_of_different_games_at_the_same_moment_all_succeed() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let mut sessions = Vec::new();
+    for _ in 0..12 {
+        let game_id = alices_open_game(&state, &alice.session_token).await;
+        let held = state.read_game(&game_id).await.expect("the game exists");
+        sessions.push((*held).clone());
+    }
+    let saves: Vec<_> = sessions
+        .into_iter()
+        .map(|session| {
+            let pool = state.db.clone();
+            tokio::spawn(async move { persistence::save_game_logged(&pool, &session, None).await })
+        })
+        .collect();
+    for save in saves {
+        save.await
+            .expect("the task ran")
+            .expect("the save succeeds");
+    }
 }

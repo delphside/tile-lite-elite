@@ -9,8 +9,9 @@ use crate::app::tests::{
     create_test_state, create_two_human_game, create_two_human_game_waiting, register_player,
     send_admin, start_capturing_log_on_this_thread, test_database_url,
 };
+use api::game::GameStateDto;
 use api::game::{GameMessageDto as M, NewSeatDto};
-use api::{CreateGameRequest, CreateSeatRequest, ErrorType, GameStateDto, SeatClaim, SeatKind};
+use api::{CreateGameRequest, CreateSeatRequest, ErrorType, SeatClaim, SeatKind};
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use serde_json::{Value, json};
@@ -798,7 +799,7 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let listed: Vec<api::GameSummaryDto> = serde_json::from_str(
+    let listed: Vec<api::game::GameSummaryDto> = serde_json::from_str(
         &call(&app, Method::GET, "/games", Some(&bob.session_token), None)
             .await
             .text,
@@ -807,7 +808,7 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     assert!(
         listed
             .iter()
-            .any(|summary| summary.id == created.id && summary.invitation_id.is_some()),
+            .any(|summary| summary.id == created.id && summary.invitation_seat.is_some()),
         "Bob's list carries the invitation sent with the seat"
     );
     let accept = M::InvitationAccepted { seat: 2 };
@@ -1496,8 +1497,9 @@ mod websocket {
         assert!(crockford(upgraded.header("x-request-id").unwrap()));
     }
 
-    /// 4404 when its game is deleted, 4500 when the server fails sending, and
-    /// 1001 when the server stops.
+    /// 4404 when its game is deleted, and 1001 when the server stops. A socket
+    /// that reads slowly is not closed: it is given the newest state
+    /// (`tests_event_stream`).
     #[tokio::test]
     async fn a_live_socket_closes_with_4000_plus_the_status_or_going_away() {
         let (_state, app, g, addr) = fixture().await;
@@ -1519,24 +1521,6 @@ mod websocket {
         .await;
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
         assert_eq!(close_code(&mut socket.stream).await, 4404);
-
-        // Sending fails for the server's own reason: the socket fell behind the
-        // broadcast. Nothing awaits between these sends, so the receiver lags
-        // once more are sent than the channel holds.
-        let (state, _app, g, addr) = fixture().await;
-        let path = format!(
-            "/games/{}/events?token={}",
-            g.game.id, g.alice.session_token
-        );
-        let mut socket = connect(addr, &path).await;
-        assert_eq!(socket.status, 101);
-        let dto = state.lock_game(&g.game.id).await.unwrap().to_dto();
-        for _ in 0..EVENT_CHANNEL_CAPACITY * 2 {
-            let _ = state
-                .events
-                .send(api::GameEventDto::StateUpdated { game: dto.clone() });
-        }
-        assert_eq!(close_code(&mut socket.stream).await, 4500);
 
         // The server stops.
         let (state, _app, g, addr) = fixture().await;

@@ -9,9 +9,10 @@ use crate::app::tests::{
     create_claimed_game_and_second_player, create_test_state, read_json, register_player,
     send_empty, send_empty_auth, send_json_auth, test_database_url,
 };
+use api::game::{GameStateDto, GameSummaryDto, InvitationDto, SeatDto, SeatStateDto};
 use api::{
-    CreateSeatRequest, DirectionDto, GameStateDto, GameSummaryDto, MoveCandidateDto, PositionDto,
-    SeatClaim, SeatKind, TileDto, TilePlacementDto,
+    CreateSeatRequest, DirectionDto, MoveCandidateDto, PositionDto, SeatClaim, SeatKind, TileDto,
+    TilePlacementDto,
 };
 use axum::http::Method;
 
@@ -74,6 +75,9 @@ async fn nobody_may_act_for_an_engine_seat() {
     let creator = send_resign(app.clone(), &alice.session_token, &created.id, 1).await;
     assert_eq!(creator.status(), StatusCode::FORBIDDEN, "even the creator");
 
+    // A play message for a seat the game does not have is answered as one for a
+    // seat the caller does not hold, 403 `NOT_YOUR_SEAT` (4.4.3): the caller
+    // holds no such seat, and the answer says nothing of which seats exist.
     let no_such_seat = send_resign(app.clone(), &alice.session_token, &created.id, 9).await;
     assert_eq!(
         no_such_seat.status(),
@@ -265,33 +269,23 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
         .await,
     )
     .await;
+    let emails = |seats: &[SeatDto]| -> Vec<Option<String>> {
+        seats
+            .iter()
+            .map(|seat| match &seat.state {
+                SeatStateDto::Invited {
+                    invitation: InvitationDto::Email { address, .. },
+                } => address.clone(),
+                _ => None,
+            })
+            .collect()
+    };
     assert!(
-        created.participants[2].invited_email.is_some(),
+        emails(&created.seats)[2].is_some(),
         "the creator sees the address on the game they just made"
     );
 
-    let emails = |participants: &[api::ParticipantDto]| -> Vec<Option<String>> {
-        participants
-            .iter()
-            .map(|p| p.invited_email.clone())
-            .collect()
-    };
-
-    let bobs_list: Vec<GameSummaryDto> = read_json(
-        send_empty_auth(app.clone(), Method::GET, "/games", Some(&bob.session_token)).await,
-    )
-    .await;
-    let open = bobs_list
-        .iter()
-        .find(|summary| summary.id == created.id)
-        .expect("the open seat puts the game on Bob's list");
-    assert!(
-        emails(&open.participants).iter().all(Option::is_none),
-        "browsing an open seat shows no addresses: {:?}",
-        emails(&open.participants)
-    );
-
-    assert!(open.invitation_id.is_some(), "an open invitation");
+    // Bob takes the open seat; a stranger is not shown the game before.
     let accepted = send_accept(app.clone(), &bob.session_token, &created.id, 1).await;
     assert_eq!(accepted.status(), StatusCode::OK);
 
@@ -306,9 +300,9 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
     )
     .await;
     assert!(
-        emails(&bobs_view.participants).iter().all(Option::is_none),
+        emails(&bobs_view.seats).iter().all(Option::is_none),
         "a seated opponent sees no addresses: {:?}",
-        emails(&bobs_view.participants)
+        emails(&bobs_view.seats)
     );
 
     let bobs_list: Vec<GameSummaryDto> = read_json(
@@ -320,9 +314,9 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
         .find(|summary| summary.id == created.id)
         .expect("Bob is seated now");
     assert!(
-        emails(&seated.participants).iter().all(Option::is_none),
-        "nor in the list once seated: {:?}",
-        emails(&seated.participants)
+        emails(&seated.seats).iter().all(Option::is_none),
+        "nor in the list: {:?}",
+        emails(&seated.seats)
     );
 
     let alices_view: GameStateDto = read_json(
@@ -336,7 +330,7 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
     )
     .await;
     assert_eq!(
-        alices_view.participants[2].invited_email.as_deref(),
+        emails(&alices_view.seats)[2].as_deref(),
         Some("carol@example.com"),
         "the creator still does"
     );
@@ -348,7 +342,7 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
         .find(|summary| summary.id == created.id)
         .expect("Alice's own game");
     assert_eq!(
-        own.participants[2].invited_email.as_deref(),
+        emails(&own.seats)[2].as_deref(),
         Some("carol@example.com"),
         "in the list as well"
     );

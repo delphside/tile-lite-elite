@@ -100,10 +100,23 @@ pub mod settings;
 // 2.18 — `GET /admin/metrics` joins the admin surface, for #402's R3 (the
 // server's counts of its own symptoms). Minor by the 2.15 precedent:
 // loopback-only, one client, ships in the same container. #609.
-pub const API_VERSION: ApiVersion = ApiVersion {
-    major: 2,
-    minor: 18,
-};
+// 3.0 — the game's wire becomes the one in `api::game` (#71, #268). A breaking
+// change, hence the major bump. It brings:
+//   - `POST /games/{game_id}/messages`, the one route that changes a game, and
+//     the invitation's `POST /invitations/{invitation_id}/claim`;
+//   - `GET /open-seats`, the seats anybody may take;
+//   - `GET /invitations/{invitation_id}/preview` answering a tagged
+//     `InvitationPreviewDto` (open, yours, spent, aborted, started);
+//   - the new read shape: `GET /games/{game_id}` and `POST /games` answer
+//     `api::game::GameStateDto`, and `GET /games` a list of
+//     `api::game::GameSummaryDto`;
+//   - the WebSocket's frames, `State { game, because }` and `GameRemoved`, sent
+//     for each viewer as it may see the game.
+// It takes away the routes the messages replace (`start`, `actions`, `chat`,
+// `abort`, `reorder-seats`, `seats` and its three, `invite`, `accept`,
+// `reject` and `remove`) and the old DTOs, and `GameInvitationDto` names its
+// seat by id. The admin routes keep their own shapes.
+pub const API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 0 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiVersion {
@@ -211,21 +224,6 @@ pub struct MoveCandidateDto {
     pub tiles: Vec<TilePlacementDto>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum PlayerActionDto {
-    Place { candidate: MoveCandidateDto },
-    Pass,
-    Exchange { tiles: Vec<TileDto> },
-    Resign,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct GameActionRequest {
-    pub seat_number: u8,
-    pub action: PlayerActionDto,
-}
-
 /// How a `Human` seat gets filled at game-creation time. Ignored for
 /// `Engine` seats, which are always filled immediately.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -270,20 +268,6 @@ pub struct CreateGameRequest {
     pub move_time_limit_seconds: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct StartGameRequest {}
-
-/// Swaps two seats' positions (and with them, turn order) in a game that
-/// hasn't started yet — see `crates/server-game/src/game_state.rs`'s
-/// `GameSession::swap_seats`. Always a single adjacent swap from the
-/// client's perspective (an up/down button in the player list); the server
-/// doesn't need to know the caller's intent beyond "swap these two."
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SwapSeatsRequest {
-    pub seat_a: u8,
-    pub seat_b: u8,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EngineProfileDto {
     pub id: String,
@@ -294,134 +278,6 @@ pub struct EngineProfileDto {
     pub supports_timed_play: bool,
     pub supports_analysis: bool,
     pub supports_ranking: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ParticipantDto {
-    pub seat_number: u8,
-    pub kind: SeatKind,
-    pub display_name: String,
-    pub player_id: Option<String>,
-    pub engine_id: Option<String>,
-    pub score: i32,
-    /// This seat's rating immediately before/after this game, if — and
-    /// only if — the game actually moved it: both `None` while the game
-    /// is still in progress, and both stay `None` even once `Finished` if
-    /// this particular ending skipped rating (a timeout, a creator-forced
-    /// resignation, or an admin force-end — see `stats::settle_ratings`).
-    /// Populated by `stats::attach_rating_deltas`, not by `to_dto()`
-    /// itself, since it needs a DB read `to_dto()` doesn't have.
-    pub rating_before: Option<f64>,
-    pub rating_after: Option<f64>,
-    /// This seat's rating *right now* — shown next to their name so an
-    /// opponent's standing is visible at a glance, at any point in a
-    /// game, not just once it's `Finished`. Distinct from `rating_after`:
-    /// this is always their current `player_ratings` row (1500 if never
-    /// rated), not specifically what this game itself changed it to (and
-    /// unaffected by the current game's own outcome until it's actually
-    /// settled). `None` only for a seat with neither a `player_id` nor an
-    /// `engine_id` (an unclaimed seat), same as every other rating field.
-    /// Populated by `stats::attach_current_ratings`, not `to_dto()`
-    /// itself, since it needs a DB read `to_dto()` doesn't have.
-    pub current_rating: Option<f64>,
-    /// `None` for an Engine seat or any already-claimed Human seat (the
-    /// creator's own seat, or an accepted invitee) — there's no invitation
-    /// lifecycle left to report. `Some(...)` for a Human seat still waiting
-    /// on its invitation (`Pending`) and for one spent (`Rejected`), read
-    /// from the seat's own state. Never in a `GameSummaryDto`, except for a
-    /// spent seat.
-    pub invitation_status: Option<SeatInvitationStatus>,
-    /// Set only for a seat created with `SeatClaim::Email`, and only until
-    /// claimed — the address the join link was sent to, so the creator's
-    /// roster view can show it and a "Send"/"Resend" click doesn't need it
-    /// re-typed. `None` for every other seat kind/claim.
-    pub invited_email: Option<String>,
-    /// This seat has left the game — resigned, force-resigned, or timed
-    /// out — but is still shown in the roster (never removed mid-game),
-    /// gone from the turn order, and (once the game is `Finished`)
-    /// excluded from ranking unless it was a voluntary resignation, which
-    /// is still ranked, just below every seat that kept playing — see
-    /// `stats::settle_ratings`'s doc comment for the full ranking rule.
-    /// The roster view uses this to gray the seat out; which of
-    /// resigned/force-resigned/timed-out it was is already visible via
-    /// that seat's own "Last move" cell.
-    pub resigned: bool,
-}
-
-/// A `Waiting` game's unclaimed-seat lifecycle, read from the seat's own
-/// state (the seat is the one source of truth; `game_invitations` records who
-/// was asked). Deliberately excludes `Accepted`/`Cancelled`: an accepted
-/// invitation means the seat is claimed (`ParticipantDto.player_id` is
-/// `Some`, `invitation_status` is `None` instead), and a withdrawn one is
-/// spent, which reads `Rejected`.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SeatInvitationStatus {
-    /// No longer produced: an invited seat's invitation is sent when the seat
-    /// is added (71-04). Goes with the old DTOs when #268 switches reads to the new ones.
-    NotSent,
-    /// Invitation sent, awaiting response.
-    Pending,
-    /// Invitee declined, or previously accepted and then withdrew.
-    Rejected,
-}
-
-/// Why a game appears in a particular caller's `GET /games` list — the
-/// server returns one flat, tagged list rather than pre-split buckets, so
-/// the client can group/sort/filter however it wants.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum GameRelationship {
-    /// You hold a claimed seat, the game is active, and it's your turn.
-    YourTurn,
-    /// You hold a claimed seat, but it's not (currently) your turn.
-    Participant,
-    /// You created this game but hold no seat in it (e.g. an Engine vs
-    /// Engine game you set up to watch).
-    Creator,
-    /// You've been invited by name to a specific seat.
-    InvitedByName,
-    /// A seat in this game is open to any logged-in player.
-    InvitedOpen,
-}
-
-/// A lightweight summary of a game, cheap enough to fetch in bulk for a
-/// games list. Deliberately excludes the board/rack/move-log detail that
-/// `GameStateDto` carries — fetch the full game by id once it's selected.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct GameSummaryDto {
-    pub id: String,
-    pub status: GameStatus,
-    /// The bundled edition this game was created under (e.g. "official",
-    /// "north_american", "german") — see `GameStateDto.variant`.
-    pub variant: String,
-    pub current_seat: u8,
-    pub participants: Vec<ParticipantDto>,
-    /// Seconds since the Unix epoch (as a string, matching the server's
-    /// storage format) of the most recent move, or the game's creation
-    /// time if no moves have been made yet.
-    pub last_activity_at: i64,
-    pub move_time_limit_seconds: u64,
-    /// Seconds since the Unix epoch when `current_seat`'s turn began.
-    /// Meaningless while `status` isn't `Active`.
-    pub turn_started_at: i64,
-    pub relationship: GameRelationship,
-    /// Set when `relationship` is `InvitedByName` or `InvitedOpen` — the
-    /// invitation to accept/reject directly from the list.
-    pub invitation_id: Option<String>,
-    /// When the most recent message **from somebody else** was sent, if there
-    /// has been one — deliberately separate from `last_activity_at` (moves), so
-    /// the client can tell "new chat" apart from "new move" and show an unread
-    /// indicator. The client compares this against its own locally-stored "last
-    /// seen" watermark per game; the server has no concept of read receipts.
-    ///
-    /// **Caller-relative**, like `relationship` and `invitation_id`: your own
-    /// messages are excluded, because an unread mark for something you just
-    /// typed says nothing. Answering that here rather than shipping the sender
-    /// and making every client work it out keeps the question and its answer in
-    /// one place — and the client already knows the sender of every message it
-    /// has actually loaded, so the gap was only ever in the games list.
-    pub last_message_received_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -442,101 +298,6 @@ pub struct RackDto {
     /// deserialize fine (the receiving end pads to whatever width it needs).
     pub counts: Vec<u8>,
     pub blanks: u8,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MoveRecordDto {
-    pub move_number: i64,
-    pub seat_number: u8,
-    pub move_type: String,
-    pub main_word: Option<String>,
-    pub score_delta: i32,
-    /// Board squares this move placed a tile on — empty for anything but
-    /// `"place"`.
-    pub positions: Vec<PositionDto>,
-    pub description: String,
-    /// How long this move took, in **microseconds** — a human's turn wall-clock
-    /// (seconds resolution, from `turn_started_at`) or a bot's time from the
-    /// arrival of the view it answered to its submit, the wait for a search
-    /// permit included. Microseconds because
-    /// bot moves are routinely sub-millisecond; i64 still holds a multi-hour
-    /// human turn. `None` where it isn't meaningful/wasn't captured
-    /// (resign/timeout/abort/admin, or a snapshot predating the field).
-    /// `#[serde(default)]`.
-    #[serde(default)]
-    pub elapsed_us: Option<u64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ChatMessageDto {
-    pub id: String,
-    pub player_id: String,
-    pub display_name: String,
-    pub body: String,
-    pub created_at: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PostChatMessageRequest {
-    pub body: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct GameStateDto {
-    pub id: String,
-    /// A monotonic per-game counter bumped on every state change. Lets a
-    /// client ignore a snapshot older than the one it already shows —
-    /// guarding against out-of-order arrivals across the WebSocket and HTTP
-    /// response paths, which both deliver full snapshots (see the client's
-    /// `apply_game_update`). `#[serde(default)]` → `0` for a snapshot/peer
-    /// predating the field.
-    #[serde(default)]
-    pub version: i64,
-    pub status: GameStatus,
-    /// `None` only for a game persisted before this field existed (see
-    /// `#[serde(default)]` on `PersistedGame.creator_player_id`) — every
-    /// game created since has one. Lets the client identify the creator
-    /// from the game-detail view itself, for gating the roster-management
-    /// controls (start/reorder/add/remove seat, force-resign) to them.
-    pub creator_player_id: Option<String>,
-    pub variant: String,
-    pub language: String,
-    pub board_layout: String,
-    pub turn_number: i64,
-    pub current_seat: u8,
-    pub winner_seat: Option<u8>,
-    /// Set only when the game ended because someone went out (emptied
-    /// their rack) — the seat that received the standard end-of-game rack
-    /// bonus (everyone else's remaining rack value), and how many points
-    /// that was. `None` for a scoreless-turn-limit ending, a resignation,
-    /// or a timeout, none of which involve that transfer.
-    pub final_bonus_seat: Option<u8>,
-    pub final_bonus_points: Option<i32>,
-    pub bag_count: usize,
-    pub move_time_limit_seconds: u64,
-    /// Seconds since the Unix epoch when `current_seat`'s turn began.
-    /// Meaningless while `status` isn't `Active`.
-    pub turn_started_at: i64,
-    pub participants: Vec<ParticipantDto>,
-    pub board: Vec<BoardCellDto>,
-    /// Redacted per-viewer at the API boundary (see `resolve_viewer_access`/
-    /// `redact_game_state` in `server-game`) — a caller only ever receives
-    /// their own seat's rack, everyone else's entries are zeroed. Never
-    /// trust this field's *absence* of data as proof a seat has no tiles;
-    /// it just means you're not allowed to see them.
-    pub racks: Vec<RackDto>,
-    pub moves: Vec<MoveRecordDto>,
-    /// Empty unless the caller is a seated participant — see
-    /// `resolve_viewer_access` in `server-game`.
-    pub messages: Vec<ChatMessageDto>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum GameEventDto {
-    StateUpdated { game: GameStateDto },
-    GameStarted { game: GameStateDto },
-    GameFinished { game: GameStateDto },
 }
 
 /// Whose problem an error is, and what to do about it: the programme's
@@ -998,35 +759,12 @@ pub struct GameInvitationDto {
     /// `None` for an open/stranger invitation.
     pub invited_player_id: Option<String>,
     pub inviting_player_id: String,
-    pub seat_number: u8,
+    /// The seat's id, which `InvitationAccepted { seat }` names.
+    pub seat: u32,
     pub status: InvitationStatus,
     pub created_at: i64,
     pub responded_at: Option<i64>,
     pub inviting_player_display_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InvitePlayerRequest {
-    /// `None` invites any logged-in player (open/stranger) rather than one
-    /// specific person by name.
-    pub invited_display_name: Option<String>,
-    /// Set instead of `invited_display_name` to (re)send an email-invite
-    /// join link — mutually exclusive with it; both `None` means a plain
-    /// open/stranger invitation.
-    pub invited_email: Option<String>,
-    pub seat_number: u8,
-}
-
-/// Minimal, unauthenticated preview of an invitation — what the emailed
-/// join link's landing page shows before the visitor has registered or
-/// logged in (see the doc comment on `SeatClaim::Email`). Deliberately
-/// excludes anything about the game itself (board, other players' names,
-/// etc.) — just enough to render "X invited you to play" and know whether
-/// the link is still live.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InvitationPreviewDto {
-    pub inviting_player_display_name: String,
-    pub status: InvitationStatus,
 }
 
 // ========== Admin ==========
@@ -1154,6 +892,37 @@ pub struct AdminPlayerSummaryDto {
     pub games_rated: i64,
 }
 
+/// What the admin tools show of a seat: who is in it and how they are doing.
+/// The administrator's own shape, apart from the player-facing `SeatDto`
+/// (which shows a viewer only what it may see): an operator reads the whole
+/// roster, bots and spent seats included.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdminParticipantDto {
+    pub seat_number: u8,
+    pub kind: SeatKind,
+    pub display_name: String,
+    /// The account holding the seat; none for a bot's, an invited seat and a
+    /// spent one.
+    pub player_id: Option<String>,
+    pub score: i32,
+    /// Where an unheld human seat's invitation stands; `None` for a seat
+    /// nobody waits on.
+    pub invitation_status: Option<SeatInvitationStatus>,
+    /// The seat has left the game (resigned, force-resigned or timed out), or
+    /// the game was aborted.
+    pub resigned: bool,
+}
+
+/// An unheld seat's invitation, as the admin tools show it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatInvitationStatus {
+    /// Sent, awaiting a response.
+    Pending,
+    /// Declined, or withdrawn.
+    Rejected,
+}
+
 /// A game summary with `created_at`, for age-based filtering/display in the
 /// admin CLI — the ordinary player-facing `GameSummaryDto` deliberately
 /// doesn't carry this.
@@ -1163,7 +932,7 @@ pub struct AdminGameSummaryDto {
     pub status: GameStatus,
     pub created_at: i64,
     pub last_activity_at: i64,
-    pub participants: Vec<ParticipantDto>,
+    pub participants: Vec<AdminParticipantDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1225,9 +994,9 @@ pub struct RatingPointDto {
 ///
 /// Scores appear only once a game has started: every seat in a `Waiting` game
 /// reads `0`, which is a column of noise rather than information.
-pub fn describe_seats(status: GameStatus, participants: &[ParticipantDto]) -> String {
+pub fn describe_seats(status: GameStatus, participants: &[AdminParticipantDto]) -> String {
     let show_scores = status != GameStatus::Waiting;
-    let mut seats: Vec<&ParticipantDto> = participants.iter().collect();
+    let mut seats: Vec<&AdminParticipantDto> = participants.iter().collect();
     seats.sort_by_key(|seat| seat.seat_number);
     seats
         .iter()
@@ -1271,20 +1040,15 @@ mod describe_seats_tests {
         claimed: bool,
         resigned: bool,
         score: i32,
-    ) -> ParticipantDto {
-        ParticipantDto {
+    ) -> AdminParticipantDto {
+        AdminParticipantDto {
             seat_number,
             kind,
             display_name: display_name.to_string(),
             player_id: claimed.then(|| format!("player-{seat_number}")),
-            engine_id: None,
             score,
             invitation_status: None,
-            invited_email: None,
             resigned,
-            current_rating: None,
-            rating_before: None,
-            rating_after: None,
         }
     }
 
@@ -1457,13 +1221,7 @@ mod reason_tests {
 
     /// T18
     #[test]
-    fn the_api_version_is_2_18() {
-        assert_eq!(
-            API_VERSION,
-            ApiVersion {
-                major: 2,
-                minor: 18
-            }
-        );
+    fn the_api_version_is_3_0() {
+        assert_eq!(API_VERSION, ApiVersion { major: 3, minor: 0 });
     }
 }

@@ -7,15 +7,19 @@
 //! The route does what a game cannot, in this order:
 //!
 //! 1. signs the caller in (401 without a session);
-//! 2. looks up what the message needs and a game holds no accounts for
+//! 2. for a message that needs a lookup, finds the game (404) and checks the
+//!    caller may send it ([`authorise`]) *before* the lookup is made, so a
+//!    caller who may not add a seat is never told whether a name exists;
+//! 3. looks up what the message needs and a game holds no accounts for
 //!    ([`resolve`]): the account a name resolves to, the caller's own name for a
-//!    seat they take;
-//! 3. under the game's lock, converts the message with the game's own rules
+//!    seat they take or a chat they post;
+//! 4. under the game's lock, converts the message with the game's own rules
 //!    (`WireError` is 400 `MOVE_REFUSED`, naming the value) and checks the
-//!    caller against 71-03's table of who may send it ([`authorise`]);
-//! 4. submits it through the Game service, which applies, saves, logs with the
+//!    caller against 71-03's table of who may send it ([`authorise`]) again, as
+//!    the game now stands;
+//! 5. submits it through the Game service, which applies, saves, logs with the
 //!    caller as the row's actor and publishes it; and
-//! 5. settles what only an account's records can: a new seat's invitation is
+//! 6. settles what only an account's records can: a new seat's invitation is
 //!    sent, an answered or withdrawn seat's invitation row is brought up to
 //!    date. The change is saved by then, so a failure here is logged and the
 //!    change stands.
@@ -37,11 +41,23 @@ pub(crate) async fn post_game_message(
     Json(message): Json<GameMessageDto>,
 ) -> Result<Json<AcceptedDto>, ApiProblem> {
     let caller = require_session(&state, &headers, "Sign in to play this game").await?;
-    let resolved = resolve(&state, &caller, &message).await?;
+    let sender = PlayerId(caller.clone());
 
     expire_overdue_turn(&state, &game_id).await;
 
-    let sender = PlayerId(caller.clone());
+    // A message with a lookup to make is checked against the game first: the
+    // game is found (404) and the caller may send it, before a name is looked up
+    // for them (4.4.3). The check under the lock below is the one that counts.
+    if needs_lookup(&message) {
+        let game = state
+            .read_saved_game(&game_id)
+            .await?
+            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
+        let message = message_from_dto(message.clone(), &game.rules).map_err(wire_problem)?;
+        authorise(&game, &headers, &sender, &message)?;
+    }
+    let resolved = resolve(&state, &caller, &message).await?;
+
     let mut followup = Followup::Nothing;
     let accepted = submit_with(&state, &game_id, |game| {
         let message = message_from_dto(message, &game.rules).map_err(wire_problem)?;
@@ -51,7 +67,7 @@ pub(crate) async fn post_game_message(
         if let Some(resolved) = resolved {
             command = command.resolving(resolved);
         }
-        Ok(Submission::new(command).without_state().with_snapshot())
+        Ok(Submission::new(command).with_snapshot())
     })
     .await?;
 
@@ -66,6 +82,17 @@ pub(crate) async fn post_game_message(
 /// Every one is about a move or an exchange, so every one is `MOVE_REFUSED`.
 fn wire_problem(error: WireError) -> ApiProblem {
     ApiProblem::new(Reason::MoveRefused, error.to_string())
+}
+
+/// Whether the message needs something looked up before the game's lock is
+/// taken ([`resolve`]).
+fn needs_lookup(message: &GameMessageDto) -> bool {
+    matches!(
+        message,
+        GameMessageDto::SeatAdded { .. }
+            | GameMessageDto::InvitationAccepted { .. }
+            | GameMessageDto::ChatPosted { .. }
+    )
 }
 
 /// What a message that adds a seat or takes one needs, looked up before the
@@ -122,6 +149,10 @@ async fn resolve(
         GameMessageDto::InvitationAccepted { .. } => {
             Some(named(callers_name(state, caller).await?))
         }
+        // The name recorded with a chat message: a creator who holds no seat
+        // and an invited seat's addressee have no seat of their own to read it
+        // from.
+        GameMessageDto::ChatPosted { .. } => Some(named(callers_name(state, caller).await?)),
         _ => None,
     })
 }
@@ -203,16 +234,9 @@ fn authorise(
                 ))
             }
         }
-        GameMessage::Hide { seat: None } => {
-            if game.creator_player_id.as_deref() == Some(caller.0.as_str()) {
-                Ok(())
-            } else {
-                Err(ApiProblem::new(
-                    Reason::NotInGame,
-                    "You are not part of this game",
-                ))
-            }
-        }
+        // Hiding a game one holds no seat in is the creator's: for a caller who
+        // holds a seat, the message names it.
+        GameMessage::Hide { seat: None } => creator_only("hide a game they hold no seat in"),
     }
 }
 

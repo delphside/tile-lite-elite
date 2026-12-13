@@ -1,12 +1,21 @@
 use super::*;
+use api::game::{GameRelationship, GameStateDto, GameSummaryDto, SeatDto};
 
+/// **The caller's games** (`GET /games`): the games they hold a seat in and have
+/// not hidden, the games they created and hold no seat in (until they hide
+/// them), and the games where a seat is `Invited` with them as its addressee.
+/// Each is the caller's own view of the game, without its board, racks, moves
+/// and chat (`GameSummaryDto`), so the list shows what the game does and no
+/// more. The seats anybody may take are not here: they are `GET /open-seats`.
 pub(crate) async fn list_games(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<api::GameSummaryDto>>, ApiProblem> {
+) -> Result<Json<Vec<GameSummaryDto>>, ApiProblem> {
     // The list is inherently personal — which games show up depends on who's
     // asking — so there's no meaningful "browse everything" mode anymore.
     let caller_player_id = require_session(&state, &headers, "Sign in to see your games").await?;
+    let caller = PlayerId(caller_player_id.clone());
+    let viewer = Viewer::Account(caller.clone());
 
     // Turn expiry and move-time reminders run on the scheduler now (#400,
     // `scheduler::spawn_scheduler`), not here. Retention and the daily size
@@ -21,104 +30,93 @@ pub(crate) async fn list_games(
     let last_activity = persistence::last_activity_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    let named_invitations = persistence::get_invitations_for_player(&state.db, &caller_player_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    let open_invitations = persistence::get_open_invitations(&state.db)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
 
-    let mut summaries: Vec<api::GameSummaryDto> = Vec::new();
+    let mut summaries: Vec<GameSummaryDto> = Vec::new();
+    // What each account is called and rated is read once for the whole list.
+    let mut lookup = PlayerLookupCache::default();
 
     // One game's lock at a time, released before the next. A read guard: the
-    // listing changes nothing, and waits only for a writer on that game.
+    // listing changes nothing, and waits only for a writer on that game. The
+    // game is copied out so that the lock is not held across the name and
+    // rating reads.
     for handle in state.game_handles().await {
-        let Some(game) = read_saved_or_skip(&state, handle).await else {
+        let Some(guard) = read_saved_or_skip(&state, handle).await else {
             continue;
         };
-        let game = &*game;
-        let last_activity_at = last_activity.get(&game.id).copied().unwrap_or(0);
-        // The address a seat was invited at is the creator's to see (for the
-        // re-send button) and nobody else's — the same rule
-        // `redact_game_state` applies to the full state.
-        let summary_for_caller = |game: &GameSession| {
-            let mut summary = game.to_summary_dto(last_activity_at);
-            if game.creator_player_id.as_deref() != Some(caller_player_id.as_str()) {
-                for participant in &mut summary.participants {
-                    participant.invited_email = None;
-                }
-            }
-            summary
-        };
+        let game = GameSession::clone(&guard);
+        drop(guard);
 
-        let is_participant = game
+        let held = game
             .seats()
             .iter()
-            .any(|p| p.holder() == Some(caller_player_id.as_str()));
-        if is_participant {
-            let removed_by_caller = game
-                .seats()
-                .iter()
-                .any(|p| p.holder() == Some(caller_player_id.as_str()) && p.hidden_by_player);
-            if removed_by_caller {
+            .filter(|seat| seat.holder() == Some(caller_player_id.as_str()))
+            .collect::<Vec<_>>();
+        let invitation_seat = game
+            .seats()
+            .iter()
+            .find(|seat| {
+                matches!(
+                    &seat.state,
+                    SeatState::Invited { addressee: Some(addressee), .. } if *addressee == caller
+                )
+            })
+            .map(|seat| seat.id.0);
+        let relationship = if !held.is_empty() {
+            // Hidden with the caller's own seat, in any of them.
+            if held.iter().any(|seat| seat.hidden_by_player) {
                 continue;
             }
-            let relationship = if game.status == api::GameStatus::Active
-                && game
-                    .seats()
-                    .get(game.current_seat as usize)
-                    .and_then(|p| p.holder())
-                    == Some(caller_player_id.as_str())
-            {
-                api::GameRelationship::YourTurn
+            let on_turn = game.status == api::GameStatus::Active
+                && held.iter().any(|seat| seat.number == game.current_seat);
+            if on_turn {
+                GameRelationship::YourTurn
             } else {
-                api::GameRelationship::Participant
-            };
-            let mut summary = summary_for_caller(game);
-            summary.relationship = relationship;
+                GameRelationship::Participant
+            }
+        } else if invitation_seat.is_some() {
+            GameRelationship::Invited
+        } else if game.creator_player_id.as_deref() == Some(caller_player_id.as_str())
+            && !game.removed_by_creator()
+        {
+            // Not seated and not invited — still shown to the one who created it
+            // (e.g. an Engine vs Engine game set up to watch) until they remove
+            // it.
+            GameRelationship::Creator
+        } else {
+            continue;
+        };
+
+        let players = lookup.of(&state, &game).await;
+        let Some(view) = game.view_as(Some(&viewer), &players) else {
+            tracing::error!(game_id = %game.id, "a game's variant is unknown to this build");
+            continue;
+        };
+        let dto = game_wire::game_to_dto(&view);
+        summaries.push(GameSummaryDto {
+            last_activity_at: last_activity.get(&dto.id).copied().unwrap_or(0),
             // The newest message this caller did not send. Their own never
             // counts as unread.
-            summary.last_message_received_at = game
+            last_message_received_at: dto
                 .messages
                 .iter()
                 .filter(|message| message.player_id != caller_player_id)
                 .map(|message| message.created_at)
-                .max();
-            summaries.push(summary);
-            continue;
-        }
-
-        if let Some(invitation) = named_invitations
-            .iter()
-            .find(|inv| inv.game_id == game.id && inv.status == "pending")
-        {
-            let mut summary = summary_for_caller(game);
-            summary.relationship = api::GameRelationship::InvitedByName;
-            summary.invitation_id = Some(invitation.id.clone());
-            summaries.push(summary);
-            continue;
-        }
-
-        if let Some(invitation) = open_invitations.iter().find(|inv| inv.game_id == game.id) {
-            let mut summary = summary_for_caller(game);
-            summary.relationship = api::GameRelationship::InvitedOpen;
-            summary.invitation_id = Some(invitation.id.clone());
-            summaries.push(summary);
-            continue;
-        }
-
-        // Not seated and not invited — still show it if the caller is the
-        // one who created it (e.g. an Engine vs Engine game set up to
-        // watch, where nobody is ever seated as a human) and they haven't
-        // removed it (the unseated-creator counterpart to the seated
-        // `removed_by_caller` check above).
-        if game.creator_player_id.as_deref() == Some(caller_player_id.as_str())
-            && !game.removed_by_creator()
-        {
-            let mut summary = summary_for_caller(game);
-            summary.relationship = api::GameRelationship::Creator;
-            summaries.push(summary);
-        }
+                .max(),
+            id: dto.id,
+            status: dto.status,
+            variant: dto.variant,
+            current_seat: dto.current_seat,
+            seats: dto
+                .seats
+                .into_iter()
+                .map(|seat| SeatDto { rack: None, ..seat })
+                .collect(),
+            players: dto.players,
+            move_time_limit_seconds: dto.move_time_limit_seconds,
+            turn_started_at: dto.turn_started_at,
+            relationship,
+            invitation_seat,
+        });
     }
 
     summaries.sort_by_key(|s| std::cmp::Reverse(s.last_activity_at));
@@ -130,7 +128,7 @@ pub(crate) async fn create_game(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<CreateGameRequest>,
-) -> Result<Json<api::GameStateDto>, ApiProblem> {
+) -> Result<Json<GameStateDto>, ApiProblem> {
     // Every seat now needs a real accepting/claiming party (the creator
     // themselves, a named invitee, or a stranger who accepts an open
     // invitation) — there's no more "anonymous, open to whoever clicks it"
@@ -291,7 +289,6 @@ pub(crate) async fn create_game(
         rules,
         move_time_limit_seconds,
     );
-    let access = resolve_viewer_access(&game, Some(&creator_player_id));
 
     // Saved at version 1 with `Created` as the first row of its log.
     game_service::create(&state, &game, &creator_player_id).await?;
@@ -312,132 +309,67 @@ pub(crate) async fn create_game(
         "game created"
     );
 
-    let mut dto = game.to_dto();
-    stats::attach_current_ratings(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    let dto = redact_game_state(dto, &access);
+    let dto = state_dto_for(&state, &game, &Viewer::Account(PlayerId(creator_player_id))).await?;
     state.insert_game(game).await;
     Ok(Json(dto))
 }
 
+/// The game as the caller may see it (`GET /games/{game_id}`): `view_for` the
+/// caller, converted to the wire's DTO.
 pub(crate) async fn get_game(
     Path(game_id): Path<String>,
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<api::GameStateDto>, ApiProblem> {
+) -> Result<Json<GameStateDto>, ApiProblem> {
     let caller_player_id = authenticated_player_id(&state, &headers).await;
 
     expire_overdue_turn(&state, &game_id).await;
 
-    // A read guard: this route changes nothing.
-    let game = state
-        .read_saved_game(&game_id)
-        .await?
-        .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-    let access = resolve_viewer_access(&game, caller_player_id.as_deref());
-    if access == ViewerAccess::Rejected {
-        // 401 only when there is nobody to be. A signed-in caller who is not
-        // in this game is *authenticated and not allowed*, which is 403 — see
-        // docs/4.3's status table. Answering 401 told the client its session
-        // was invalid, and a client that acts on that logs the caller out for
-        // opening somebody else's game. Every new player meets this, because
-        // the games list includes open invitations they may not view.
-        return Err(match caller_player_id {
-            None => no_session(&headers, "Sign in to view this game"),
-            Some(_) => ApiProblem::new(Reason::NotInGame, "You are not part of this game"),
-        });
-    }
-    let mut dto = game.to_dto();
-    drop(game);
-    stats::attach_current_ratings(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    // Not just for the moment a game finishes — reopening an old finished
-    // game later should still show what it did to your rating, not only
-    // the one-time broadcast at the moment it happened. A no-op query
-    // whenever `dto.status` isn't `Finished`.
-    stats::attach_rating_deltas(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    Ok(Json(redact_game_state(dto, &access)))
-}
-
-pub(crate) async fn start_game(
-    Path(game_id): Path<String>,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(_request): Json<StartGameRequest>,
-) -> Result<Json<api::GameStateDto>, ApiProblem> {
-    let caller_player_id = require_session(&state, &headers, "Sign in to start a game").await?;
-
-    // `apply` checks the roster as the start drops the spent seats (GAME-3: at
-    // least two seats left, none still pending). A game that has started
-    // already is answered with the game as it stands, as it always has been:
-    // `apply` answers a second start with a success that changes nothing, which
-    // saves and publishes nothing (71-03; design authority ruling 4), and an
-    // aborted game's refusal leaves nothing to undo.
-    match submit_with(&state, &game_id, |game| {
-        if !caller_may_manage_game(game, Some(&caller_player_id)) {
-            return Err(ApiProblem::new(
-                Reason::NotGameCreator,
-                "Only the game's creator can start it",
-            ));
-        }
-        Ok(Submission::new(GameCommand::sent_by(
-            Some(PlayerId(caller_player_id.clone())),
-            GameMessage::Start,
-        ))
-        .without_state())
-    })
-    .await
-    {
-        Ok(_) | Err(SubmitError::Refused(ApplyError::GameNotWaiting)) => {}
-        Err(error) => return Err(error.into()),
-    }
-
-    // The answer is the game as the start left it. An engine on turn is played
-    // by its bot, which hears of the start from the game's channel
-    // (`bots`), so no request waits for it.
-    let dto = current_state_for(&state, &game_id, &caller_player_id).await?;
-    tracing::info!(game_id = %game_id, status = ?dto.status, "game started");
-    Ok(Json(dto))
-}
-
-/// The game as it stands, for the caller to see, with the ratings a client
-/// shows: the game as the caller's own change left it, or later where a bot has
-/// already answered it.
-///
-/// `resolve_viewer_access` may resolve a caller who is tied to the game not at
-/// all (any signed-in user may start an all-engine game) to `Rejected`, and
-/// `redact_game_state` treats `Rejected` as `Creator`: no racks, no chat.
-async fn current_state_for(
-    state: &AppState,
-    game_id: &str,
-    caller_player_id: &str,
-) -> Result<api::GameStateDto, ApiProblem> {
-    // A read guard: this changes nothing.
-    let (mut dto, access) = {
+    // A read guard: this route changes nothing. The game is copied out, so that
+    // the lock is not held while the names and ratings are read.
+    let game = {
         let game = state
-            .read_saved_game(game_id)
+            .read_saved_game(&game_id)
             .await?
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-        let access = resolve_viewer_access(&game, Some(caller_player_id));
-        (game.to_dto(), access)
+        if resolve_viewer_access(&game, caller_player_id.as_deref()) == ViewerAccess::Rejected {
+            // 401 only when there is nobody to be. A signed-in caller who is not in
+            // this game is *authenticated and not allowed*, which is 403 — see
+            // docs/4.3's status table. Answering 401 told the client its session
+            // was invalid, and a client that acts on that logs the caller out for
+            // opening somebody else's game. Every new player meets this, because
+            // the open seats include games they may not view.
+            return Err(match caller_player_id {
+                None => no_session(&headers, "Sign in to view this game"),
+                Some(_) => ApiProblem::new(Reason::NotInGame, "You are not part of this game"),
+            });
+        }
+        GameSession::clone(&game)
     };
-    stats::attach_current_ratings(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    // A bot may have finished the game since the change, so `dto.status` may
-    // already be `Finished` here, and a seated participant's rating may have
-    // just moved.
-    stats::attach_rating_deltas(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    Ok(redact_game_state(dto, &access))
+    // Access is resolved from an account, so there is one.
+    let caller = caller_player_id.ok_or_else(ApiProblem::internal)?;
+    Ok(Json(
+        state_dto_for(&state, &game, &Viewer::Account(PlayerId(caller))).await?,
+    ))
 }
 
-/// The one rule for acting as a seat, shared by `submit_action` and
+/// The game as `viewer` may see it, in the wire's DTO: what the names and
+/// ratings are is looked up now, and `view_as` leaves out what the viewer may
+/// not see.
+pub(crate) async fn state_dto_for(
+    state: &AppState,
+    game: &GameSession,
+    viewer: &Viewer,
+) -> Result<GameStateDto, ApiProblem> {
+    let players = lookup_players(state, game).await;
+    let view = game.view_as(Some(viewer), &players).ok_or_else(|| {
+        tracing::error!(game_id = %game.id, "a game's variant is unknown to this build");
+        ApiProblem::internal()
+    })?;
+    Ok(game_wire::game_to_dto(&view))
+}
+
+/// The one rule for acting as a seat, shared by the messages route and
 /// `preview_move`: the caller is signed in, and the seat is a human seat
 /// that this caller holds.
 ///
@@ -473,152 +405,6 @@ pub(super) fn require_own_seat(
             "This seat belongs to a different player",
         ))
     }
-}
-
-pub(crate) async fn submit_action(
-    Path(game_id): Path<String>,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<GameActionRequest>,
-) -> Result<Json<api::GameStateDto>, ApiProblem> {
-    let caller_player_id = authenticated_player_id(&state, &headers).await;
-
-    expire_overdue_turn(&state, &game_id).await;
-
-    submit_with(&state, &game_id, |game| {
-        require_own_seat(
-            game,
-            request.seat_number,
-            caller_player_id.as_deref(),
-            &headers,
-        )?;
-
-        // Converted before anything is applied, so a request the wire accepts
-        // but the rules cannot index with is refused here rather than reaching
-        // the engine while the game's lock is held.
-        let action_alphabet = game.rules.alphabet.clone();
-        let seat = request.seat_number;
-        let message = match request.action {
-            PlayerActionDto::Place { candidate } => GameMessage::Place {
-                seat,
-                candidate: move_candidate_from_dto(candidate, &game.rules)
-                    .map_err(ApiProblem::from)?,
-            },
-            PlayerActionDto::Pass => GameMessage::Pass { seat },
-            PlayerActionDto::Exchange { tiles } => GameMessage::Exchange {
-                seat,
-                tiles: tiles
-                    .into_iter()
-                    .map(|tile| tile_from_dto(tile, &action_alphabet))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(ApiProblem::from)?,
-            },
-            PlayerActionDto::Resign => GameMessage::Resign { seat },
-        };
-        Ok(Submission::new(GameCommand::sent_by(
-            caller_player_id.clone().map(PlayerId),
-            message,
-        ))
-        .without_state())
-    })
-    .await?;
-
-    // `require_own_seat` has refused a caller with no session, so there is one.
-    let caller = caller_player_id.ok_or_else(ApiProblem::internal)?;
-    let dto = current_state_for(&state, &game_id, &caller).await?;
-    if dto.status == api::GameStatus::Finished {
-        tracing::info!(game_id = %dto.id, winner_seat = ?dto.winner_seat, "game finished");
-    }
-    Ok(Json(dto))
-}
-
-/// Not routed through `submit_action`/`PlayerActionDto` — that pipeline
-/// enforces turn ownership (`seat_number` must match `current_seat`), and
-/// chat must work regardless of whose turn it is, or even after the game
-/// has finished. Not gated on game status for the same reason — players can
-/// still chat during the week between a game finishing and its auto-expiry.
-pub(crate) async fn post_chat_message(
-    Path(game_id): Path<String>,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<PostChatMessageRequest>,
-) -> Result<Json<api::GameStateDto>, ApiProblem> {
-    let caller_player_id = require_session(&state, &headers, "Sign in to chat").await?;
-
-    let accepted = submit(
-        &state,
-        &game_id,
-        Submission::new(GameCommand::sent_by(
-            Some(PlayerId(caller_player_id.clone())),
-            GameMessage::ChatPosted { body: request.body },
-        ))
-        .viewed_by(Some(&caller_player_id)),
-    )
-    .await?;
-    Ok(Json(accepted.answer()?))
-}
-
-/// Hides a finished game from the caller's own games list — see
-/// `GameMessage::Hide`. Not broadcast over the WebSocket: this
-/// is purely a per-viewer concern, so nobody else's view of the game (or
-/// even this same player's other logged-in devices, until they next reload
-/// their own list) needs to change in response.
-pub(crate) async fn remove_game_for_player(
-    Path(game_id): Path<String>,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiProblem> {
-    let caller_player_id = require_session(
-        &state,
-        &headers,
-        "Sign in to remove this game from your list",
-    )
-    .await?;
-
-    submit_with(&state, &game_id, |game| {
-        // A seat the caller declined or withdrew from holds nobody but still
-        // names them, and is theirs to hide (71-03, `Hide`).
-        let spent_seat = game
-            .seats()
-            .iter()
-            .find(|seat| {
-                seat.is_spent()
-                    && seat.player.as_ref().map(|p| p.0.as_str()) == Some(&caller_player_id)
-            })
-            .map(|seat| seat.id);
-        if spent_seat.is_none()
-            && resolve_viewer_access(game, Some(&caller_player_id)) == ViewerAccess::Rejected
-        {
-            return Err(ApiProblem::new(
-                Reason::NotInGame,
-                "You are not part of this game",
-            ));
-        }
-
-        // The caller's own seat carries the hide, checked first as
-        // `resolve_viewer_access` prefers a seat to the creator; only a creator
-        // who holds none hides on the game.
-        let seat = game
-            .seats()
-            .iter()
-            .find(|seat| seat.holder() == Some(caller_player_id.as_str()))
-            .map(|seat| seat.id)
-            .or(spent_seat);
-        if seat.is_none() && game.creator_player_id.as_deref() != Some(caller_player_id.as_str()) {
-            return Err(ApiProblem::new(
-                Reason::NotParticipant,
-                "You are not a participant in this game",
-            ));
-        }
-        Ok(Submission::new(GameCommand::sent_by(
-            Some(PlayerId(caller_player_id.clone())),
-            GameMessage::Hide { seat },
-        ))
-        .without_state())
-    })
-    .await?;
-
-    Ok(Json(serde_json::json!({"status": "removed"})))
 }
 
 pub(crate) async fn preview_move(
@@ -660,8 +446,8 @@ pub(crate) async fn preview_move(
         .map(|seat| seat.rack())
         .unwrap_or_default();
 
-    let candidate =
-        move_candidate_from_dto(request.candidate, &game.rules).map_err(ApiProblem::from)?;
+    let candidate = game_wire::move_candidate_from_dto(request.candidate, &game.rules)
+        .map_err(|error| ApiProblem::new(Reason::MoveRefused, error.to_string()))?;
     let engine = rules_shared::RulesEngine {
         rules: &game.rules,
         dictionary: rules_shared::dictionary_by_name(&game.rules.language)

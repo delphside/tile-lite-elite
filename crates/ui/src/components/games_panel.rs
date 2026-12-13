@@ -1,9 +1,10 @@
 use crate::edition_label::edition_label;
-use crate::time_format::format_relative_time;
-use api::{
-    ChatMessageDto, CreateSeatRequest, GameRelationship, GameStateDto, GameStatus, GameSummaryDto,
-    MoveRecordDto, ParticipantDto, SeatClaim, SeatInvitationStatus, SeatKind,
+use crate::game_adapter::{
+    ChatMessageDto, GameRelationship, GameStateDto, GameSummaryDto, MoveRecordDto, ParticipantDto,
+    SeatInvitation, SeatInvitationStatus,
 };
+use crate::time_format::format_relative_time;
+use api::{CreateSeatRequest, GameStatus, SeatClaim, SeatKind};
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
@@ -58,7 +59,7 @@ pub struct CustomGameSubmission {
 
 /// Adding a seat to an already-created `Waiting` game — the post-creation
 /// counterpart to `CustomGameSubmission`, one seat at a time instead of a
-/// whole roster, and never sends an invitation itself (see `add_seat_row`).
+/// whole roster; an invited seat's invitation goes out with it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AddSeatSubmission {
     pub game_id: String,
@@ -302,11 +303,10 @@ pub fn GamesPanel(
     on_start: EventHandler<()>,
     on_send_chat: EventHandler<String>,
     on_custom_new_game: EventHandler<CustomGameSubmission>,
-    on_accept_invitation: EventHandler<String>,
-    on_reject_invitation: EventHandler<String>,
+    on_accept_invitation: EventHandler<SeatInvitation>,
+    on_reject_invitation: EventHandler<SeatInvitation>,
     on_remove_game: EventHandler<String>,
     on_reorder_seats: EventHandler<(u8, u8)>,
-    on_send_invitation: EventHandler<u8>,
     on_remove_seat: EventHandler<u8>,
     on_withdraw_seat: EventHandler<u8>,
     on_force_resign: EventHandler<u8>,
@@ -408,7 +408,6 @@ pub fn GamesPanel(
                     on_reject_invitation,
                     on_remove_game,
                     on_reorder_seats,
-                    on_send_invitation,
                     on_remove_seat,
                     on_withdraw_seat,
                     on_force_resign,
@@ -761,11 +760,10 @@ fn game_row(
     on_select: EventHandler<String>,
     on_start: EventHandler<()>,
     on_send_chat: EventHandler<String>,
-    on_accept_invitation: EventHandler<String>,
-    on_reject_invitation: EventHandler<String>,
+    on_accept_invitation: EventHandler<SeatInvitation>,
+    on_reject_invitation: EventHandler<SeatInvitation>,
     on_remove_game: EventHandler<String>,
     on_reorder_seats: EventHandler<(u8, u8)>,
-    on_send_invitation: EventHandler<u8>,
     on_remove_seat: EventHandler<u8>,
     on_withdraw_seat: EventHandler<u8>,
     on_force_resign: EventHandler<u8>,
@@ -790,7 +788,7 @@ fn game_row(
     };
     let relative_time = format_relative_time(summary.last_activity_at);
     let select_id = summary.id.clone();
-    let invitation_id = summary.invitation_id.clone();
+    let invitation = summary.invitation.clone();
 
     // Prefer the fully-loaded game (has scores + move history + chat) when
     // it matches this row; fall back to the summary's participants (scores,
@@ -816,22 +814,24 @@ fn game_row(
     // same as `can_reorder` already waits on `loaded_matches`.
     let viewer_is_creator =
         viewer_player_id.is_some() && creator_player_id.as_deref() == viewer_player_id;
-    // Mirrors the server's `resolve_viewer_access` `Participant` tier
-    // exactly — a genuinely claimed seat. A creator watching their own game
-    // (e.g. Bot Showdown) or a spectator never gets chat.
-    let can_chat = viewer_player_id.is_some_and(|viewer_id| {
+    // Mirrors the server's `may_chat`: whoever the server lets post. A
+    // spectator who holds nothing in the game never gets chat.
+    let holds_a_seat = viewer_player_id.is_some_and(|viewer_id| {
         participants
             .iter()
             .any(|participant| participant.player_id.as_deref() == Some(viewer_id))
     });
-    // Removing a finished game is available to a seated participant
-    // (`can_chat`'s exact condition) *or* an unseated creator watching
-    // their own game (e.g. Bot Showdown) — mirrors the server's
-    // `remove_for_player`, which checks the caller's seat first and falls
-    // back to `creator_player_id` only when they hold no seat at all.
-    // `relationship == Creator` is only ever set for that unseated case
-    // (see `list_games`), so it never overlaps with `can_chat`.
-    let can_remove = can_chat || summary.relationship == GameRelationship::Creator;
+    // GAME-12: a seat's holder, the creator (seated or not) and the addressee
+    // of an invited seat.
+    let can_chat = holds_a_seat
+        || viewer_is_creator
+        || viewer_player_id.is_some_and(|viewer_id| {
+            participants.iter().any(|participant| {
+                participant.invitation_status == Some(SeatInvitationStatus::Pending)
+                    && participant.addressee_id.as_deref() == Some(viewer_id)
+            })
+        });
+    let can_remove = holds_a_seat || summary.relationship == GameRelationship::Creator;
     let ready = is_ready_to_start(&participants);
     // Same enable condition as the Start button below — reordering and
     // starting are both creator-only, "this row's full state is loaded,
@@ -896,8 +896,7 @@ fn game_row(
                         viewer_is_creator,
                         confirm_seat_action,
                         on_reorder_seats,
-                        on_send_invitation,
-                        on_remove_seat,
+                            on_remove_seat,
                         on_withdraw_seat,
                         on_force_resign,
                     )}
@@ -1090,13 +1089,13 @@ fn game_row(
                 }
             }
             if show_invite_actions {
-                if let Some(invitation_id) = invitation_id {
+                if let Some(invitation) = invitation {
                     div { class: "game-row-invite-actions",
                         button {
                             class: "toggle-button",
                             onclick: {
-                                let invitation_id = invitation_id.clone();
-                                move |_| on_accept_invitation.call(invitation_id.clone())
+                                let invitation = invitation.clone();
+                                move |_| on_accept_invitation.call(invitation.clone())
                             },
                             "Accept"
                         }
@@ -1104,8 +1103,8 @@ fn game_row(
                             button {
                                 class: "toggle-button toggle-button-muted",
                                 onclick: {
-                                    let invitation_id = invitation_id.clone();
-                                    move |_| on_reject_invitation.call(invitation_id.clone())
+                                    let invitation = invitation.clone();
+                                    move |_| on_reject_invitation.call(invitation.clone())
                                 },
                                 "Reject"
                             }
@@ -1146,7 +1145,6 @@ enum SeatConfirmAction {
 
 fn seat_invitation_status_label(status: SeatInvitationStatus) -> &'static str {
     match status {
-        SeatInvitationStatus::NotSent => "Not sent yet",
         SeatInvitationStatus::Pending => "Invited — awaiting response",
         SeatInvitationStatus::Rejected => "Declined",
     }
@@ -1177,7 +1175,6 @@ fn player_table(
     // that entirely, same reasoning as `drafting`/`chat_draft` above.
     mut confirm_action: Signal<Option<SeatConfirmAction>>,
     on_reorder_seats: EventHandler<(u8, u8)>,
-    on_send_invitation: EventHandler<u8>,
     on_remove_seat: EventHandler<u8>,
     on_withdraw_seat: EventHandler<u8>,
     on_force_resign: EventHandler<u8>,
@@ -1216,13 +1213,6 @@ fn player_table(
                 // A spent seat is final until the start drops it: it cannot be
                 // sent again or removed again, so it has no buttons.
                 if viewer_is_creator && !is_creators_seat && !is_spent {
-                    if matches!(participant.invitation_status, Some(SeatInvitationStatus::NotSent)) {
-                        button {
-                            class: "toggle-button toggle-button-muted",
-                            onclick: move |_| on_send_invitation.call(seat_number),
-                            "Send"
-                        }
-                    }
                     button {
                         class: "toggle-button toggle-button-muted seat-draft-remove",
                         onclick: move |_| {
@@ -1372,10 +1362,8 @@ fn player_table(
 /// Lets the creator add a new seat to an already-created `Waiting` game —
 /// the post-creation counterpart to the pre-creation draft builder's own
 /// "+ Invite by name"/"+ Open seat"/"+ Bot" row, reusing the same
-/// `AdditionalSeatKind` vocabulary for a consistent picker. Deliberately
-/// doesn't send an invitation itself (see `AddSeatSubmission`'s doc
-/// comment) — sending is a separate `player_table` "Send" button, once the
-/// new seat shows up there as `NotSent`.
+/// `AdditionalSeatKind` vocabulary for a consistent picker. An invited
+/// seat's invitation is sent with it.
 #[allow(clippy::too_many_arguments)]
 fn add_seat_row(
     game_id: String,
@@ -1755,8 +1743,8 @@ fn render_total_time(moves: &[MoveRecordDto], seat_number: u8) -> Element {
 
 /// Pass/exchange/resign rows have no word or score, so this builds the
 /// short note shown in that slot instead. Exchange's tile count is parsed
-/// out of the existing `description` text (e.g. "Alice exchanged 3 tiles")
-/// rather than adding a new field, since the server already formats it.
+/// out of the `description` text (e.g. "Alice exchanged 3 tiles") when it has
+/// one; the adapter's description has none.
 fn action_note(record: &MoveRecordDto) -> String {
     match record.move_type.as_str() {
         "pass" => "passed".to_string(),
@@ -1770,10 +1758,15 @@ fn action_note(record: &MoveRecordDto) -> String {
                 .split_whitespace()
                 .find_map(|token| token.parse::<u32>().ok())
                 .unwrap_or(0);
-            format!(
-                "exchanged {count} letter{}",
-                if count == 1 { "" } else { "s" }
-            )
+            if count == 0 {
+                // The move record does not carry how many tiles were swapped.
+                "exchanged letters".to_string()
+            } else {
+                format!(
+                    "exchanged {count} letter{}",
+                    if count == 1 { "" } else { "s" }
+                )
+            }
         }
         other => other.to_string(),
     }
@@ -2082,6 +2075,8 @@ mod tests {
 
     fn participant(kind: SeatKind, player_id: Option<&str>) -> ParticipantDto {
         ParticipantDto {
+            seat_id: 0,
+            addressee_id: None,
             seat_number: 0,
             kind,
             display_name: "Someone".to_string(),
@@ -2146,7 +2141,7 @@ mod tests {
             move_time_limit_seconds: 0,
             turn_started_at: 0,
             relationship: GameRelationship::Participant,
-            invitation_id: None,
+            invitation: None,
             last_message_received_at: last_message_at,
         }
     }

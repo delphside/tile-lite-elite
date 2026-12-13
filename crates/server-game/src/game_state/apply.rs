@@ -8,7 +8,7 @@
 use game_wire::{GameMessage, PlayerId, SeatId};
 use rules_shared::{MoveError, format_move_error};
 
-use super::{GameSession, InvitationId, MAX_CHAT_MESSAGE_LEN, Refusal};
+use super::{GameSession, MAX_CHAT_MESSAGE_LEN, Refusal};
 use api::game::{GameEventDto, InfoReason};
 use api::{GameStatus, Reason};
 
@@ -106,14 +106,6 @@ pub enum SystemMessage {
     AdminForceEnd,
     /// A move-time reminder went out for the seat, so it is not sent twice.
     ReminderSent { seat: u8 },
-    /// The creator sent the invitation of a legacy seat nothing was sent for
-    /// (`/invite`): the seat takes `invitation`, the ID the row and the link
-    /// carry, in place of the one derived for it. Goes with `/invite`, which
-    /// #268 removes.
-    InvitationSent {
-        seat: SeatId,
-        invitation: InvitationId,
-    },
 }
 
 /// What a change was, structured, for the log and for the client
@@ -187,11 +179,6 @@ pub enum GameEvent {
     KeepRequested,
     /// A deleted account was taken off the game's seats or its creator.
     PlayerReleased,
-    /// A legacy seat's invitation was sent (`SystemMessage::InvitationSent`).
-    /// The wire has no event for it: it goes with `/invite`, which #268 removes.
-    InvitationSent {
-        seat: SeatId,
-    },
 }
 
 impl GameEvent {
@@ -220,7 +207,6 @@ impl GameEvent {
             Self::InvitationDeclined { .. } => "invitation_declined",
             Self::KeepRequested => "keep_requested",
             Self::PlayerReleased => "player_released",
-            Self::InvitationSent { .. } => "invitation_sent",
         }
     }
 
@@ -278,7 +264,7 @@ impl GameEvent {
             Self::InvitationAccepted { seat } => Dto::InvitationAccepted { seat: seat.0 },
             Self::InvitationDeclined { seat } => Dto::InvitationDeclined { seat: seat.0 },
             Self::KeepRequested => Dto::KeepRequested,
-            Self::PlayerReleased | Self::InvitationSent { .. } => return None,
+            Self::PlayerReleased => return None,
         })
     }
 }
@@ -498,7 +484,7 @@ impl From<ApplyError> for Refusal {
             ),
             ApplyError::NotSeated => Refusal::new(
                 Reason::NotSeated,
-                "Only seated players can chat in this game",
+                "Only the game's players and its creator can chat in this game",
             ),
             ApplyError::ChatEmpty => {
                 Refusal::new(Reason::ChatEmpty, "Chat message cannot be empty")
@@ -599,7 +585,7 @@ impl GameSession {
                 }
                 GameMessage::ChatPosted { body } => {
                     let player = sender.ok_or(ApplyError::NotSeated)?;
-                    self.post_chat(&player.0, body, now)?;
+                    self.post_chat(&player, body, resolved, now)?;
                     GameEvent::ChatPosted { player }
                 }
                 GameMessage::SeatAdded { seat } => self.add_seat(seat, resolved)?,
@@ -663,9 +649,6 @@ impl GameSession {
                     GameEvent::TimedOut { seat }
                 }
                 SystemMessage::AdminForceEnd => self.admin_force_finish(now)?,
-                SystemMessage::InvitationSent { seat, invitation } => {
-                    self.mark_invitation_sent(seat, invitation)?
-                }
                 SystemMessage::ReminderSent { seat } => {
                     if self.status != GameStatus::Active {
                         return Err(ApplyError::GameNotActive);

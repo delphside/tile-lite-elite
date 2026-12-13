@@ -40,8 +40,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use api::{
-    CreateGameRequest, CreateSeatRequest, GameActionRequest, LoginPlayerRequest, PlayerActionDto,
-    PlayerSessionDto, RegisterPlayerRequest, SeatClaim, SeatKind, StartGameRequest,
+    CreateGameRequest, CreateSeatRequest, LoginPlayerRequest, PlayerSessionDto,
+    RegisterPlayerRequest, SeatClaim, SeatKind,
 };
 use reqwest::Client;
 
@@ -247,9 +247,9 @@ async fn create_engine_game(
     let created: Created = resp.json().await?;
 
     let start = client
-        .post(format!("{base}/games/{}/start", created.id))
+        .post(format!("{base}/games/{}/messages", created.id))
         .bearer_auth(&identity.session_token)
-        .json(&StartGameRequest {})
+        .json(&api::game::GameMessageDto::Start)
         .send()
         .await?;
     if !start.status().is_success() {
@@ -265,11 +265,10 @@ async fn create_engine_game(
 
 async fn hit_pass(client: &Client, base: &str, identity: &Identity, game: &EngineGame) -> bool {
     client
-        .post(format!("{base}/games/{}/actions", game.id))
+        .post(format!("{base}/games/{}/messages", game.id))
         .bearer_auth(&identity.session_token)
-        .json(&GameActionRequest {
-            seat_number: game.seat_number,
-            action: PlayerActionDto::Pass,
+        .json(&api::game::GameMessageDto::Pass {
+            seat: game.seat_number,
         })
         .send()
         .await
@@ -461,7 +460,7 @@ async fn main() -> anyhow::Result<()> {
         // not built tonight. This runs at concurrency 1 only, against one
         // game, which is enough to measure per-move cost but not the
         // breaking rate the design note asks for.
-        println!("== engine-bounded (POST /games/{{id}}/actions, pass) ==");
+        println!("== engine-bounded (POST /games/{{id}}/messages, pass) ==");
         println!("  NOT YET RAMPED — concurrency 1 only, see the module comment.");
         let identity = register_and_login(&client, &base, "engine").await?;
         let game = create_engine_game(&client, &base, &identity).await?;

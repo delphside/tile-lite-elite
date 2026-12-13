@@ -28,12 +28,12 @@ impl InvitationId {
     }
 }
 
-/// The ID a legacy seat's invitation carries while nothing has been sent for
-/// it: the creator staged the seat and never sent (`/invite`), so there is no
-/// row, no link and nobody to tell. It is derived from the game and the seat so
-/// that loading the same snapshot twice gives the same game. **It is never an
-/// ID a row or a link carries**: sending replaces it with a random one
-/// (`SystemMessage::InvitationSent`).
+/// The ID a legacy seat's invitation carries when a snapshot written before
+/// invitations were sent with their seat is loaded: nothing was sent for it, so
+/// there is no row, no link and nobody to tell. It is derived from the game and
+/// the seat so that loading the same snapshot twice gives the same game.
+/// **It is never an ID a row or a link carries**, and goes with the snapshots
+/// when the database is rebuilt (#268).
 pub fn unsent_invitation_id(game_id: &str, seat: SeatId) -> InvitationId {
     InvitationId(format!("{game_id}-seat-{}", seat.0))
 }
@@ -249,13 +249,6 @@ impl Seat {
             },
             Invitation::Open => game_wire::Invitation::Open,
         })
-    }
-
-    /// Whether the seat is waiting on an invitation nothing was sent for: a
-    /// legacy seat the creator staged and never sent. A seat this server adds
-    /// has its invitation sent with it, so none of those is.
-    pub fn is_unsent(&self, game_id: &str) -> bool {
-        self.pending_invitation() == Some(&unsent_invitation_id(game_id, self.id))
     }
 
     /// The invitation ID, while the seat is waiting on one.

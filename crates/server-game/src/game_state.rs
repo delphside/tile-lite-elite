@@ -1,21 +1,16 @@
 use std::sync::Arc;
 
 use api::Reason;
-use api::{
-    BoardCellDto, ChatMessageDto, DirectionDto, EngineProfileDto, GameStateDto, GameStatus,
-    MoveCandidateDto, MoveRecordDto, ParticipantDto, PositionDto, PremiumDto, RackDto,
-    SeatInvitationStatus, SeatKind, TileDto, TilePlacementDto,
-};
+use api::{EngineProfileDto, GameStatus, PositionDto, SeatInvitationStatus, SeatKind};
 use engine_core::{EngineMetadata, GameEngine, GreedyEngine};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rules_shared::{
-    Alphabet, BoardCell, BoardState, Direction, FilledCell, GameState, Letter, MoveCandidate, Rack,
-    RulesEngine, Tile, TilePlacement, VariantRules,
+    Direction, GameState, Letter, MoveCandidate, Rack, RulesEngine, Tile, VariantRules,
 };
 use serde::{Deserialize, Serialize};
 
-use game_wire::{Departure, SeatId};
+use game_wire::{Departure, PlayerId, SeatId};
 
 /// **A refusal by a game's own rules**, naming its `Reason` so the handler that
 /// passes it on has no status to choose: `ApiProblem` takes the reason and the
@@ -164,12 +159,9 @@ pub struct ChatMessageRecord {
 pub(crate) const MAX_CHAT_MESSAGE_LEN: usize = 1000;
 
 /// What a specific caller (identified by `player_id`, or `None` if not
-/// logged in) is allowed to see of a game's full state. Distinct from
-/// `GameSummaryDto`'s visibility (creator/participant/invited, used by
-/// `list_games`), which is unaffected by any of this — a `Waiting` game
-/// with an open or named invitation has nothing to redact yet (empty
-/// board, no moves, zero scores), so an invitee who hasn't accepted only
-/// ever needs the summary, never the full `GameStateDto` this gates.
+/// logged in) is allowed to see of a game's full state: the tier that
+/// [`GameSession::view_for`] builds the caller's view at, and that the read and
+/// the event stream refuse a `Rejected` caller by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAccess {
     /// Not logged in, or logged in but neither the creator nor a seated
@@ -177,17 +169,21 @@ pub enum ViewerAccess {
     /// (401/403) rather than return a redacted-to-nothing payload.
     Rejected,
     /// Created this game but holds no seat in it (e.g. watching a Bot
-    /// Showdown they set up). Sees board/moves/participants, never any
-    /// rack, never chat.
+    /// Showdown they set up). Sees board/moves/seats and the chat, never any
+    /// rack.
     Creator,
     /// Holds a seat. Sees everything the creator sees, plus chat, plus
     /// their own rack (other seats' racks stay redacted).
     Participant { seat_number: u8 },
+    /// Holds no seat and did not create the game, but is the addressee of a
+    /// seat still `Invited`: reads the game as the creator who holds no seat
+    /// does, and its chat, which they may post in (GAME-12).
+    Addressee,
 }
 
 /// The single shared authorization check for a game's full state — used
-/// identically by every HTTP handler that returns a `GameStateDto` and by
-/// the `game_events` WebSocket, so the rule can't drift between them.
+/// identically by every HTTP handler that returns a game's view and by the
+/// `game_events` WebSocket, so the rule can't drift between them.
 pub fn resolve_viewer_access(session: &GameSession, player_id: Option<&str>) -> ViewerAccess {
     let Some(player_id) = player_id else {
         return ViewerAccess::Rejected;
@@ -207,59 +203,12 @@ pub fn resolve_viewer_access(session: &GameSession, player_id: Option<&str>) -> 
     if session.creator_player_id.as_deref() == Some(player_id) {
         return ViewerAccess::Creator;
     }
+    if session.seats.iter().any(|seat| {
+        matches!(&seat.state, SeatState::Invited { addressee: Some(addressee), .. } if addressee.0 == player_id)
+    }) {
+        return ViewerAccess::Addressee;
+    }
     ViewerAccess::Rejected
-}
-
-/// Redacts a fully-built `GameStateDto` down to what `access` is allowed to
-/// see. Deliberately a separate step from `to_dto()` itself — `to_dto()` is
-/// also used internally for persistence and as the canonical broadcast
-/// payload, both of which need full fidelity; redaction only happens at the
-/// point a `GameStateDto` actually leaves the server to a specific caller.
-/// Callers must have already turned `ViewerAccess::Rejected` into a 401/403
-/// before reaching here — this function has no rejected case to handle.
-pub fn redact_game_state(mut dto: GameStateDto, access: &ViewerAccess) -> GameStateDto {
-    let visible_seat = match access {
-        ViewerAccess::Rejected => None,
-        ViewerAccess::Creator => None,
-        ViewerAccess::Participant { seat_number } => Some(*seat_number),
-    };
-    for (seat_number, rack) in dto.racks.iter_mut().enumerate() {
-        if visible_seat != Some(seat_number as u8) {
-            *rack = RackDto {
-                counts: Vec::new(),
-                blanks: 0,
-            };
-        }
-    }
-    if !matches!(access, ViewerAccess::Participant { .. }) {
-        dto.messages.clear();
-    }
-    // The address a seat was invited at exists for the creator's re-send
-    // button, so the creator is the one viewer who sees it. A seated opponent
-    // or a WebSocket subscriber at any other tier does not — `to_dto()` carries
-    // it at full fidelity for persistence, and this is where it leaves.
-    if !viewer_is_creator(&dto, access) {
-        for participant in &mut dto.participants {
-            participant.invited_email = None;
-        }
-    }
-    dto
-}
-
-/// Whether `access` is the game's creator: either as such, or seated — a
-/// creator with a seat of their own resolves to `Participant`, since
-/// `resolve_viewer_access` checks the seat first.
-fn viewer_is_creator(dto: &GameStateDto, access: &ViewerAccess) -> bool {
-    match access {
-        ViewerAccess::Creator => true,
-        ViewerAccess::Participant { seat_number } => dto
-            .participants
-            .iter()
-            .find(|participant| participant.seat_number == *seat_number)
-            .and_then(|participant| participant.player_id.as_deref())
-            .is_some_and(|player_id| dto.creator_player_id.as_deref() == Some(player_id)),
-        ViewerAccess::Rejected => false,
-    }
 }
 
 /// A game as persistence stores it, every field of [`GameSession`]: what
@@ -725,180 +674,80 @@ impl GameSession {
         Some(self.move_time_limit_seconds.saturating_sub(elapsed))
     }
 
-    /// A lightweight summary for games-list views. `last_activity_at` is
-    /// supplied by the caller since move timestamps live in the persistence
-    /// layer, not on `GameSession` itself.
-    pub fn to_summary_dto(&self, last_activity_at: i64) -> api::GameSummaryDto {
-        api::GameSummaryDto {
-            id: self.id.clone(),
-            status: self.status,
-            variant: self.variant.clone(),
-            current_seat: self.current_seat,
-            participants: self
-                .seats
-                .iter()
-                // A pending invitation is not in a list-view summary, but a
-                // spent seat says so.
-                .map(|seat| {
-                    let mut participant = self.participant_dto(seat);
-                    if matches!(
-                        participant.invitation_status,
-                        Some(SeatInvitationStatus::Pending | SeatInvitationStatus::NotSent)
-                    ) {
-                        participant.invitation_status = None;
-                    }
-                    participant
-                })
-                .collect(),
-            last_activity_at,
-            move_time_limit_seconds: self.move_time_limit_seconds,
-            turn_started_at: self.turn_started_at,
-            // Caller-relative; `list_games` narrows it to messages the
-            // requester did not send. Defaulted to the newest of any sender so
-            // a caller-less summary still means "there has been chat".
-            last_message_received_at: self.messages.last().map(|message| message.created_at),
-            // Caller-relative fields — `list_games` fills these in per
-            // requester since "why does this game show up" depends on who's
-            // asking, not on the game itself.
-            relationship: api::GameRelationship::Participant,
-            invitation_id: None,
-        }
-    }
-
-    /// Every seat as the old DTO shows it, `invitation_status` included.
-    pub fn participant_dtos(&self) -> Vec<ParticipantDto> {
+    /// Every seat as the admin tools show it (`GET /admin/games`, and the
+    /// accounts blocking a deletion): the operator reads the whole roster, so
+    /// this is not a viewer's view and carries no rack.
+    ///
+    /// - `player_id` is the seat's holder: a seat invited, declined or
+    ///   withdrawn shows nobody.
+    /// - `invitation_status` is the seat's own state: `Pending` while it is
+    ///   `Invited`, `Rejected` once declined or withdrawn, `None` for a seat
+    ///   nobody waits on.
+    /// - `resigned` is a seat that left, and every seat of an aborted game.
+    pub fn admin_participants(&self) -> Vec<api::AdminParticipantDto> {
         self.seats
             .iter()
-            .map(|seat| self.participant_dto(seat))
+            .map(|seat| api::AdminParticipantDto {
+                seat_number: seat.number,
+                kind: seat.kind.clone(),
+                display_name: seat.display_name.clone(),
+                player_id: seat.holder().map(str::to_string),
+                score: seat.score(),
+                invitation_status: match seat.state {
+                    SeatState::Invited { .. } if seat.kind == SeatKind::Human => {
+                        Some(SeatInvitationStatus::Pending)
+                    }
+                    SeatState::Declined | SeatState::Withdrawn => {
+                        Some(SeatInvitationStatus::Rejected)
+                    }
+                    _ => None,
+                },
+                resigned: seat.has_left() || self.status == GameStatus::Aborted,
+            })
             .collect()
     }
 
-    /// One seat as the old DTO shows it. The old DTO is a flat record, so a
-    /// seat's state is flattened into it, and it goes when #268 switches reads to
-    /// the new DTOs.
-    ///
-    /// - `player_id` is the seat's holder: a seat invited, declined or
-    ///   withdrawn shows nobody, as an unclaimed seat always did.
-    /// - `invitation_status` is the seat's own state: `Pending` while it is
-    ///   `Invited` (every invited seat's invitation is sent when it is added),
-    ///   or `NotSent` for a legacy seat nothing was sent for,
-    ///   `Rejected` once spent, and `None` for a seat nobody is waiting on.
-    /// - `resigned` is a seat that left, and every seat of an aborted game,
-    ///   which the old abort marked and the seat no longer says.
-    /// - `rating_before`, `rating_after` and `current_rating` are filled in
-    ///   afterward by `stats::attach_current_ratings` (always) and
-    ///   `stats::attach_rating_deltas` (only for a `Finished` game whose ending
-    ///   moved rating).
-    fn participant_dto(&self, seat: &Seat) -> ParticipantDto {
-        ParticipantDto {
-            seat_number: seat.number,
-            kind: seat.kind.clone(),
-            display_name: seat.display_name.clone(),
-            player_id: seat.holder().map(str::to_string),
-            engine_id: seat.engine_id.clone(),
-            score: seat.score(),
-            invitation_status: match seat.state {
-                // A legacy seat the creator staged and never sent shows as
-                // such, so the client offers to send it (`/invite`).
-                SeatState::Invited { .. } if seat.kind == SeatKind::Human => {
-                    Some(if seat.is_unsent(&self.id) {
-                        SeatInvitationStatus::NotSent
-                    } else {
-                        SeatInvitationStatus::Pending
-                    })
+    /// Whether `player` may post in this game, and so read its chat (GAME-12;
+    /// 71-03's table): its creator, even holding no seat, the addressee of a
+    /// seat still `Invited`, and the player of a seat `Claimed`, `Playing` or
+    /// `Departed`. The player of a seat `Declined` or `Withdrawn` may not,
+    /// unless they hold another seat that qualifies. Not gated on the game's
+    /// status: players chat after a game finishes, and for the week until it
+    /// is swept.
+    pub fn may_chat(&self, player: &PlayerId) -> bool {
+        self.creator_player_id.as_deref() == Some(player.0.as_str())
+            || self.seats.iter().any(|seat| match &seat.state {
+                SeatState::Invited { addressee, .. } => addressee.as_ref() == Some(player),
+                SeatState::Claimed | SeatState::Playing { .. } | SeatState::Departed { .. } => {
+                    seat.player.as_ref() == Some(player)
                 }
-                SeatState::Declined | SeatState::Withdrawn => Some(SeatInvitationStatus::Rejected),
-                _ => None,
-            },
-            invited_email: seat.invited_email().map(str::to_string),
-            rating_before: None,
-            rating_after: None,
-            current_rating: None,
-            resigned: seat.has_left() || self.status == GameStatus::Aborted,
-        }
+                SeatState::Declined | SeatState::Withdrawn => false,
+            })
     }
 
-    pub fn to_dto(&self) -> GameStateDto {
-        GameStateDto {
-            id: self.id.clone(),
-            version: self.version,
-            status: self.status,
-            creator_player_id: self.creator_player_id.clone(),
-            variant: self.variant.clone(),
-            language: self.language.clone(),
-            board_layout: self.board_layout.clone(),
-            turn_number: self.turn,
-            current_seat: self.current_seat,
-            winner_seat: self.winner_seat,
-            final_bonus_seat: self.final_bonus_seat,
-            final_bonus_points: self.final_bonus_points,
-            bag_count: self.bag.len(),
-            move_time_limit_seconds: self.move_time_limit_seconds,
-            turn_started_at: self.turn_started_at,
-            participants: self
-                .seats
-                .iter()
-                .map(|seat| self.participant_dto(seat))
-                .collect(),
-            board: board_to_dto(&self.state.board, &self.rules.alphabet),
-            racks: self
-                .seats
-                .iter()
-                .map(|seat| {
-                    let rack = seat.rack();
-                    RackDto {
-                        counts: rack.counts.to_vec(),
-                        blanks: rack.blanks,
-                    }
-                })
-                .collect(),
-            moves: self
-                .moves
-                .iter()
-                .map(|record| MoveRecordDto {
-                    move_number: record.move_number,
-                    seat_number: record.seat_number,
-                    move_type: record.move_type.clone(),
-                    main_word: record.main_word.clone(),
-                    score_delta: record.score_delta,
-                    positions: record.positions.clone(),
-                    description: record.description.clone(),
-                    elapsed_us: record.elapsed_us,
-                })
-                .collect(),
-            messages: self
-                .messages
-                .iter()
-                .map(|record| ChatMessageDto {
-                    id: record.id.clone(),
-                    player_id: record.player_id.clone(),
-                    display_name: record.display_name.clone(),
-                    body: record.body.clone(),
-                    created_at: record.created_at,
-                })
-                .collect(),
-        }
-    }
-
-    /// Posts one chat message. Rejects unless `player_id` currently holds a
-    /// seat: the same `resolve_viewer_access` rule used for chat *viewing*
-    /// governs *posting* too, so the two can't drift apart. Not gated on game
-    /// status: players can still chat after a game finishes, and for the
-    /// week until it's auto-expired. The seat's display name is the one
-    /// recorded with the message.
-    fn post_chat(&mut self, player_id: &str, body: String, now: i64) -> Result<(), ApplyError> {
-        if !matches!(
-            resolve_viewer_access(self, Some(player_id)),
-            ViewerAccess::Participant { .. }
-        ) {
+    /// Posts one chat message from `player`, who `may_chat`. The name recorded
+    /// with it is the one the caller looked up (`Resolved`), else that of a seat
+    /// naming the player.
+    fn post_chat(
+        &mut self,
+        player: &PlayerId,
+        body: String,
+        resolved: Option<Resolved>,
+        now: i64,
+    ) -> Result<(), ApplyError> {
+        if !self.may_chat(player) {
             return Err(ApplyError::NotSeated);
         }
-        let display_name = self
-            .seats
-            .iter()
-            .find(|seat| seat.holder() == Some(player_id))
-            .map(|seat| seat.display_name.clone())
-            .ok_or(ApplyError::NotSeated)?;
+        let display_name = resolved
+            .map(|resolved| resolved.display_name)
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.seats
+                    .iter()
+                    .find(|seat| seat.player.as_ref() == Some(player))
+                    .map(|seat| seat.display_name.clone())
+            })
+            .unwrap_or_default();
         let body = body.trim().to_string();
         if body.is_empty() {
             return Err(ApplyError::ChatEmpty);
@@ -909,7 +758,7 @@ impl GameSession {
         }
         self.messages.push(ChatMessageRecord {
             id: uuid::Uuid::new_v4().to_string(),
-            player_id: player_id.to_string(),
+            player_id: player.0.clone(),
             display_name,
             body,
             created_at: now,
@@ -1555,225 +1404,6 @@ fn reset_blank_tile(tile: Tile) -> Tile {
     }
 }
 
-fn board_to_dto(board: &BoardState, alphabet: &Alphabet) -> Vec<BoardCellDto> {
-    board
-        .cells
-        .iter()
-        .map(|cell| match cell {
-            BoardCell::Empty(empty) => BoardCellDto {
-                premium: premium_to_dto(empty.premium),
-                letter: None,
-                is_blank: false,
-            },
-            BoardCell::Filled(FilledCell { letter, is_blank }) => BoardCellDto {
-                premium: PremiumDto::Blank,
-                letter: Some(to_dto_letter(*letter, alphabet)),
-                is_blank: *is_blank,
-            },
-        })
-        .collect()
-}
-
-pub fn board_from_dto(cells: &[BoardCellDto], alphabet: &Alphabet) -> Result<BoardState, Refusal> {
-    if cells.len() != BoardState::WIDTH * BoardState::HEIGHT {
-        return Err(refusal!(
-            Reason::MoveRefused,
-            "Expected {} board cells, got {}",
-            BoardState::WIDTH * BoardState::HEIGHT,
-            cells.len()
-        ));
-    }
-
-    let mut board = BoardState::default();
-    for (index, cell) in cells.iter().enumerate() {
-        let x = (index % BoardState::WIDTH) as u8;
-        let y = (index / BoardState::WIDTH) as u8;
-        let pos = rules_shared::Position::new(x, y);
-        let board_cell = match &cell.letter {
-            Some(letter) => BoardCell::Filled(FilledCell {
-                // Persisted by this server from the game's own rules, so a
-                // letter outside the alphabet here is a broken snapshot, not
-                // a caller's input.
-                letter: to_rules_letter(letter, alphabet)
-                    .expect("a persisted board letter belongs to the game's alphabet"),
-                is_blank: cell.is_blank,
-            }),
-            None => BoardCell::Empty(rules_shared::EmptyCell {
-                premium: premium_from_dto(cell.premium.clone()),
-            }),
-        };
-        board.set(pos, board_cell);
-    }
-
-    Ok(board)
-}
-
-fn premium_to_dto(premium: rules_shared::Premium) -> PremiumDto {
-    match premium {
-        rules_shared::Premium::Blank => PremiumDto::Blank,
-        rules_shared::Premium::DoubleLetter => PremiumDto::DoubleLetter,
-        rules_shared::Premium::TripleLetter => PremiumDto::TripleLetter,
-        rules_shared::Premium::DoubleWord => PremiumDto::DoubleWord,
-        rules_shared::Premium::TripleWord => PremiumDto::TripleWord,
-    }
-}
-
-fn premium_from_dto(premium: PremiumDto) -> rules_shared::Premium {
-    match premium {
-        PremiumDto::Blank => rules_shared::Premium::Blank,
-        PremiumDto::DoubleLetter => rules_shared::Premium::DoubleLetter,
-        PremiumDto::TripleLetter => rules_shared::Premium::TripleLetter,
-        PremiumDto::DoubleWord => rules_shared::Premium::DoubleWord,
-        PremiumDto::TripleWord => rules_shared::Premium::TripleWord,
-    }
-}
-
-/// Turns a move as it arrives on the wire into the rules engine's own types,
-/// refusing any value the engine could not index with. This is the one place
-/// a move enters, so it is where the contract is held: the rules engine's
-/// own checks stay as a second line, but it should never see input the board
-/// or the alphabet cannot address. The message is what the caller reads, so
-/// each names the value that was out of range.
-pub fn move_candidate_from_dto(
-    candidate: MoveCandidateDto,
-    rules: &VariantRules,
-) -> Result<MoveCandidate, Refusal> {
-    let start = candidate.start;
-    if start.x >= rules.width || start.y >= rules.height {
-        return Err(refusal!(
-            Reason::MoveRefused,
-            "Start square ({}, {}) is outside the {}x{} board",
-            start.x,
-            start.y,
-            rules.width,
-            rules.height
-        ));
-    }
-    let direction = match candidate.direction {
-        DirectionDto::Horizontal => Direction::Horizontal,
-        DirectionDto::Vertical => Direction::Vertical,
-    };
-    if candidate.tiles.is_empty() {
-        return Err(Refusal::new(
-            Reason::MoveRefused,
-            "A move must place at least one tile",
-        ));
-    }
-    if candidate.tiles.len() > rules.rack_size as usize {
-        return Err(refusal!(
-            Reason::MoveRefused,
-            "A move places at most {} tiles, not {}",
-            rules.rack_size,
-            candidate.tiles.len()
-        ));
-    }
-    let (along, limit) = match direction {
-        Direction::Horizontal => (start.x, rules.width),
-        Direction::Vertical => (start.y, rules.height),
-    };
-    let mut tiles = Vec::with_capacity(candidate.tiles.len());
-    for placement in candidate.tiles {
-        let within_board = along
-            .checked_add(placement.offset)
-            .is_some_and(|end| end < limit);
-        if !within_board {
-            return Err(refusal!(
-                Reason::MoveRefused,
-                "Offset {} from ({}, {}) runs off the board",
-                placement.offset,
-                start.x,
-                start.y
-            ));
-        }
-        let tile = tile_from_dto(placement.tile, &rules.alphabet)?;
-        if matches!(tile, Tile::Blank { acting_as: None }) {
-            return Err(Refusal::new(
-                Reason::MoveRefused,
-                "A blank must say which letter it stands for",
-            ));
-        }
-        tiles.push(TilePlacement {
-            offset: placement.offset,
-            tile,
-        });
-    }
-    Ok(MoveCandidate {
-        start: PositionDtoToRules::convert(start),
-        direction,
-        tiles,
-    })
-}
-
-pub fn move_candidate_to_dto(candidate: &MoveCandidate, alphabet: &Alphabet) -> MoveCandidateDto {
-    MoveCandidateDto {
-        start: PositionDto {
-            x: candidate.start.x,
-            y: candidate.start.y,
-        },
-        direction: match candidate.direction {
-            Direction::Horizontal => DirectionDto::Horizontal,
-            Direction::Vertical => DirectionDto::Vertical,
-        },
-        tiles: candidate
-            .tiles
-            .iter()
-            .map(|placement| TilePlacementDto {
-                offset: placement.offset,
-                tile: tile_to_dto(placement.tile, alphabet),
-            })
-            .collect(),
-    }
-}
-
-/// `rules_shared::Letter::from(char)`/`Letter::as_char()` are raw
-/// ASCII-offset arithmetic — only correct for the standard Latin alphabet,
-/// wrong for Ä/Ö/Ü (or any letter past index 25), and can't represent a
-/// digraph tile (Spanish's CH/LL/RR) at all, since it's two characters.
-/// Every tile/board letter crossing this boundary belongs to the game's
-/// own `VariantRules.alphabet`.
-///
-/// A letter from the wire is the caller's, and a caller is not bound to send
-/// what our own client would, so one outside the alphabet is refused rather
-/// than assumed away. (Until it was, it was an `expect`, and a panic here
-/// happened under the game's lock.)
-fn to_rules_letter(s: &str, alphabet: &Alphabet) -> Result<Letter, Refusal> {
-    alphabet.to_letter(s).ok_or_else(|| {
-        refusal!(
-            Reason::MoveRefused,
-            "'{s}' is not a letter in this game's alphabet"
-        )
-    })
-}
-
-fn to_dto_letter(letter: Letter, alphabet: &Alphabet) -> String {
-    alphabet
-        .to_grapheme(letter)
-        .expect("tile letter should belong to the game's alphabet")
-        .to_string()
-}
-
-pub fn tile_from_dto(tile: TileDto, alphabet: &Alphabet) -> Result<Tile, Refusal> {
-    Ok(match tile {
-        TileDto::Letter { letter } => Tile::Letter(to_rules_letter(&letter, alphabet)?),
-        TileDto::Blank { acting_as } => Tile::Blank {
-            acting_as: acting_as
-                .map(|letter| to_rules_letter(&letter, alphabet))
-                .transpose()?,
-        },
-    })
-}
-
-pub fn tile_to_dto(tile: Tile, alphabet: &Alphabet) -> TileDto {
-    match tile {
-        Tile::Letter(letter) => TileDto::Letter {
-            letter: to_dto_letter(letter, alphabet),
-        },
-        Tile::Blank { acting_as } => TileDto::Blank {
-            acting_as: acting_as.map(|letter| to_dto_letter(letter, alphabet)),
-        },
-    }
-}
-
 fn engine_profile_from_metadata(metadata: &EngineMetadata) -> EngineProfileDto {
     EngineProfileDto {
         id: metadata.id.clone(),
@@ -1784,14 +1414,6 @@ fn engine_profile_from_metadata(metadata: &EngineMetadata) -> EngineProfileDto {
         supports_timed_play: metadata.capabilities.supports_timed_play,
         supports_analysis: metadata.capabilities.supports_analysis,
         supports_ranking: metadata.capabilities.supports_ranking,
-    }
-}
-
-struct PositionDtoToRules;
-
-impl PositionDtoToRules {
-    fn convert(position: PositionDto) -> rules_shared::Position {
-        rules_shared::Position::new(position.x, position.y)
     }
 }
 
@@ -1873,12 +1495,6 @@ mod tests {
         )
     }
 
-    fn rack_with(letter: usize, count: u8) -> Rack {
-        let mut rack = Rack::default();
-        rack.counts[letter] = count;
-        rack
-    }
-
     fn two_human_game(creator_player_id: Option<&str>) -> GameSession {
         GameSession::new(
             "game-1".to_string(),
@@ -1939,43 +1555,22 @@ mod tests {
     }
 
     #[test]
-    fn redact_game_state_creator_tier_hides_every_rack_and_all_chat() {
-        let mut game = two_human_game(Some("carol"));
-        game.put_in_play();
-        game.seats[0].set_rack(rack_with(0, 3));
-        game.messages.push(ChatMessageRecord {
-            id: "m1".to_string(),
-            player_id: "alice".to_string(),
-            display_name: "Alice".to_string(),
-            body: "hi".to_string(),
-            created_at: 0,
-        });
-        let dto = redact_game_state(game.to_dto(), &ViewerAccess::Creator);
-        assert!(dto.racks.iter().all(|rack| rack.counts.is_empty()));
-        assert!(dto.messages.is_empty());
-    }
-
-    #[test]
-    fn redact_game_state_participant_tier_keeps_only_their_own_rack() {
-        let mut game = two_human_game(Some("carol"));
-        game.put_in_play();
-        game.seats[0].set_rack(rack_with(0, 3));
-        game.seats[1].set_rack(rack_with(1, 5));
-        game.messages.push(ChatMessageRecord {
-            id: "m1".to_string(),
-            player_id: "alice".to_string(),
-            display_name: "Alice".to_string(),
-            body: "hi".to_string(),
-            created_at: 0,
-        });
-        let dto = redact_game_state(game.to_dto(), &ViewerAccess::Participant { seat_number: 0 });
-        // Seat 0 (this viewer) keeps their own rack contents...
-        assert_eq!(dto.racks[0].counts[0], 3);
-        // ...but seat 1's rack — the opponent's tiles — is redacted, not
-        // leaked. This is the direct regression test for the original
-        // finding: every seat's rack used to travel unconditionally.
-        assert!(dto.racks[1].counts.is_empty());
-        assert_eq!(dto.messages.len(), 1);
+    fn an_invited_seats_addressee_is_not_rejected_and_a_stranger_is() {
+        let mut game = two_human_game(Some("alice"));
+        game.seats[1] = Seat::invited(
+            Invitation::ByName {
+                player: PlayerId("dave".into()),
+            },
+            "Dave".into(),
+        );
+        assert_eq!(
+            resolve_viewer_access(&game, Some("dave")),
+            ViewerAccess::Addressee
+        );
+        assert_eq!(
+            resolve_viewer_access(&game, Some("mallory")),
+            ViewerAccess::Rejected
+        );
     }
 
     #[test]
@@ -1987,10 +1582,49 @@ mod tests {
     }
 
     #[test]
-    fn post_chat_message_rejects_an_unseated_creator() {
+    fn post_chat_message_accepts_an_unseated_creator() {
+        // GAME-12: the creator may chat holding no seat.
         let mut game = two_human_game(Some("carol"));
-        let result = chat(&mut game, "carol", "hi");
-        assert!(result.is_err());
+        chat(&mut game, "carol", "hi").expect("the creator may chat");
+        assert_eq!(game.messages.len(), 1);
+    }
+
+    /// GAME-12, state by state: the rule `apply` and `view_for` share.
+    #[test]
+    fn may_chat_follows_the_seats_state() {
+        let mut game = two_human_game(Some("carol"));
+        let bob = PlayerId("bob".to_string());
+        // A seat in play, claimed or departed: its player may.
+        assert!(game.may_chat(&bob));
+        game.seats[1].state = SeatState::Claimed;
+        assert!(game.may_chat(&bob));
+        game.seats[1].state = SeatState::Departed {
+            score: 0,
+            how: Departure::Resigned,
+        };
+        assert!(
+            game.may_chat(&bob),
+            "a player who left still reads and posts"
+        );
+        // An invited seat: its addressee, until they answer, and nobody else.
+        game.seats[1].state = SeatState::Invited {
+            id: InvitationId("inv".to_string()),
+            addressee: Some(bob.clone()),
+        };
+        assert!(game.may_chat(&bob));
+        game.seats[1].state = SeatState::Invited {
+            id: InvitationId("inv".to_string()),
+            addressee: None,
+        };
+        assert!(!game.may_chat(&bob), "an open invitation names nobody yet");
+        // Spent seats name who said no, who may not chat for it.
+        for spent in [SeatState::Declined, SeatState::Withdrawn] {
+            game.seats[1].state = spent;
+            assert!(!game.may_chat(&bob));
+        }
+        // The creator holds no seat and may.
+        assert!(game.may_chat(&PlayerId("carol".to_string())));
+        assert!(!game.may_chat(&PlayerId("mallory".to_string())));
     }
 
     #[test]
@@ -2259,8 +1893,6 @@ mod tests {
         send(&mut game, GameMessage::Pass { seat: 0 }).expect("seat 0 is on turn after start");
         let v_move = game.version;
         assert!(v_move > v_start, "a move should bump the version");
-        // The DTO the client sees carries the current version.
-        assert_eq!(game.to_dto().version, game.version);
         // A rejected action does not decrease it (monotonicity holds).
         let _ = send(&mut game, GameMessage::Pass { seat: 0 }); // out of turn now → error, no state change
         assert!(game.version >= v_move);

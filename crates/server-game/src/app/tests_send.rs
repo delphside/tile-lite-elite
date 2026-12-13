@@ -53,7 +53,11 @@ pub(super) async fn refused(response: Answer, status: u16, reason: Reason) -> ap
 
 /// The game as the old read route still answers it, for a test that asserts
 /// on fields the new view has not got (the ratings, the participants).
-pub(super) async fn read_game_old(app: Router, token: &str, game_id: &str) -> api::GameStateDto {
+pub(super) async fn read_game_old(
+    app: Router,
+    token: &str,
+    game_id: &str,
+) -> api::game::GameStateDto {
     let response =
         send_empty_auth(app, Method::GET, &format!("/games/{game_id}"), Some(token)).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -66,7 +70,11 @@ pub(super) async fn send_start(app: Router, token: &str, game_id: &str) -> Answe
 
 /// A start that must succeed, answered with the game as the old read route
 /// shows it.
-pub(super) async fn started_game(app: Router, token: &str, game_id: &str) -> api::GameStateDto {
+pub(super) async fn started_game(
+    app: Router,
+    token: &str,
+    game_id: &str,
+) -> api::game::GameStateDto {
     accepted(send_start(app.clone(), token, game_id).await).await;
     read_game_old(app, token, game_id).await
 }
@@ -166,4 +174,79 @@ pub(super) async fn send_claim(app: Router, token: Option<&str>, invitation: &st
         token,
     )
     .await
+}
+
+/// The updates an account is told of a game, read as the server's stream reads
+/// them, with the opening state already taken: what the next call returns is
+/// what happened after.
+pub(super) async fn watch(
+    state: &AppState,
+    game_id: &str,
+    player: &api::PlayerSessionDto,
+) -> super::events::GameUpdates {
+    let mut updates =
+        super::events::updates_for(state, game_id, &PlayerId(player.player_id.clone()))
+            .await
+            .expect("the account may watch the game");
+    assert!(
+        matches!(
+            updates.next().await,
+            Some(game_wire::GameUpdate::Game { because: None, .. })
+        ),
+        "a subscription opens with the game as it is"
+    );
+    updates
+}
+
+/// What the channel was sent since it was last read. The channel holds the
+/// newest state only, so changes read together are one update: a test that
+/// counts changes reads after each.
+pub(super) async fn published(
+    updates: &mut super::events::GameUpdates,
+) -> Vec<game_wire::GameUpdate> {
+    let mut told = Vec::new();
+    while let Ok(Some(update)) =
+        tokio::time::timeout(Duration::from_millis(30), updates.next()).await
+    {
+        told.push(update);
+    }
+    told
+}
+
+/// The name a game's view gives the player of the seat at this index.
+pub(super) fn seat_name(game: &api::game::GameStateDto, index: usize) -> &str {
+    let id = game.seats[index]
+        .player_id
+        .as_deref()
+        .expect("the seat has a player");
+    &game
+        .players
+        .iter()
+        .find(|player| player.id == id)
+        .expect("the game names the player")
+        .display_name
+}
+
+/// What the game did to the ratings, as saved: the subject, its rating
+/// before and its rating after, one row for each seat that was rated.
+pub(super) async fn rating_rows(state: &AppState, game_id: &str) -> Vec<(String, f64, f64)> {
+    sqlx::query_as::<_, (String, f64, f64)>(
+        "select subject_id, rating_before, rating_after from rating_history \
+         where game_id = ?1 order by subject_id",
+    )
+    .bind(game_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap()
+}
+
+/// The id of the one seat of this game that anybody may take, found on the
+/// open-seats list as a player looking for a game finds it.
+pub(super) async fn open_seat_of(app: Router, token: &str, game_id: &str) -> u32 {
+    let open: Vec<api::game::OpenSeatDto> =
+        read_json(send_empty_auth(app, Method::GET, "/open-seats", Some(token)).await).await;
+    open.iter()
+        .find(|seat| seat.game_id == game_id)
+        .expect("the open seat should appear on the open-seats list")
+        .seat
 }

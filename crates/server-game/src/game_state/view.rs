@@ -9,8 +9,9 @@
 //! - **Racks**: a seat's tiles to its holder alone, to a holder of two seats
 //!   for both; every other rack is [`SeatRack::Hidden`] with its count, which
 //!   is public.
-//! - **Chat**: to a viewer who holds a seat, and to nobody else (the creator
-//!   who holds none included).
+//! - **Chat**: to whoever may post it ([`GameSession::may_chat`], GAME-12): the
+//!   creator, an invited seat's addressee and the player of a seat that is
+//!   claimed, playing or departed; nobody else.
 //! - **Invitations**: as [`Seat::invitation_seen_by`] says: a seat by name to
 //!   everybody, an email seat's addressee to that account alone and its typed
 //!   address to the creator alone, an open seat neither.
@@ -130,7 +131,6 @@ impl GameSession {
     /// is shown is what an account in that seat would be.
     pub fn view_as(&self, viewer: Option<&Viewer>, players: &PlayerLookup) -> Option<GameView> {
         let variant = Variant::new(&self.variant)?;
-        let access = viewer.map_or(ViewerAccess::Rejected, |viewer| viewer.access(self));
         let engine_seat = match viewer {
             Some(Viewer::EngineSeat(id)) => Some(*id),
             _ => None,
@@ -186,7 +186,9 @@ impl GameSession {
             })
             .collect();
 
-        let messages: Vec<ChatMessage> = if matches!(access, ViewerAccess::Participant { .. }) {
+        // Chat is read by whoever may post it (GAME-12).
+        let may_chat = engine_seat.is_some() || viewer.is_some_and(|viewer| self.may_chat(viewer));
+        let messages: Vec<ChatMessage> = if may_chat {
             self.messages
                 .iter()
                 .map(|record| ChatMessage {

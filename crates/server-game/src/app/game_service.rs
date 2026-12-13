@@ -10,9 +10,8 @@
 //! 5. saves the game and appends the change to the game log, in one
 //!    transaction ([`persistence::save_game_logged`]);
 //! 6. releases the lock; and
-//! 7. publishes ([`publish`]: the old broadcast the served ui reads, and
-//!    [`publish_to_watchers`]: the game's watch channel), unless the answer
-//!    changed nothing.
+//! 7. publishes it to the game's watch channel ([`publish_to_watchers`]),
+//!    unless the answer changed nothing.
 //!
 //! **A change has happened only once it is in the database** (D69, 71-03's
 //! footnote). The session's `unsaved` flag is set before step 4 and cleared
@@ -58,8 +57,6 @@ pub(crate) const SAVE_FAILED_RETRY_AFTER_SECONDS: u32 = 2;
 pub(crate) struct Submission {
     command: GameCommand,
     elapsed_us: Option<u64>,
-    viewer: Option<String>,
-    wants_state: bool,
     wants_snapshot: bool,
 }
 
@@ -68,8 +65,6 @@ impl Submission {
         Self {
             command,
             elapsed_us: None,
-            viewer: None,
-            wants_state: true,
             wants_snapshot: false,
         }
     }
@@ -81,23 +76,9 @@ impl Submission {
         self
     }
 
-    /// Whose access the answer is redacted to ([`Accepted::answer`]); nobody's
-    /// by default.
-    pub(crate) fn viewed_by(mut self, viewer: Option<&str>) -> Self {
-        self.viewer = viewer.map(str::to_string);
-        self
-    }
-
-    /// The caller reads no state from the answer: a sweep, or an engine. The
-    /// state is still built where there is something to publish.
-    pub(crate) fn without_state(mut self) -> Self {
-        self.wants_state = false;
-        self
-    }
-
     /// The caller reads the game as the change left it, through
-    /// [`Accepted::snapshot`]: the in-process link, which answers a bot with
-    /// the view its message produced.
+    /// [`Accepted::snapshot`]: a route, and the in-process link, which answer
+    /// with the view the message produced.
     pub(crate) fn with_snapshot(mut self) -> Self {
         self.wants_snapshot = true;
         self
@@ -108,24 +89,8 @@ impl Submission {
 pub(crate) struct Accepted {
     /// What `apply` answered.
     pub(crate) applied: Applied,
-    state: Option<api::GameStateDto>,
-    access: ViewerAccess,
     /// The game once the change was saved, where the submission asked.
     pub(crate) snapshot: Option<Arc<GameSession>>,
-}
-
-impl Accepted {
-    /// The game as the viewer may see it, as it stood once the change was
-    /// saved.
-    pub(crate) fn answer(self) -> Result<api::GameStateDto, ApiProblem> {
-        let Self { state, access, .. } = self;
-        Ok(redact_game_state(state_asked_for(state)?, &access))
-    }
-
-    /// The whole game, redacted to nobody: for the administrator.
-    pub(crate) fn state(self) -> Result<api::GameStateDto, ApiProblem> {
-        state_asked_for(self.state)
-    }
 }
 
 impl Accepted {
@@ -154,13 +119,6 @@ impl Accepted {
             reason: self.applied.info,
         })
     }
-}
-
-fn state_asked_for(state: Option<api::GameStateDto>) -> Result<api::GameStateDto, ApiProblem> {
-    state.ok_or_else(|| {
-        tracing::error!("an answer was read from a submission that asked for none");
-        ApiProblem::internal()
-    })
 }
 
 /// Why a submission did not become a change.
@@ -274,8 +232,6 @@ async fn run(
     let Some(Submission {
         command,
         elapsed_us,
-        viewer,
-        wants_state,
         wants_snapshot,
     }) = prepare(&game)?
     else {
@@ -284,6 +240,10 @@ async fn run(
 
     let actor = actor_of(&command);
     let before = game.version();
+    let was_over = matches!(
+        game.status,
+        api::GameStatus::Finished | api::GameStatus::Aborted
+    );
     game.set_unsaved(true);
     let applied = match game.apply_measured(command, now_unix_seconds(), elapsed_us) {
         Ok(applied) => applied,
@@ -307,6 +267,9 @@ async fn run(
     // The watch channel is sent what the change left, cloned under the lock
     // and only where somebody is watching: a subscriber joins the channel
     // before it reads the game, so one who joins later reads this change.
+    if moved {
+        log_lifecycle(&game, &applied, was_over);
+    }
     let watched = moved && state.game_is_watched(&game.id);
     let snapshot = (watched || wants_snapshot).then(|| Arc::new(GameSession::clone(&game)));
     // An engine seat on turn needs a bot (71-06, *The model*): started once the
@@ -317,38 +280,29 @@ async fn run(
         Vec::new()
     };
     let game_id = game.id.clone();
-    let mut dto = (wants_state || moved).then(|| game.to_dto());
-    let access = resolve_viewer_access(&game, viewer.as_deref());
     drop(game);
 
-    if let Some(dto) = dto.as_mut() {
-        // The change has happened and is saved, so a ratings read that fails
-        // does not undo it or keep it from being told: the state goes out
-        // without the ratings, and the failure is logged.
-        if let Err(error) = stats::attach_current_ratings(&state.db, dto).await {
-            tracing::error!(game_id = %dto.id, %error, "ratings could not be read for a saved change; it is told without them");
-        }
-        // A no-op unless the change finished the game, whose save settled the
-        // ratings these read.
-        if let Err(error) = stats::attach_rating_deltas(&state.db, dto).await {
-            tracing::error!(game_id = %dto.id, %error, "rating changes could not be read for a saved change; it is told without them");
-        }
-        if moved {
-            publish(state, &applied, dto);
-            if watched && let Some(game) = &snapshot {
-                publish_to_watchers(state, &applied, game.clone()).await;
-            }
-        }
+    if watched && let Some(game) = &snapshot {
+        publish_to_watchers(state, &applied, game.clone()).await;
     }
     for seat in bots {
         bots::ensure_bot(state, &game_id, seat);
     }
     Ok(Run::Accepted(Box::new(Accepted {
         applied,
-        state: dto,
-        access,
         snapshot: if wants_snapshot { snapshot } else { None },
     })))
+}
+
+/// The two changes an operator reads the server's log for, whoever made them:
+/// a game starting and a game finishing.
+fn log_lifecycle(game: &GameSession, applied: &Applied, was_over: bool) {
+    if matches!(applied.event, Some(GameEvent::Started)) {
+        tracing::info!(game_id = %game.id, status = ?game.status, "game started");
+    }
+    if game.status == api::GameStatus::Finished && !was_over {
+        tracing::info!(game_id = %game.id, winner_seat = ?game.winner_seat, "game finished");
+    }
 }
 
 /// Who made the change, for the log's `actor_id`: the account that sent the

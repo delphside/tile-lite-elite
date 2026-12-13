@@ -7,10 +7,9 @@ use std::net::SocketAddr;
 use api::Reason;
 use api::{
     AdminGameSummaryDto, AdminResetPasswordRequest, ApiError, ChangePasswordRequest,
-    CreateGameRequest, GameActionRequest, GameEventDto, GameInvitationDto, InvitationStatus,
-    InvitePlayerRequest, LoginPlayerRequest, PlayerActionDto, PlayerDto, PlayerSessionDto,
-    PostChatMessageRequest, PreviewMoveRequest, RegisterPlayerRequest, RequestPasswordResetRequest,
-    ResetPasswordRequest, StartGameRequest, SwapSeatsRequest, ValidateSessionRequest,
+    CreateGameRequest, GameInvitationDto, InvitationStatus, LoginPlayerRequest, PlayerDto,
+    PlayerSessionDto, PreviewMoveRequest, RegisterPlayerRequest, RequestPasswordResetRequest,
+    ResetPasswordRequest, ValidateSessionRequest,
 };
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, Path, Query, Request, State, WebSocketUpgrade};
@@ -20,21 +19,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use sqlx::{Pool, Sqlite};
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore, broadcast};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::game_state::Viewer;
 use crate::game_state::{
-    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, InvitationId,
-    MINIMUM_SEATS, Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess,
-    move_candidate_from_dto, now_unix_seconds, redact_game_state, resolve_viewer_access,
-    tile_from_dto,
+    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, MINIMUM_SEATS,
+    Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess, now_unix_seconds,
+    resolve_viewer_access,
 };
 use crate::persistence;
 use crate::stats;
-use game_wire::{GameMessage, NewSeat, PlayerId, SeatId};
+use game_wire::{GameMessage, PlayerId, SeatId};
 use rules_shared::format_move_error;
 
 // Handler modules split out of what was once one ~8.6k-line file. Each
@@ -54,7 +52,6 @@ mod invitations;
 mod messages;
 mod metrics;
 mod ratings;
-mod roster;
 mod routes;
 mod scheduler;
 mod scheduler_jobs;
@@ -84,8 +81,6 @@ mod tests_messages;
 #[cfg(test)]
 mod tests_metrics;
 #[cfg(test)]
-mod tests_old_routes;
-#[cfg(test)]
 mod tests_routes;
 #[cfg(test)]
 mod tests_send;
@@ -102,7 +97,6 @@ use self::games::*;
 use self::invitations::*;
 use self::messages::*;
 use self::ratings::*;
-use self::roster::*;
 use self::sweeps_capacity::*;
 use self::sweeps_game::*;
 
@@ -134,17 +128,12 @@ pub struct AppState {
     /// place a game's lock is held when the map's is taken. No task holds two
     /// games' locks at once.
     pub games: Arc<RwLock<HashMap<String, GameHandle>>>,
-    pub events: broadcast::Sender<GameEventDto>,
     /// Each game's `watch` channel (71-06, *How the Event stream uses
     /// watch*), by game ID: made with the game ([`AppState::insert_game`], and
     /// at start-up for the games loaded), closed with a `Removed` value when
     /// the game is deleted ([`delete_game`]). Held under a plain mutex, never
     /// across an `.await`, so it sits outside the map-then-game lock order.
     pub(crate) feeds: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<Feed>>>>,
-    /// The id of each game deleted, by the admin or the sweep, so a WebSocket
-    /// open on it can close with 4404 rather than sit silent for a game that
-    /// no longer exists.
-    pub(crate) deleted_games: broadcast::Sender<String>,
     /// Set when the server begins to stop, so each open WebSocket can say
     /// *going away* (1001) rather than vanish. See `begin_shutdown`.
     pub(crate) shutdown: tokio::sync::watch::Sender<bool>,
@@ -239,8 +228,6 @@ impl AppState {
             events::open_feed(&feeds, id);
         }
 
-        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let (deleted_games, _) = broadcast::channel(16);
         let (shutdown, _) = tokio::sync::watch::channel(false);
 
         // Defaults sized for the production VM: 2 CPUs, ~438 MB free. Four
@@ -259,9 +246,7 @@ impl AppState {
         Ok(Self {
             db,
             games: Arc::new(RwLock::new(games)),
-            events,
             feeds,
-            deleted_games,
             shutdown,
             engines,
             public_base_url,
@@ -381,8 +366,8 @@ pub(crate) async fn retire_game(state: &AppState, game: &mut GameGuard) {
 /// The one way a game is deleted, shared by the admin route and the sweep.
 /// Deletes its rows, then retires it from memory, under the game's write lock,
 /// so a save already in progress finishes first and a later message finds the
-/// flag. **It is also the one sender of the `deleted_games` notice**, sent once
-/// the game is gone, so a caller does not send it. `Ok(false)` where the
+/// flag. **It is also what tells the game's subscribers**: it closes the game's
+/// channel with `Removed` once the game is gone, so a caller does not. `Ok(false)` where the
 /// database has no such game, which leaves the map as it was and sends
 /// nothing. A failed delete leaves the game live.
 pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool, sqlx::Error> {
@@ -396,7 +381,6 @@ pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool,
     }
     if deleted {
         events::close_feed(&state.feeds, game_id);
-        let _ = state.deleted_games.send(game_id.to_string());
     }
     Ok(deleted)
 }

@@ -10,7 +10,7 @@
 use game_wire::{PlayerId, SeatId};
 
 use super::apply::{ApplyError, GameEvent, Resolved, SeatChange};
-use super::{GameSession, Invitation, InvitationId, Seat, SeatState};
+use super::{GameSession, Invitation, Seat, SeatState};
 use api::GameStatus;
 
 impl GameSession {
@@ -128,27 +128,6 @@ impl GameSession {
             SeatState::Claimed if seat.player.as_ref() == Some(to) => Ok(None),
             _ => Err(ApplyError::InvitationNotAvailable),
         }
-    }
-
-    /// The creator sends a legacy seat's invitation: the seat takes the ID the
-    /// row and the link will carry, in place of the one derived for a seat
-    /// nothing was sent for. Refused for any other seat, which has an ID that
-    /// is already the one it was sent under.
-    pub(super) fn mark_invitation_sent(
-        &mut self,
-        id: SeatId,
-        invitation: InvitationId,
-    ) -> Result<GameEvent, ApplyError> {
-        self.check_invitations_open()?;
-        let game_id = self.id.clone();
-        let seat = self.seat_mut(id)?;
-        if !seat.is_unsent(&game_id) {
-            return Err(ApplyError::InvitationNotAvailable);
-        }
-        if let SeatState::Invited { id: held, .. } = &mut seat.state {
-            *held = invitation;
-        }
-        Ok(GameEvent::InvitationSent { seat: id })
     }
 }
 
@@ -796,43 +775,5 @@ mod tests {
 
         assert_eq!(picture(&game), before, "a refusal changes nothing");
         accept(&mut game, "carol", seat).expect("anybody takes an open seat");
-    }
-
-    /// A seat nothing was sent for takes the ID the invitation is sent under,
-    /// once; any other seat has one already.
-    #[test]
-    fn sending_a_staged_seat_replaces_its_derived_id_once() {
-        let mut game = creators_game();
-        let seat = open(&mut game);
-        let derived = crate::game_state::unsent_invitation_id(&game.id, seat);
-        if let SeatState::Invited { id, .. } = &mut game.seats_mut()[1].state {
-            *id = derived.clone();
-        }
-        assert!(game.seat(seat).unwrap().is_unsent(&game.id));
-        let sent = |game: &mut GameSession, to: InvitationId| {
-            game.apply(
-                GameCommand::System(SystemMessage::InvitationSent {
-                    seat,
-                    invitation: to,
-                }),
-                NOW,
-            )
-        };
-        let version = game.version();
-
-        let applied = sent(&mut game, InvitationId("minted".into())).unwrap();
-
-        assert_eq!(applied.event, Some(GameEvent::InvitationSent { seat }));
-        assert_eq!(game.version(), version + 1);
-        assert_eq!(
-            game.seat(seat).unwrap().pending_invitation(),
-            Some(&InvitationId("minted".into()))
-        );
-        assert!(!game.seat(seat).unwrap().is_unsent(&game.id));
-        assert_eq!(
-            sent(&mut game, InvitationId("again".into())).unwrap_err(),
-            ApplyError::InvitationNotAvailable,
-            "a seat already sent keeps the ID it was sent under"
-        );
     }
 }

@@ -324,6 +324,54 @@ pub struct ChatMessageDto {
     pub created_at: i64,
 }
 
+// ----- the list ---------------------------------------------------------------
+
+/// Why a game is in a caller's `GET /games` list. One flat, tagged list, so a
+/// client groups, sorts and filters as it likes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GameRelationship {
+    /// You hold a seat in a game in play, and it is on turn.
+    YourTurn,
+    /// You hold a seat, and it is not on turn.
+    Participant,
+    /// You created the game and hold no seat in it.
+    Creator,
+    /// A seat in the game is `Invited` with you as its addressee.
+    Invited,
+}
+
+/// One game in the caller's list (`GET /games`): the game without its board,
+/// racks, moves and chat, which `GET /games/{game_id}` gives once the game is
+/// chosen. Its seats and players are the caller's own view of them
+/// (`SeatDto::rack` is always `None` here), so what the caller may not see is
+/// left out of the list as it is out of the game.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GameSummaryDto {
+    pub id: String,
+    pub status: GameStatus,
+    pub variant: String,
+    /// The turn-order number of the seat on turn.
+    pub current_seat: u8,
+    pub seats: Vec<SeatDto>,
+    /// Every player the seats mention, as in `GameStateDto::players`.
+    pub players: Vec<PlayerRefDto>,
+    /// Seconds since the Unix epoch of the game's latest move or other
+    /// change, or its creation.
+    pub last_activity_at: i64,
+    pub move_time_limit_seconds: u64,
+    /// Meaningless while `status` is not `Active`.
+    pub turn_started_at: i64,
+    pub relationship: GameRelationship,
+    /// Set when `relationship` is `Invited`: the id of the seat the caller was
+    /// invited to, which `InvitationAccepted { seat }` names.
+    pub invitation_seat: Option<u32>,
+    /// When the newest chat message the caller did not send was posted. The
+    /// caller's own never counts as unread, and a client compares this with
+    /// its own watermark: the server keeps no read receipts.
+    pub last_message_received_at: Option<i64>,
+}
+
 // ----- events ---------------------------------------------------------------
 
 /// What happened, structured, so a client renders it in its own language
@@ -838,6 +886,15 @@ mod tests {
             (MoveTypeDto::RackAdjustment, "rack_adjustment"),
         ];
         for (value, written) in moves {
+            assert_eq!(text(serde_json::to_value(value).unwrap()), written);
+        }
+        let relationships = [
+            (GameRelationship::YourTurn, "your_turn"),
+            (GameRelationship::Participant, "participant"),
+            (GameRelationship::Creator, "creator"),
+            (GameRelationship::Invited, "invited"),
+        ];
+        for (value, written) in relationships {
             assert_eq!(text(serde_json::to_value(value).unwrap()), written);
         }
         assert_eq!(

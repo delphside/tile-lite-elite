@@ -33,8 +33,9 @@ use super::tests::{
 };
 use super::tests_send::*;
 use super::*;
+use api::game::GameStateDto;
 use api::game::NewSeatDto;
-use api::{CreateSeatRequest, GameStateDto, SeatClaim, SeatKind};
+use api::{CreateSeatRequest, SeatClaim, SeatKind};
 use axum::body::Body;
 use axum::http::Method;
 
@@ -604,9 +605,10 @@ async fn adding_a_seat_leaves_an_earlier_invitation_holding_its_invitee() {
         .await,
     )
     .await;
-    assert_eq!(after.participants.len(), 3, "the roster should have grown");
+    assert_eq!(after.seats.len(), 3, "the roster should have grown");
     assert_eq!(
-        after.participants[1].display_name, "Bob",
+        after.seats[1].player_id.as_deref(),
+        Some(bob.player_id.as_str()),
         "an added seat should not renumber the seats before it"
     );
 
@@ -643,7 +645,7 @@ async fn hiding_a_game_does_not_make_its_players_deletable() {
 
     // DEL-5. Both lists are empty, so from the outside the accounts look
     // unattached — and neither can be deleted.
-    let alice_games: Vec<api::GameSummaryDto> = read_json(
+    let alice_games: Vec<api::game::GameSummaryDto> = read_json(
         send_empty_auth(
             app.clone(),
             Method::GET,
@@ -1246,48 +1248,29 @@ async fn a_timeout_announces_a_finish_only_when_the_game_finishes() {
 
     // Three seats: retiring one leaves two playing, so the game carries on.
     let three = create_three_human_game(app.clone()).await;
-    let mut events = state.events.subscribe();
+    let mut updates = watch(&state, &three.game.id, &three.alice).await;
     run_the_clock_out(&state, &three.game.id).await;
     trigger_sweeps(app.clone(), &state, &three.alice.session_token).await;
 
-    let mut announced_finished = false;
-    let mut announced_update = false;
-    while let Ok(event) = events.try_recv() {
-        match event {
-            GameEventDto::GameFinished { game } if game.id == three.game.id => {
-                announced_finished = true;
-            }
-            GameEventDto::StateUpdated { game } if game.id == three.game.id => {
-                announced_update = true;
-            }
-            _ => {}
-        }
-    }
+    let Some(game_wire::GameUpdate::Game { view, because }) = updates.next().await else {
+        panic!("the seat going should reach the two still playing");
+    };
+    assert_eq!(view.status, game_wire::GameStatus::Active);
     assert!(
-        announced_update,
-        "the seat going should reach the two still playing"
-    );
-    assert!(
-        !announced_finished,
-        "but not as a finish — they are still in the game"
+        matches!(because, Some(api::game::GameEventDto::TimedOut { .. })),
+        "a timeout, not a finish — they are still in the game"
     );
 
     // Two seats: retiring one leaves one, so the game really does end.
     let two = create_two_human_game(app.clone()).await;
-    let mut events = state.events.subscribe();
+    let mut updates = watch(&state, &two.game.id, &two.alice).await;
     run_the_clock_out(&state, &two.game.id).await;
     trigger_sweeps(app.clone(), &state, &two.alice.session_token).await;
 
-    let mut finished_dto = None;
-    while let Ok(event) = events.try_recv() {
-        if let GameEventDto::GameFinished { game } = event
-            && game.id == two.game.id
-        {
-            finished_dto = Some(game);
-        }
-    }
-    let finished = finished_dto.expect("the last seat standing should end the game");
-    assert_eq!(finished.status, api::GameStatus::Finished);
+    let Some(game_wire::GameUpdate::Game { view, .. }) = updates.next().await else {
+        panic!("the last seat standing should end the game");
+    };
+    assert_eq!(view.status, game_wire::GameStatus::Finished);
 }
 
 // ------------------------------------------------------- signing an account out

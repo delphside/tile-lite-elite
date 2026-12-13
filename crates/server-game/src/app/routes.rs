@@ -20,13 +20,9 @@ pub(super) enum Access {
     Session,
     /// The player `{player_id}` names. 401 without a session, 403 for another.
     Owner,
-    /// A player seated in the game, or its creator; a handler may narrow it
-    /// to the seat or the turn. 401 without a session, 403 for anyone else.
+    /// A player seated in the game, its creator or an invited seat's addressee;
+    /// a handler may narrow it to the seat or the turn. 401 without a session, 403 for anyone else.
     Game,
-    /// The game's creator only (`caller_may_manage_game`, which lets a game
-    /// with no recorded creator be managed by any seated player). 401 without
-    /// a session, 403 for anyone else, a seated player included.
-    Creator,
     /// The operator, on the host. 403 from anywhere else.
     Loopback,
 }
@@ -95,7 +91,7 @@ pub(super) fn router(keep: impl Fn(&Route) -> bool) -> Router<AppState> {
 
 #[rustfmt::skip]
 pub(super) fn all() -> Vec<Route> {
-    use Access::{Creator, Game, Loopback, Owner, Public, Session};
+    use Access::{Game, Loopback, Owner, Public, Session};
     use Limit::{Authenticated, HeavyAuth, Registration, Unlimited};
     use Verb::{Delete, Get, Post};
 
@@ -127,16 +123,6 @@ pub(super) fn all() -> Vec<Route> {
         row(Post, "/games",                    Session, Authenticated, create_game),
         row(Get,  "/games",                    Session, Authenticated, list_games),
         row(Get,  "/games/{game_id}",          Game, Authenticated, get_game),
-        row(Post, "/games/{game_id}/start",    Creator, Authenticated, start_game),
-        row(Post, "/games/{game_id}/reorder-seats", Creator, Authenticated, swap_seats),
-        row(Post, "/games/{game_id}/seats",    Creator, Authenticated, add_seat_to_game),
-        row(Post, "/games/{game_id}/seats/{seat_number}/remove",       Creator, Authenticated, remove_seat_from_game),
-        row(Post, "/games/{game_id}/seats/{seat_number}/withdraw",     Game, Authenticated, withdraw_from_seat),
-        row(Post, "/games/{game_id}/seats/{seat_number}/force-resign", Creator, Authenticated, force_resign_seat),
-        row(Post, "/games/{game_id}/abort",    Creator, Authenticated, abort_game),
-        row(Post, "/games/{game_id}/actions",  Game, Authenticated, submit_action),
-        row(Post, "/games/{game_id}/chat",     Game, Authenticated, post_chat_message),
-        row(Post, "/games/{game_id}/remove",   Game, Authenticated, remove_game_for_player),
         row(Post, "/games/{game_id}/preview",  Game, Authenticated, preview_move),
         // The token comes from the query: a browser cannot set headers on a
         // WebSocket handshake.
@@ -146,12 +132,9 @@ pub(super) fn all() -> Vec<Route> {
         row(Post, "/games/{game_id}/messages", Session, Authenticated, post_game_message),
         row(Get,  "/open-seats",               Session, Authenticated, list_open_seats),
         // Game Invitations
-        row(Post, "/games/{game_id}/invite",   Creator, Authenticated, invite_player_to_game),
         row(Get,  "/players/{player_id}/invitations",       Owner,   Authenticated, list_player_invitations),
         row(Get,  "/invitations/{invitation_id}/preview",   Public,  Authenticated, preview_invitation),
         row(Post, "/invitations/{invitation_id}/claim",     Session, Authenticated, claim_invitation),
-        row(Post, "/invitations/{invitation_id}/accept",    Session, Authenticated, accept_invitation),
-        row(Post, "/invitations/{invitation_id}/reject",    Session, Authenticated, reject_invitation),
         // Admin routes are for operating the server, not for players: no
         // token or account, just "you're on the same machine as the server".
         // `build_router` puts the loopback guard on every `Loopback` row,

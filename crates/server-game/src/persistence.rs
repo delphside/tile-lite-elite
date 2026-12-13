@@ -7,7 +7,7 @@ use sqlx::{
 use std::str::FromStr;
 
 use crate::game_state::{
-    ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, board_from_dto, now_unix_seconds,
+    ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, now_unix_seconds,
 };
 use game_wire::SeatId;
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
@@ -252,7 +252,7 @@ pub(crate) fn snapshot_json(session: &GameSession) -> String {
         creator_player_id: session.creator_player_id.clone(),
         removed_by_creator: session.removed_by_creator(),
         random_seed: session.random_seed,
-        board: session.to_dto().board,
+        board: game_wire::board_to_dto(&session.state().board, &session.rules.alphabet),
         bag: session.bag().to_vec(),
         participants: Vec::new(),
         seats: session.seats().iter().map(PersistedSeat::from).collect(),
@@ -298,7 +298,13 @@ pub async fn save_game_logged(
     log: Option<&GameLogRow>,
 ) -> Result<(), sqlx::Error> {
     let now = now_unix_seconds();
-    let mut tx = pool.begin().await?;
+    // **`BEGIN IMMEDIATE`**, which takes the write lock before anything is read.
+    // A deferred transaction reads first and writes later, and in WAL mode a
+    // write that finds another writer has committed since its read fails at once
+    // with `SQLITE_BUSY_SNAPSHOT`, which the busy timeout does not wait out: two
+    // saves at the same moment (a person's move and an engine's reply) made one
+    // of them fail on a slow machine, answered 503 once its retries ran out.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
 
     // Captured before any writes, so the rating step below can tell
     // whether this save is the *first* time this game becomes Finished —
@@ -604,8 +610,8 @@ fn session_from_snapshot_json_with(
     };
     let rules =
         VariantRules::try_from(persisted.rules).expect("persisted variant rules should be valid");
-    let board =
-        board_from_dto(&persisted.board, &rules.alphabet).expect("persisted board should be valid");
+    let board = game_wire::board_from_dto(&persisted.board, &rules.alphabet)
+        .expect("persisted board should be valid");
     let dictionary = rules_shared::dictionary_by_name(&rules.language)
         .expect("persisted rules should reference a known dictionary");
     let state = GameState::from_board(board, &rules, dictionary);
@@ -832,7 +838,7 @@ pub async fn invalidate_sessions_for_player(
 /// history indefinitely. The reset tokens go for the same reason — a live
 /// emailed link outliving the account it was issued for.
 pub async fn delete_player(pool: &Pool<Sqlite>, player_id: &str) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("delete from sessions where player_id = ?1")
         .bind(player_id)
         .execute(&mut *tx)
@@ -891,7 +897,7 @@ pub async fn delete_player(pool: &Pool<Sqlite>, player_id: &str) -> Result<bool,
 /// Recomputing every subsequent game's ELO to excise one result is far more
 /// than a delete should do.
 pub async fn delete_game(pool: &Pool<Sqlite>, game_id: &str) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query("delete from game_moves where game_id = ?1")
         .bind(game_id)
         .execute(&mut *tx)
