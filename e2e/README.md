@@ -53,7 +53,9 @@ The variables it reads:
 `client-version.spec.ts` works out which build it has met from `/version.txt`,
 which an image stamps with its build id and `dx serve` does not serve. Its dev
 case runs on `dx serve`, its release case and the visibility cases on a stamped
-image, and each skips on the other.
+image, and each skips on the other. An image built with no
+`TILE_LITE_ELITE_BUILD_ID` writes no `/version.txt` and so looks like `dx serve`,
+and its dev case fails: every documented build route stamps one.
 
 Every run:
 
