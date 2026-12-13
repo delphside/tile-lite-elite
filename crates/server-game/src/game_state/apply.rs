@@ -1,0 +1,994 @@
+//! **The one handler** (71-03, *One version, moved in one place*): the only
+//! code that changes how a game is played.
+//!
+//! A child of `game_state`, so it reaches the session's private fields and
+//! private rules (`place_move`, `finish_game`, …) that no other module can.
+//! A second writer outside this module does not compile.
+
+use game_wire::{GameMessage, PlayerId};
+use rules_shared::{MoveError, format_move_error};
+
+use super::{GameSession, MAX_CHAT_MESSAGE_LEN, Refusal};
+use api::{GameStatus, Reason};
+
+/// The end a change caused: the winner and the end-of-game rack adjustments.
+pub use api::game::GameEndDto as GameEnd;
+
+/// Every way a game can be played, in one enum: a message a player may send
+/// or one only the server issues.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GameCommand {
+    /// A client's message, and who sent it.
+    ///
+    /// `apply` is a function of the game and the message, and the sender is
+    /// checked before it (71-03, *Who sent a message is checked before
+    /// `apply`*). It is here only because a chat message records its author,
+    /// which `GameMessage::ChatPosted` does not name; `None` is a seat with
+    /// no account, an engine's today. No other message reads it.
+    Player {
+        sender: Option<PlayerId>,
+        message: GameMessage,
+    },
+    /// The server's own message, which no client can build.
+    System(SystemMessage),
+}
+
+impl GameCommand {
+    /// A player's message with no sender known.
+    pub fn player(message: GameMessage) -> Self {
+        Self::Player {
+            sender: None,
+            message,
+        }
+    }
+
+    /// A player's message, sent by `sender`.
+    pub fn sent_by(sender: Option<PlayerId>, message: GameMessage) -> Self {
+        Self::Player { sender, message }
+    }
+}
+
+/// What only the server issues, in `server-game` so no client can build one.
+/// The invitation and rename messages join with steps 4b and 5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemMessage {
+    /// The seat on turn ran out its time (`move_time_limit_seconds`).
+    TimeOut { seat: u8 },
+    /// An administrator ends the game outright.
+    AdminForceEnd,
+    /// A move-time reminder went out for the seat, so it is not sent twice.
+    ReminderSent { seat: u8 },
+}
+
+/// What a change was, structured, for the log and for the client
+/// (71-03, *The message*). The server converts it to
+/// `api::game::GameEventDto` when it publishes (step 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GameEvent {
+    Placed {
+        seat: u8,
+        main_word: String,
+        score: i32,
+        ended: Option<GameEnd>,
+    },
+    Passed {
+        seat: u8,
+        ended: Option<GameEnd>,
+    },
+    Exchanged {
+        seat: u8,
+        count: u8,
+        ended: Option<GameEnd>,
+    },
+    Resigned {
+        seat: u8,
+    },
+    ForceResigned {
+        seat: u8,
+    },
+    TimedOut {
+        seat: u8,
+    },
+    Started,
+    Aborted,
+    /// An administrator's force-end.
+    Finished {
+        winner: Option<u8>,
+    },
+    ChatPosted {
+        player: PlayerId,
+    },
+    ReminderSent {
+        seat: u8,
+    },
+}
+
+/// The result of an accepted change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The game's version after the change. Unchanged by a message that
+    /// shows no client anything (`ReminderSent`).
+    pub version: i64,
+    pub event: GameEvent,
+    /// Set when the change ended the game: the caller settles stats, and
+    /// ratings for `Played`, on the edge.
+    pub finished: Option<Finish>,
+}
+
+/// How a game ended, where a change ended it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    /// By its rules: going out, the scoreless-turn limit, or the last seat
+    /// left standing after resignations or time-outs. What it does to ratings
+    /// is `stats::settle_ratings`'s, which reads the move types.
+    Played,
+    /// An administrator's force-end: no rating changes.
+    ForceEnded,
+}
+
+/// Why a message was refused. A refused message changes nothing and moves no
+/// counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyError {
+    NotYourTurn {
+        seat: u8,
+    },
+    /// The seat has already left the game.
+    SeatNotPlaying {
+        seat: u8,
+    },
+    UnknownSeat {
+        seat: u8,
+    },
+    /// A play, pass or exchange in a game that is not under way.
+    GameNotActive,
+    /// A resignation in a game that is not under way.
+    GameNotActiveToResign,
+    /// A force-resignation in a game that is not under way.
+    GameNotActiveToForceResign,
+    /// An abort or force-end of a game already `Finished` or `Aborted`.
+    GameOver,
+    /// A start, or another change of the roster, after the start.
+    GameNotWaiting,
+    CreatorSeatProtected,
+    NotSeated,
+    ChatEmpty,
+    ChatTooLong {
+        length: usize,
+    },
+    IllegalMove(MoveError),
+    /// The rack no longer holds the tiles a validated move plays.
+    RackMismatch,
+    /// An exchange for more tiles than the bag holds.
+    BagTooSmall,
+    /// An exchange naming a tile the seat does not hold.
+    TilesNotInRack,
+    /// A time-out of a turn that is not overdue.
+    NotOverdue,
+    /// A reminder already recorded for this turn.
+    ReminderAlreadySent {
+        seat: u8,
+    },
+    /// A message whose model arrives with the seat model (step 4a) or the
+    /// invitations (step 4b). Internal: no client is told it is "not built".
+    NotBuilt(&'static str),
+    /// A rule reached a state it should not.
+    Unknown(String),
+}
+
+impl From<ApplyError> for Refusal {
+    /// Each refusal keeps the `Reason` and the sentence it has always had, so
+    /// the routes answer as they did.
+    fn from(error: ApplyError) -> Self {
+        match error {
+            ApplyError::NotYourTurn { seat } => {
+                refusal!(Reason::NotYourTurn, "It is not seat {seat}'s turn")
+            }
+            ApplyError::SeatNotPlaying { .. } => Refusal::new(
+                Reason::SeatAlreadyResigned,
+                "That seat has already resigned",
+            ),
+            ApplyError::UnknownSeat { seat } => {
+                refusal!(Reason::UnknownSeat, "Unknown seat {seat}")
+            }
+            ApplyError::GameNotActive => Refusal::new(Reason::GameNotActive, "Game is not active"),
+            ApplyError::GameNotActiveToResign => {
+                Refusal::new(Reason::GameNotActive, "The game must be active to resign")
+            }
+            ApplyError::GameNotActiveToForceResign => Refusal::new(
+                Reason::GameNotActive,
+                "The game must be active to force-resign a seat",
+            ),
+            ApplyError::GameOver => {
+                Refusal::new(Reason::GameAlreadyEnded, "The game has already ended")
+            }
+            // No route answers it yet: `/start` on a started game has always
+            // answered with the game as it stands, and the roster routes
+            // keep their own refusals until step 4a moves them into `apply`.
+            ApplyError::GameNotWaiting => Refusal::defect(
+                Reason::Internal,
+                "a message for a game that has not started reached one that has",
+            ),
+            ApplyError::CreatorSeatProtected => Refusal::new(
+                Reason::CreatorSeatProtected,
+                "The creator's own seat can't be force-resigned",
+            ),
+            ApplyError::NotSeated => Refusal::new(
+                Reason::NotSeated,
+                "Only seated players can chat in this game",
+            ),
+            ApplyError::ChatEmpty => {
+                Refusal::new(Reason::ChatEmpty, "Chat message cannot be empty")
+            }
+            ApplyError::ChatTooLong { length } => refusal!(
+                Reason::ChatTooLong,
+                "Chat message cannot exceed {MAX_CHAT_MESSAGE_LEN} characters"
+            )
+            .with_violation("body", length as u64, MAX_CHAT_MESSAGE_LEN as u64),
+            ApplyError::IllegalMove(error) => {
+                Refusal::new(Reason::MoveRefused, format_move_error(&error))
+            }
+            ApplyError::RackMismatch => {
+                Refusal::new(Reason::MoveRefused, "Rack no longer matches move")
+            }
+            ApplyError::BagTooSmall => Refusal::new(
+                Reason::MoveRefused,
+                "Not enough tiles left in bag to exchange",
+            ),
+            ApplyError::TilesNotInRack => {
+                Refusal::new(Reason::MoveRefused, "Rack does not contain exchange tiles")
+            }
+            ApplyError::NotOverdue => Refusal::defect(
+                Reason::Internal,
+                "a time-out was sent for a turn that is not overdue",
+            ),
+            ApplyError::ReminderAlreadySent { seat } => Refusal::defect(
+                Reason::Internal,
+                format!("a reminder was sent twice for seat {seat}"),
+            ),
+            ApplyError::NotBuilt(what) => {
+                Refusal::defect(Reason::Internal, format!("{what} is not built yet"))
+            }
+            ApplyError::Unknown(cause) => Refusal::defect(Reason::Internal, cause),
+        }
+    }
+}
+
+impl GameSession {
+    /// **The only method that plays a game.** Validates, applies, advances
+    /// the version, records the event, in that order: a refused message
+    /// changes nothing and moves no counter. `now` is the clock, Unix
+    /// seconds, read once by the caller.
+    ///
+    /// Who sent the message is checked before this, by the handler. What it
+    /// does not yet do, because their models arrive later: save and publish
+    /// (step 5), refuse a deleted game (step 5), and the seat and invitation
+    /// messages (steps 4a and 4b), which answer [`ApplyError::NotBuilt`].
+    pub fn apply(&mut self, command: GameCommand, now: i64) -> Result<Applied, ApplyError> {
+        self.apply_measured(command, now, None)
+    }
+
+    /// `apply` for a move whose duration the caller measured, an engine's
+    /// compute time, in microseconds. A human's move records its turn's wall
+    /// clock instead.
+    pub(super) fn apply_measured(
+        &mut self,
+        command: GameCommand,
+        now: i64,
+        elapsed_us: Option<u64>,
+    ) -> Result<Applied, ApplyError> {
+        let admin_end = matches!(command, GameCommand::System(SystemMessage::AdminForceEnd));
+        let was_finished = self.status == GameStatus::Finished;
+
+        // Whether a client could see the change: everything but a reminder.
+        let mut visible = true;
+        let event = match command {
+            GameCommand::Player { sender, message } => match message {
+                GameMessage::Place { seat, candidate } => {
+                    self.place_move(seat, candidate, now, elapsed_us)?
+                }
+                GameMessage::Pass { seat } => self.pass_turn(seat, now, elapsed_us)?,
+                GameMessage::Exchange { seat, tiles } => {
+                    self.exchange_tiles(seat, tiles, now, elapsed_us)?
+                }
+                GameMessage::Resign { seat } => self.resign_seat(seat, now)?,
+                GameMessage::ForceResign { seat } => self.force_resign_seat(seat, now)?,
+                GameMessage::Abort => self.abort_game(now)?,
+                GameMessage::Start => {
+                    if self.status != GameStatus::Waiting {
+                        return Err(ApplyError::GameNotWaiting);
+                    }
+                    self.begin(now);
+                    GameEvent::Started
+                }
+                GameMessage::ChatPosted { body } => {
+                    let player = sender.ok_or(ApplyError::NotSeated)?;
+                    self.post_chat(&player.0, body, now)?;
+                    GameEvent::ChatPosted { player }
+                }
+                GameMessage::SeatAdded { .. } => return Err(ApplyError::NotBuilt("adding a seat")),
+                GameMessage::InvitationAccepted { .. } => {
+                    return Err(ApplyError::NotBuilt("accepting an invitation"));
+                }
+                GameMessage::InvitationDeclined { .. } => {
+                    return Err(ApplyError::NotBuilt("declining an invitation"));
+                }
+                GameMessage::SeatWithdrawn { .. } => {
+                    return Err(ApplyError::NotBuilt("withdrawing a seat"));
+                }
+                GameMessage::KeepRequested => {
+                    return Err(ApplyError::NotBuilt("a keep request"));
+                }
+                GameMessage::SeatsSwapped { .. } => {
+                    return Err(ApplyError::NotBuilt("swapping seats"));
+                }
+                GameMessage::Hide { .. } => return Err(ApplyError::NotBuilt("hiding a game")),
+            },
+            GameCommand::System(message) => match message {
+                SystemMessage::TimeOut { seat } => {
+                    if self.status != GameStatus::Active {
+                        return Err(ApplyError::GameNotActive);
+                    }
+                    if seat != self.current_seat {
+                        return Err(ApplyError::NotYourTurn { seat });
+                    }
+                    if now.saturating_sub(self.turn_started_at)
+                        < self.move_time_limit_seconds as i64
+                    {
+                        return Err(ApplyError::NotOverdue);
+                    }
+                    self.time_out(seat, now)?;
+                    GameEvent::TimedOut { seat }
+                }
+                SystemMessage::AdminForceEnd => self.admin_force_finish(now)?,
+                SystemMessage::ReminderSent { seat } => {
+                    if self.status != GameStatus::Active {
+                        return Err(ApplyError::GameNotActive);
+                    }
+                    let turn = self.turn;
+                    let participant = self
+                        .participants
+                        .get_mut(seat as usize)
+                        .ok_or(ApplyError::UnknownSeat { seat })?;
+                    if participant.reminder_sent_turn == Some(turn) {
+                        return Err(ApplyError::ReminderAlreadySent { seat });
+                    }
+                    participant.reminder_sent_turn = Some(turn);
+                    visible = false;
+                    GameEvent::ReminderSent { seat }
+                }
+            },
+        };
+
+        if visible {
+            self.version += 1;
+        }
+        let finished =
+            (self.status == GameStatus::Finished && !was_finished).then_some(if admin_end {
+                Finish::ForceEnded
+            } else {
+                Finish::Played
+            });
+        Ok(Applied {
+            version: self.version,
+            event,
+            finished,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The one handler's rules (71-03): every accepted command moves the
+    //! version by one and no refused one moves it; `turn` moves only for a
+    //! word, a pass, an exchange, or the turn a resignation or time-out
+    //! hands on; a refusal changes nothing at all.
+
+    use super::*;
+    use crate::game_state::ParticipantState;
+    use api::SeatKind;
+    use game_wire::{NewSeat, SeatId};
+    use rules_shared::MoveGenerator as _;
+    use rules_shared::{Letter, Rack, RulesEngine, Tile, VariantRules};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn seat(number: u8, player: &str) -> ParticipantState {
+        ParticipantState {
+            seat_number: number,
+            kind: SeatKind::Human,
+            display_name: format!("Seat {number}"),
+            player_id: Some(player.to_string()),
+            engine_id: None,
+            score: 0,
+            rack: Rack::default(),
+            resigned: false,
+            removed_by_player: false,
+            invited_email: None,
+            reminder_sent_turn: None,
+        }
+    }
+
+    /// Alice (the creator), Bob and, if asked, Carol, waiting to start.
+    fn waiting(seats: usize) -> GameSession {
+        let players = [("alice", 0u8), ("bob", 1), ("carol", 2)];
+        GameSession::new(
+            "game".to_string(),
+            players[..seats]
+                .iter()
+                .map(|(player, number)| seat(*number, player))
+                .collect(),
+            Some("alice".to_string()),
+            7,
+            VariantRules::official(),
+            3600,
+        )
+    }
+
+    fn started(seats: usize) -> GameSession {
+        let mut game = waiting(seats);
+        send(&mut game, GameMessage::Start).expect("a waiting game starts");
+        game
+    }
+
+    fn send(game: &mut GameSession, message: GameMessage) -> Result<Applied, ApplyError> {
+        game.apply(GameCommand::player(message), NOW)
+    }
+
+    fn rack_of(letters: &[char]) -> Rack {
+        let mut rack = Rack::default();
+        for letter in letters {
+            rack.add_letter(Letter::from(*letter));
+        }
+        rack
+    }
+
+    /// The opening word the rules engine finds for `rack`.
+    fn opening(game: &GameSession, rack: &Rack) -> rules_shared::MoveCandidate {
+        let engine = RulesEngine {
+            rules: &game.rules,
+            dictionary: rules_shared::dictionary_by_name(&game.rules.language).unwrap(),
+        };
+        engine
+            .enumerate_legal_moves(game.state(), rack)
+            .next()
+            .expect("the rack has an opening move")
+    }
+
+    /// Everything a refused message must leave alone.
+    fn picture(game: &GameSession) -> (i64, i64, GameStatus, u8, Vec<Rack>, usize, usize, usize) {
+        (
+            game.version(),
+            game.turn(),
+            game.status,
+            game.current_seat,
+            game.participants().iter().map(|p| p.rack).collect(),
+            game.bag().len(),
+            game.moves.len(),
+            game.messages.len(),
+        )
+    }
+
+    fn refused(game: &mut GameSession, message: GameMessage, why: ApplyError) {
+        let before = picture(game);
+        assert_eq!(send(game, message).unwrap_err(), why);
+        assert_eq!(picture(game), before, "a refusal changes nothing");
+    }
+
+    // ---- start, and the counters ------------------------------------------
+
+    #[test]
+    fn start_deals_the_racks_and_moves_the_version_and_the_turn_to_one() {
+        let mut game = waiting(2);
+        let version = game.version();
+        let applied = send(&mut game, GameMessage::Start).unwrap();
+        assert_eq!(applied.event, GameEvent::Started);
+        assert_eq!(applied.version, version + 1);
+        assert_eq!(game.version(), version + 1);
+        assert_eq!(game.turn(), 1);
+        assert_eq!(game.status, GameStatus::Active);
+        assert_eq!(applied.finished, None);
+        assert!(game.participants().iter().all(|p| p.rack.count() > 0));
+        assert_eq!(game.started_at, Some(NOW));
+    }
+
+    #[test]
+    fn a_second_start_is_refused_and_changes_nothing() {
+        let mut game = started(2);
+        refused(&mut game, GameMessage::Start, ApplyError::GameNotWaiting);
+    }
+
+    #[test]
+    fn version_rises_by_one_for_each_accepted_command_and_never_for_a_refused_one() {
+        let mut game = started(3);
+        let mut last = game.version();
+        let plan: Vec<(GameCommand, bool)> = vec![
+            (GameCommand::player(GameMessage::Pass { seat: 0 }), true),
+            (GameCommand::player(GameMessage::Pass { seat: 0 }), false),
+            (
+                GameCommand::sent_by(
+                    Some(PlayerId("carol".into())),
+                    GameMessage::ChatPosted { body: "hi".into() },
+                ),
+                true,
+            ),
+            (GameCommand::player(GameMessage::Resign { seat: 2 }), true),
+            (GameCommand::player(GameMessage::Resign { seat: 2 }), false),
+            (GameCommand::player(GameMessage::Pass { seat: 1 }), true),
+        ];
+        for (command, accepted) in plan {
+            let result = game.apply(command, NOW);
+            assert_eq!(result.is_ok(), accepted);
+            let expected = if accepted { last + 1 } else { last };
+            assert_eq!(game.version(), expected);
+            if let Ok(applied) = result {
+                assert_eq!(applied.version, game.version());
+            }
+            last = game.version();
+        }
+    }
+
+    // ---- the plays ---------------------------------------------------------
+
+    #[test]
+    fn a_word_scores_refills_the_rack_and_moves_both_counters() {
+        let mut game = started(2);
+        let rack = rack_of(&['A', 'T']);
+        game.participants[0].rack = rack;
+        game.bag = vec![Tile::Letter(Letter::from('X')); 20];
+        let candidate = opening(&game, &rack);
+        let (version, turn) = (game.version(), game.turn());
+
+        let applied = send(&mut game, GameMessage::Place { seat: 0, candidate }).unwrap();
+
+        let GameEvent::Placed {
+            seat, score, ended, ..
+        } = applied.event
+        else {
+            panic!("a word is a Placed event");
+        };
+        assert_eq!((seat, ended), (0, None));
+        assert_eq!(game.participants()[0].score, score);
+        assert!(score > 0);
+        assert_eq!(
+            game.participants()[0].rack.count(),
+            7,
+            "refilled from the bag"
+        );
+        assert_eq!(game.version(), version + 1);
+        assert_eq!(game.turn(), turn + 1);
+        assert_eq!(game.current_seat, 1);
+        assert_eq!(game.moves.len(), 1);
+    }
+
+    #[test]
+    fn a_word_out_of_turn_is_refused_and_changes_nothing() {
+        let mut game = started(2);
+        let rack = rack_of(&['A', 'T']);
+        game.participants[1].rack = rack;
+        let candidate = opening(&game, &rack);
+        refused(
+            &mut game,
+            GameMessage::Place { seat: 1, candidate },
+            ApplyError::NotYourTurn { seat: 1 },
+        );
+    }
+
+    #[test]
+    fn an_illegal_word_is_refused_and_leaves_the_rack_and_the_board() {
+        let mut game = started(2);
+        let rack = rack_of(&['A', 'T']);
+        game.participants[0].rack = rack;
+        let mut candidate = opening(&game, &rack);
+        // Off the start square, so it connects to nothing.
+        candidate.start.x = 0;
+        candidate.start.y = 0;
+        let before = picture(&game);
+        let error = send(&mut game, GameMessage::Place { seat: 0, candidate }).unwrap_err();
+        assert!(matches!(error, ApplyError::IllegalMove(_)), "{error:?}");
+        assert_eq!(picture(&game), before);
+    }
+
+    #[test]
+    fn a_pass_moves_the_turn_and_the_version() {
+        let mut game = started(2);
+        let (version, turn) = (game.version(), game.turn());
+        let applied = send(&mut game, GameMessage::Pass { seat: 0 }).unwrap();
+        assert_eq!(
+            applied.event,
+            GameEvent::Passed {
+                seat: 0,
+                ended: None
+            }
+        );
+        assert_eq!((game.version(), game.turn()), (version + 1, turn + 1));
+        assert_eq!(game.current_seat, 1);
+    }
+
+    #[test]
+    fn nothing_is_played_before_the_start() {
+        let mut game = waiting(2);
+        refused(
+            &mut game,
+            GameMessage::Pass { seat: 0 },
+            ApplyError::GameNotActive,
+        );
+        refused(
+            &mut game,
+            GameMessage::Resign { seat: 0 },
+            ApplyError::GameNotActiveToResign,
+        );
+        refused(
+            &mut game,
+            GameMessage::ForceResign { seat: 1 },
+            ApplyError::GameNotActiveToForceResign,
+        );
+    }
+
+    #[test]
+    fn the_sixth_scoreless_turn_ends_the_game_and_the_turn_stays_where_it_was() {
+        let mut game = started(2);
+        for n in 0..5 {
+            let seat = n % 2;
+            let applied = send(&mut game, GameMessage::Pass { seat }).unwrap();
+            assert_eq!(applied.finished, None);
+        }
+        let (version, turn) = (game.version(), game.turn());
+        let applied = send(&mut game, GameMessage::Pass { seat: 1 }).unwrap();
+        assert_eq!(applied.finished, Some(Finish::Played));
+        assert!(matches!(
+            applied.event,
+            GameEvent::Passed { ended: Some(_), .. }
+        ));
+        assert_eq!(game.status, GameStatus::Finished);
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+    }
+
+    #[test]
+    fn an_exchange_keeps_the_rack_and_the_bag_the_same_size_and_moves_the_turn() {
+        let mut game = started(2);
+        game.participants[0].rack = rack_of(&['A', 'B', 'C', 'D', 'E', 'F', 'G']);
+        let bag = game.bag().len();
+        let tiles = vec![
+            Tile::Letter(Letter::from('A')),
+            Tile::Letter(Letter::from('B')),
+        ];
+        let turn = game.turn();
+
+        let applied = send(&mut game, GameMessage::Exchange { seat: 0, tiles }).unwrap();
+
+        assert_eq!(
+            applied.event,
+            GameEvent::Exchanged {
+                seat: 0,
+                count: 2,
+                ended: None
+            }
+        );
+        assert_eq!(game.participants()[0].rack.count(), 7);
+        assert_eq!(game.bag().len(), bag);
+        assert_eq!(game.turn(), turn + 1);
+    }
+
+    #[test]
+    fn an_exchange_naming_a_tile_not_held_is_refused_and_returns_nothing_to_the_bag() {
+        let mut game = started(2);
+        game.participants[0].rack = rack_of(&['A', 'B', 'C', 'D', 'E', 'F', 'G']);
+        // The first tile is held and the second is not: nothing may be taken.
+        let tiles = vec![
+            Tile::Letter(Letter::from('A')),
+            Tile::Letter(Letter::from('Z')),
+        ];
+        refused(
+            &mut game,
+            GameMessage::Exchange { seat: 0, tiles },
+            ApplyError::TilesNotInRack,
+        );
+    }
+
+    #[test]
+    fn an_exchange_for_more_tiles_than_the_bag_holds_is_refused() {
+        let mut game = started(2);
+        game.participants[0].rack = rack_of(&['A', 'B']);
+        game.bag = vec![Tile::Letter(Letter::from('X'))];
+        let tiles = vec![
+            Tile::Letter(Letter::from('A')),
+            Tile::Letter(Letter::from('B')),
+        ];
+        refused(
+            &mut game,
+            GameMessage::Exchange { seat: 0, tiles },
+            ApplyError::BagTooSmall,
+        );
+    }
+
+    // ---- leaving -----------------------------------------------------------
+
+    #[test]
+    fn a_resignation_off_turn_returns_the_rack_and_leaves_the_turn() {
+        let mut game = started(3);
+        let rack = game.participants()[2].rack.count() as usize;
+        let bag = game.bag().len();
+        let (version, turn) = (game.version(), game.turn());
+
+        let applied = send(&mut game, GameMessage::Resign { seat: 2 }).unwrap();
+
+        assert_eq!(applied.event, GameEvent::Resigned { seat: 2 });
+        assert_eq!(game.bag().len(), bag + rack);
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+        assert_eq!(game.current_seat, 0, "seat 0 is still on turn");
+    }
+
+    #[test]
+    fn a_resignation_by_the_seat_on_turn_hands_the_turn_on() {
+        let mut game = started(3);
+        let turn = game.turn();
+        send(&mut game, GameMessage::Resign { seat: 0 }).unwrap();
+        assert_eq!((game.turn(), game.current_seat), (turn + 1, 1));
+    }
+
+    #[test]
+    fn resigning_twice_and_resigning_an_unknown_seat_are_refused() {
+        let mut game = started(3);
+        send(&mut game, GameMessage::Resign { seat: 2 }).unwrap();
+        refused(
+            &mut game,
+            GameMessage::Resign { seat: 2 },
+            ApplyError::SeatNotPlaying { seat: 2 },
+        );
+        refused(
+            &mut game,
+            GameMessage::Resign { seat: 9 },
+            ApplyError::UnknownSeat { seat: 9 },
+        );
+    }
+
+    #[test]
+    fn the_last_seat_standing_wins_and_the_game_is_played_out() {
+        let mut game = started(2);
+        let applied = send(&mut game, GameMessage::Resign { seat: 1 }).unwrap();
+        assert_eq!(applied.finished, Some(Finish::Played));
+        assert_eq!(game.winner_seat, Some(0));
+    }
+
+    #[test]
+    fn a_force_resignation_leaves_the_turn_and_never_takes_the_creators_seat() {
+        let mut game = started(3);
+        let (version, turn) = (game.version(), game.turn());
+        let applied = send(&mut game, GameMessage::ForceResign { seat: 2 }).unwrap();
+        assert_eq!(applied.event, GameEvent::ForceResigned { seat: 2 });
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+        refused(
+            &mut game,
+            GameMessage::ForceResign { seat: 0 },
+            ApplyError::CreatorSeatProtected,
+        );
+    }
+
+    #[test]
+    fn an_abort_ends_a_waiting_game_with_no_finish_and_a_second_is_refused() {
+        let mut game = waiting(2);
+        let version = game.version();
+        let applied = send(&mut game, GameMessage::Abort).unwrap();
+        assert_eq!(applied.event, GameEvent::Aborted);
+        assert_eq!(applied.finished, None, "an abort settles no ratings");
+        assert_eq!(game.status, GameStatus::Aborted);
+        assert_eq!((game.version(), game.turn()), (version + 1, 0));
+        refused(&mut game, GameMessage::Abort, ApplyError::GameOver);
+    }
+
+    // ---- chat --------------------------------------------------------------
+
+    #[test]
+    fn chat_moves_the_version_and_not_the_turn_and_records_the_seats_name() {
+        let mut game = started(2);
+        let (version, turn) = (game.version(), game.turn());
+        let applied = game
+            .apply(
+                GameCommand::sent_by(
+                    Some(PlayerId("bob".into())),
+                    GameMessage::ChatPosted {
+                        body: "  gg ".into(),
+                    },
+                ),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(
+            applied.event,
+            GameEvent::ChatPosted {
+                player: PlayerId("bob".into())
+            }
+        );
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+        assert_eq!(game.messages[0].body, "gg");
+        assert_eq!(game.messages[0].display_name, "Seat 1");
+        assert_eq!(game.messages[0].created_at, NOW);
+    }
+
+    #[test]
+    fn chat_is_refused_for_a_stranger_for_no_sender_and_for_a_bad_body() {
+        let mut game = started(2);
+        let mut try_chat = |sender: Option<&str>, body: String| {
+            let before = picture(&game);
+            let result = game.apply(
+                GameCommand::sent_by(
+                    sender.map(|s| PlayerId(s.to_string())),
+                    GameMessage::ChatPosted { body },
+                ),
+                NOW,
+            );
+            assert_eq!(picture(&game), before);
+            result.unwrap_err()
+        };
+        assert_eq!(
+            try_chat(Some("mallory"), "hi".into()),
+            ApplyError::NotSeated
+        );
+        assert_eq!(try_chat(None, "hi".into()), ApplyError::NotSeated);
+        assert_eq!(try_chat(Some("bob"), "   ".into()), ApplyError::ChatEmpty);
+        let limit = MAX_CHAT_MESSAGE_LEN;
+        assert_eq!(
+            try_chat(Some("bob"), "x".repeat(limit + 1)),
+            ApplyError::ChatTooLong { length: limit + 1 }
+        );
+    }
+
+    #[test]
+    fn a_body_of_exactly_the_limit_is_accepted() {
+        let mut game = started(2);
+        let body = "x".repeat(MAX_CHAT_MESSAGE_LEN);
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId("bob".into())),
+                GameMessage::ChatPosted { body },
+            ),
+            NOW,
+        )
+        .expect("the limit itself is allowed");
+    }
+
+    // ---- the server's own messages -----------------------------------------
+
+    #[test]
+    fn a_time_out_retires_the_seat_on_turn_and_hands_the_turn_on() {
+        let mut game = started(3);
+        game.turn_started_at = NOW - 3600;
+        let (version, turn) = (game.version(), game.turn());
+        let applied = game
+            .apply(GameCommand::System(SystemMessage::TimeOut { seat: 0 }), NOW)
+            .unwrap();
+        assert_eq!(applied.event, GameEvent::TimedOut { seat: 0 });
+        assert_eq!((game.version(), game.turn()), (version + 1, turn + 1));
+        assert!(game.participants()[0].resigned);
+    }
+
+    #[test]
+    fn a_time_out_one_second_early_or_for_the_wrong_seat_is_refused() {
+        let mut game = started(3);
+        let time_out = |game: &mut GameSession, seat: u8| {
+            let before = picture(game);
+            let error = game
+                .apply(GameCommand::System(SystemMessage::TimeOut { seat }), NOW)
+                .unwrap_err();
+            assert_eq!(picture(game), before);
+            error
+        };
+        game.turn_started_at = NOW - 3599;
+        assert_eq!(time_out(&mut game, 0), ApplyError::NotOverdue);
+        game.turn_started_at = NOW - 3600;
+        assert_eq!(time_out(&mut game, 1), ApplyError::NotYourTurn { seat: 1 });
+    }
+
+    #[test]
+    fn an_admin_force_end_finishes_the_game_with_no_rating_and_only_once() {
+        let mut game = started(2);
+        let (version, turn) = (game.version(), game.turn());
+        let applied = game
+            .apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW)
+            .unwrap();
+        assert_eq!(applied.finished, Some(Finish::ForceEnded));
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+        assert_eq!(game.ended_at, Some(NOW));
+        let again = game.apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW);
+        assert_eq!(again.unwrap_err(), ApplyError::GameOver);
+        assert_eq!(game.version(), version + 1);
+    }
+
+    #[test]
+    fn a_reminder_is_recorded_once_per_turn_and_moves_no_counter() {
+        let mut game = started(2);
+        let (version, turn) = (game.version(), game.turn());
+        let applied = game
+            .apply(
+                GameCommand::System(SystemMessage::ReminderSent { seat: 0 }),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(applied.event, GameEvent::ReminderSent { seat: 0 });
+        assert_eq!(applied.version, version, "nobody is shown anything");
+        assert_eq!((game.version(), game.turn()), (version, turn));
+        assert_eq!(game.participants()[0].reminder_sent_turn, Some(turn));
+        let again = game.apply(
+            GameCommand::System(SystemMessage::ReminderSent { seat: 0 }),
+            NOW,
+        );
+        assert_eq!(
+            again.unwrap_err(),
+            ApplyError::ReminderAlreadySent { seat: 0 }
+        );
+    }
+
+    // ---- what is not built yet ---------------------------------------------
+
+    #[test]
+    fn the_seat_and_invitation_messages_are_refused_as_not_built_and_change_nothing() {
+        let mut game = waiting(2);
+        let messages = vec![
+            GameMessage::SeatAdded {
+                seat: NewSeat::Open,
+            },
+            GameMessage::InvitationAccepted { seat: SeatId(1) },
+            GameMessage::InvitationDeclined { seat: SeatId(1) },
+            GameMessage::SeatWithdrawn { seat: SeatId(1) },
+            GameMessage::KeepRequested,
+            GameMessage::SeatsSwapped {
+                a: SeatId(0),
+                b: SeatId(1),
+            },
+            GameMessage::Hide { seat: None },
+        ];
+        for message in messages {
+            let before = picture(&game);
+            let error = send(&mut game, message).unwrap_err();
+            assert!(matches!(error, ApplyError::NotBuilt(_)), "{error:?}");
+            assert_eq!(picture(&game), before);
+        }
+    }
+
+    // ---- the reasons a refusal keeps ---------------------------------------
+
+    #[test]
+    fn every_refusal_keeps_the_reason_the_routes_have_always_answered() {
+        let cases = [
+            (ApplyError::NotYourTurn { seat: 1 }, Reason::NotYourTurn),
+            (
+                ApplyError::SeatNotPlaying { seat: 1 },
+                Reason::SeatAlreadyResigned,
+            ),
+            (ApplyError::UnknownSeat { seat: 9 }, Reason::UnknownSeat),
+            (ApplyError::GameNotActive, Reason::GameNotActive),
+            (ApplyError::GameNotActiveToResign, Reason::GameNotActive),
+            (
+                ApplyError::GameNotActiveToForceResign,
+                Reason::GameNotActive,
+            ),
+            (ApplyError::GameOver, Reason::GameAlreadyEnded),
+            (
+                ApplyError::CreatorSeatProtected,
+                Reason::CreatorSeatProtected,
+            ),
+            (ApplyError::NotSeated, Reason::NotSeated),
+            (ApplyError::ChatEmpty, Reason::ChatEmpty),
+            (
+                ApplyError::ChatTooLong { length: 1001 },
+                Reason::ChatTooLong,
+            ),
+            (
+                ApplyError::IllegalMove(MoveError::InvalidMove),
+                Reason::MoveRefused,
+            ),
+            (ApplyError::RackMismatch, Reason::MoveRefused),
+            (ApplyError::BagTooSmall, Reason::MoveRefused),
+            (ApplyError::TilesNotInRack, Reason::MoveRefused),
+            (ApplyError::NotBuilt("x"), Reason::Internal),
+            (ApplyError::Unknown("x".into()), Reason::Internal),
+        ];
+        for (error, reason) in cases {
+            assert_eq!(Refusal::from(error.clone()).reason, reason, "{error:?}");
+        }
+        let too_long = Refusal::from(ApplyError::ChatTooLong { length: 1001 });
+        let violation = too_long.violation.expect("the limit is stated");
+        assert_eq!((violation.value, violation.limit), (1001, 1000));
+    }
+}

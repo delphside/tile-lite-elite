@@ -121,7 +121,7 @@ pub(crate) async fn admin_delete_user(
             };
             let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
                 || game
-                    .participants
+                    .participants()
                     .iter()
                     .any(|seat| seat.player_id.as_deref() == Some(player_id.as_str()));
             if is_attached {
@@ -372,7 +372,7 @@ pub(crate) async fn admin_list_games(
             created_at: created_at.get(&game.id).copied().unwrap_or(0),
             last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),
             participants: game
-                .participants
+                .participants()
                 .iter()
                 .map(|participant| api::ParticipantDto {
                     seat_number: participant.seat_number,
@@ -425,7 +425,7 @@ pub(crate) async fn admin_delete_game(
 /// resignation — for an operator to clear out a stuck or abandoned game
 /// (e.g. a human seat that will never act again). Doesn't touch scores or
 /// `winner_seat`. Rejects a game that has already ended (see
-/// `GameSession::admin_force_finish`) rather than overwriting its result.
+/// `SystemMessage::AdminForceEnd`) rather than overwriting its result.
 pub(crate) async fn admin_force_end_game(
     State(state): State<AppState>,
     Path(game_id): Path<String>,
@@ -435,7 +435,11 @@ pub(crate) async fn admin_force_end_game(
             .lock_game(&game_id)
             .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-        game.admin_force_finish().map_err(ApiProblem::from)?;
+        game.apply(
+            GameCommand::System(SystemMessage::AdminForceEnd),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
         let dto = game.to_dto();
         persistence::save_game(&state.db, &game)
             .await

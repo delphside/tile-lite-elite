@@ -76,7 +76,7 @@ pub(crate) async fn invite_player_to_game(
     }
 
     let seat = game
-        .participants
+        .participants()
         .iter()
         .find(|p| p.seat_number == request.seat_number)
         .ok_or_else(|| ApiProblem::new(Reason::UnknownSeat, "No such seat"))?;

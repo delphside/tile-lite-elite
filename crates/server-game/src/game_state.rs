@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 use api::Reason;
 use api::{
@@ -13,9 +12,11 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rules_shared::{
     Alphabet, BoardCell, BoardState, Direction, FilledCell, GameState, Letter, MoveCandidate, Rack,
-    RulesEngine, Tile, TilePlacement, VariantRules, format_move_error,
+    RulesEngine, Tile, TilePlacement, VariantRules,
 };
 use serde::{Deserialize, Serialize};
+
+use game_wire::{GameMessage, PlayerId};
 
 use crate::persistence::InvitationRecord;
 
@@ -80,6 +81,9 @@ macro_rules! refusal {
         Refusal::new($reason, format!($($words)+))
     };
 }
+
+mod apply;
+pub use apply::{Applied, ApplyError, Finish, GameCommand, GameEnd, GameEvent, SystemMessage};
 
 #[derive(Clone)]
 pub struct EngineRegistry {
@@ -318,6 +322,37 @@ pub struct ParticipantState {
     pub reminder_sent_turn: Option<i64>,
 }
 
+/// A game as persistence stores it, every field of [`GameSession`]: what
+/// `GameSession::from_snapshot` builds a session from.
+#[derive(Debug, Clone)]
+pub struct GameSnapshot {
+    pub id: String,
+    pub status: GameStatus,
+    pub variant: String,
+    pub language: String,
+    pub board_layout: String,
+    pub turn: i64,
+    pub current_seat: u8,
+    pub winner_seat: Option<u8>,
+    pub final_bonus_seat: Option<u8>,
+    pub final_bonus_points: Option<i32>,
+    pub creator_player_id: Option<String>,
+    pub removed_by_creator: bool,
+    pub random_seed: u64,
+    pub rules: VariantRules,
+    pub state: GameState,
+    pub bag: Vec<Tile>,
+    pub participants: Vec<ParticipantState>,
+    pub moves: Vec<MoveRecord>,
+    pub messages: Vec<ChatMessageRecord>,
+    pub consecutive_scoreless_turns: u8,
+    pub move_time_limit_seconds: u64,
+    pub turn_started_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub version: i64,
+}
+
 /// Number of consecutive scoreless plays (passes or exchanges), summed
 /// across all seats, that ends the game with no one going out. This is the
 /// standard tournament rule; in heads-up (2-player) play it amounts to each
@@ -331,7 +366,10 @@ pub struct GameSession {
     pub variant: String,
     pub language: String,
     pub board_layout: String,
-    pub turn_number: i64,
+    /// Turns taken since the game started: game state, which undo will walk
+    /// back (71-03, *The session*). Private to this module and moved only by
+    /// `apply`; read through [`GameSession::turn`].
+    turn: i64,
     pub current_seat: u8,
     pub winner_seat: Option<u8>,
     /// Set only when someone went out (emptied their rack) — the standard
@@ -358,9 +396,15 @@ pub struct GameSession {
     pub removed_by_creator: bool,
     pub random_seed: u64,
     pub rules: VariantRules,
-    pub state: GameState,
-    pub bag: Vec<Tile>,
-    pub participants: Vec<ParticipantState>,
+    /// The board and its rules state. Private: only `apply` changes a game's
+    /// play; read through [`GameSession::state`].
+    state: GameState,
+    /// The tiles left to draw. Private for the same reason; read through
+    /// [`GameSession::bag`].
+    bag: Vec<Tile>,
+    /// The seats, in turn order. Private for the same reason; read through
+    /// [`GameSession::participants`]. (Step 4a renames it `seats`.)
+    participants: Vec<ParticipantState>,
     pub moves: Vec<MoveRecord>,
     pub messages: Vec<ChatMessageRecord>,
     pub consecutive_scoreless_turns: u8,
@@ -378,10 +422,13 @@ pub struct GameSession {
     /// removing the game) cannot move it; the retention sweep reads it back
     /// from `games.ended_at`.
     pub ended_at: Option<i64>,
-    /// Monotonic counter bumped on every state mutation (see `mark_changed`),
-    /// surfaced on `GameStateDto.version` so clients can drop stale snapshots.
-    /// `#[serde(default)]` on the persisted mirror → `0` for old snapshots.
-    pub version: i64,
+    /// Counter of every change a client can see; it never decreases. Moved
+    /// once per accepted command, by `apply` (71-03, *Which changes move which
+    /// counter*), and by the seat writers that step 4a and 4b fold into
+    /// `apply`. Surfaced on `GameStateDto.version` so clients can drop stale
+    /// snapshots; `0` for a snapshot saved before it existed. Private; read
+    /// through [`GameSession::version`].
+    version: i64,
     /// Set by the deleter, under the game's lock, just before it removes the
     /// game from the games map. A handler that cloned the game's `Arc` before
     /// the removal and locks it afterwards finds this set and answers as for
@@ -414,7 +461,7 @@ impl GameSession {
             // axis (see `VariantRules`) — the DTO field stays around for
             // display/API compatibility, mirroring the edition name.
             board_layout: rules.name.clone(),
-            turn_number: 0,
+            turn: 0,
             current_seat: 0,
             winner_seat: None,
             final_bonus_seat: None,
@@ -438,20 +485,115 @@ impl GameSession {
         }
     }
 
+    /// Builds a game from its stored snapshot: how persistence loads one. It
+    /// places each field as it was saved and changes nothing: no counter moves
+    /// and nothing is validated beyond what the snapshot's own types hold
+    /// (71-03, *The one handler*).
+    pub fn from_snapshot(snapshot: GameSnapshot) -> Self {
+        let GameSnapshot {
+            id,
+            status,
+            variant,
+            language,
+            board_layout,
+            turn,
+            current_seat,
+            winner_seat,
+            final_bonus_seat,
+            final_bonus_points,
+            creator_player_id,
+            removed_by_creator,
+            random_seed,
+            rules,
+            state,
+            bag,
+            participants,
+            moves,
+            messages,
+            consecutive_scoreless_turns,
+            move_time_limit_seconds,
+            turn_started_at,
+            started_at,
+            ended_at,
+            version,
+        } = snapshot;
+        Self {
+            id,
+            status,
+            variant,
+            language,
+            board_layout,
+            turn,
+            current_seat,
+            winner_seat,
+            final_bonus_seat,
+            final_bonus_points,
+            creator_player_id,
+            removed_by_creator,
+            random_seed,
+            rules,
+            state,
+            bag,
+            participants,
+            moves,
+            messages,
+            consecutive_scoreless_turns,
+            move_time_limit_seconds,
+            turn_started_at,
+            started_at,
+            ended_at,
+            version,
+            deleted: false,
+        }
+    }
+
+    /// The version: every change a client can see, and never less than it
+    /// was.
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    /// The turn counter: turns taken since the start.
+    pub fn turn(&self) -> i64 {
+        self.turn
+    }
+
+    /// The seats, in turn order.
+    pub fn participants(&self) -> &[ParticipantState] {
+        &self.participants
+    }
+
+    /// The board and its rules state.
+    pub fn state(&self) -> &GameState {
+        &self.state
+    }
+
+    /// The tiles left to draw.
+    pub fn bag(&self) -> &[Tile] {
+        &self.bag
+    }
+
+    /// Test fixtures set a rack or a bag to a position a test needs. Not
+    /// compiled into the server: a test builds the rest of a game through
+    /// `new` and `apply`.
+    #[cfg(test)]
+    pub(crate) fn participants_mut(&mut self) -> &mut Vec<ParticipantState> {
+        &mut self.participants
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bag_mut(&mut self) -> &mut Vec<Tile> {
+        &mut self.bag
+    }
+
     /// The one way a game reaches `Finished` or `Aborted`: sets the terminal
     /// status and stamps `ended_at` the first time, so every ending path
     /// records the same moment and a repeat call cannot move it.
-    fn end_game(&mut self, status: GameStatus) {
+    fn end_game(&mut self, status: GameStatus, now: i64) {
         self.status = status;
-        self.ended_at.get_or_insert_with(now_unix_seconds);
+        self.ended_at.get_or_insert(now);
     }
 
-    /// Bump the monotonic state version. Called from every mutation choke
-    /// point (`advance_turn`/`finish_*`/`finish_via_resignation`) and the
-    /// direct-state entry methods (`start`, `abort`, seat/chat/etc.), so any
-    /// observable change strictly increases `version`. Over-bumping (e.g. a
-    /// resignation that both records the exit and ends the game) is harmless —
-    /// only monotonicity matters, not contiguity.
     /// Record that something about this game changed, for a change the
     /// session itself cannot see.
     ///
@@ -465,6 +607,9 @@ impl GameSession {
         self.mark_changed();
     }
 
+    /// Moves the version for the seat writers below, which step 4a and 4b
+    /// fold into `apply`. Everything that plays the game goes through
+    /// `apply`, which moves the version itself, once per accepted command.
     fn mark_changed(&mut self) {
         self.version += 1;
     }
@@ -548,7 +693,7 @@ impl GameSession {
 
     /// Swaps two seats' positions — and with them, turn order, since
     /// `current_seat`/rack refill/every other turn-taking mechanism walks
-    /// `participants` by index (see `start`, `apply_place_move`, etc.), not
+    /// `participants` by index (see `begin`, `place_move`, etc.), not
     /// by any separately-tracked ordering. Only meaningful before the game
     /// starts (turn order is fixed the moment play begins) and only once
     /// every seat is actually filled — this sidesteps the game's pending
@@ -611,8 +756,8 @@ impl GameSession {
     /// regardless of claim status — this is also how the creator kicks a
     /// confirmed participant, not just cancels an outstanding invite.
     /// Renumbers every subsequent seat to keep `participants[i].seat_number
-    /// == i`, an invariant relied on throughout (`apply_place_move`,
-    /// `apply_resign`, etc. all index straight into `participants` by seat
+    /// == i`, an invariant relied on throughout (`place_move`,
+    /// `resign_seat`, etc. all index straight into `participants` by seat
     /// number). The caller is responsible for keeping any `game_invitations`
     /// rows for those renumbered seats in sync — `GameSession` has no
     /// notion of invitations at all, that's a persistence-layer concern.
@@ -676,32 +821,20 @@ impl GameSession {
         Ok(())
     }
 
-    pub fn start(&mut self) {
-        if self.status != GameStatus::Waiting {
-            return;
-        }
-
+    /// Deals the racks and begins play. `apply` has checked the game is
+    /// `Waiting`.
+    fn begin(&mut self, now: i64) {
         for participant in &mut self.participants {
             refill_rack(&mut participant.rack, &mut self.bag, self.rules.rack_size);
         }
 
         self.status = GameStatus::Active;
-        self.turn_number = 1;
+        self.turn = 1;
         self.current_seat = 0;
-        self.turn_started_at = now_unix_seconds();
-        self.started_at = Some(self.turn_started_at);
-        self.mark_changed();
+        self.turn_started_at = now;
+        self.started_at = Some(now);
     }
 
-    /// Auto-retires the current seat if it has sat on its turn past
-    /// `move_time_limit_seconds`, exactly as if that player had resigned —
-    /// removes just this seat and moves play on to the next active one
-    /// (see `handle_seat_exit`), same as `apply_resign`, just triggered by
-    /// a deadline instead of a manual action. Returns whether anything
-    /// changed, so callers know whether to persist and broadcast. There's
-    /// no background scheduler in this server, so this is checked lazily
-    /// whenever a game is touched (see `expire_overdue_turns` in `app.rs`)
-    /// rather than firing exactly on the deadline.
     /// The number the next record takes.
     ///
     /// A sequence, not the turn. `move_number` used to be `turn_number`, which
@@ -723,6 +856,23 @@ impl GameSession {
     /// a per-game event sequence — which is the third counter of that shape
     /// here, alongside `version`, and whether they should be one is part of
     /// the design note on how a client knows a game changed.
+    /// A move's turn so far, in microseconds, at second resolution: a human
+    /// turn's wall clock.
+    fn turn_elapsed_us(&self, now: i64) -> u64 {
+        (now - self.turn_started_at).max(0) as u64 * 1_000_000
+    }
+
+    /// A play needs the game active and the seat on turn.
+    fn ensure_active_turn(&self, seat_number: u8) -> Result<(), ApplyError> {
+        if self.status != GameStatus::Active {
+            return Err(ApplyError::GameNotActive);
+        }
+        if self.current_seat != seat_number {
+            return Err(ApplyError::NotYourTurn { seat: seat_number });
+        }
+        Ok(())
+    }
+
     fn next_move_number(&self) -> i64 {
         self.moves
             .iter()
@@ -732,19 +882,17 @@ impl GameSession {
             + 1
     }
 
-    pub fn apply_move_timeout(&mut self) -> bool {
-        if self.status != GameStatus::Active {
-            return false;
-        }
-        let started = self.turn_started_at;
-        if now_unix_seconds().saturating_sub(started) < self.move_time_limit_seconds as i64 {
-            return false;
-        }
-
-        let seat = self.current_seat;
-        let Some(participant) = self.participants.get_mut(seat as usize) else {
-            return false;
-        };
+    /// Retires the seat on turn, exactly as if its player had resigned, once
+    /// it has sat on its turn past `move_time_limit_seconds`. Removes just
+    /// this seat and moves play on to the next active one (see
+    /// `handle_seat_exit`). `apply` has checked the turn is overdue; the
+    /// scheduler and `expire_overdue_turn` find the overdue turns and send
+    /// `SystemMessage::TimeOut`.
+    fn time_out(&mut self, seat: u8, now: i64) -> Result<Option<GameEnd>, ApplyError> {
+        let participant = self
+            .participants
+            .get_mut(seat as usize)
+            .ok_or(ApplyError::UnknownSeat { seat })?;
         participant.resigned = true;
         let display_name = participant.display_name.clone();
         // The timeout path sets `resigned` itself rather than going through
@@ -763,12 +911,11 @@ impl GameSession {
             description: format!("{display_name} was retired for exceeding the move time limit"),
             elapsed_us: None,
         });
-        self.handle_seat_exit(seat);
-        true
+        Ok(self.handle_seat_exit(seat, now))
     }
 
     /// Seconds left before the current seat's turn times out (see
-    /// `apply_move_timeout`), or `None` if the game isn't active or
+    /// `time_out`), or `None` if the game isn't active or
     /// `turn_started_at` fails to parse. Saturates at zero rather than
     /// going negative once the deadline has already passed.
     pub fn seconds_remaining_on_turn(&self) -> Option<u64> {
@@ -832,7 +979,7 @@ impl GameSession {
             variant: self.variant.clone(),
             language: self.language.clone(),
             board_layout: self.board_layout.clone(),
-            turn_number: self.turn_number,
+            turn_number: self.turn,
             current_seat: self.current_seat,
             winner_seat: self.winner_seat,
             final_bonus_seat: self.final_bonus_seat,
@@ -902,63 +1049,55 @@ impl GameSession {
         }
     }
 
-    /// Rejects unless `player_id` currently holds a seat — the same
-    /// `resolve_viewer_access` rule used for chat *viewing* governs
-    /// *posting* too, so the two can't drift apart. Not gated on game
+    /// Posts one chat message. Rejects unless `player_id` currently holds a
+    /// seat: the same `resolve_viewer_access` rule used for chat *viewing*
+    /// governs *posting* too, so the two can't drift apart. Not gated on game
     /// status: players can still chat after a game finishes, and for the
-    /// week until it's auto-expired.
-    pub fn post_chat_message(
-        &mut self,
-        player_id: &str,
-        display_name: &str,
-        body: String,
-    ) -> Result<(), Refusal> {
+    /// week until it's auto-expired. The seat's display name is the one
+    /// recorded with the message.
+    fn post_chat(&mut self, player_id: &str, body: String, now: i64) -> Result<(), ApplyError> {
         if !matches!(
             resolve_viewer_access(self, Some(player_id)),
             ViewerAccess::Participant { .. }
         ) {
-            return Err(Refusal::new(
-                Reason::NotSeated,
-                "Only seated players can chat in this game",
-            ));
+            return Err(ApplyError::NotSeated);
         }
+        let display_name = self
+            .participants
+            .iter()
+            .find(|participant| participant.player_id.as_deref() == Some(player_id))
+            .map(|participant| participant.display_name.clone())
+            .ok_or(ApplyError::NotSeated)?;
         let body = body.trim().to_string();
         if body.is_empty() {
-            return Err(Refusal::new(
-                Reason::ChatEmpty,
-                "Chat message cannot be empty",
-            ));
+            return Err(ApplyError::ChatEmpty);
         }
         let length = body.chars().count();
         if length > MAX_CHAT_MESSAGE_LEN {
-            return Err(refusal!(
-                Reason::ChatTooLong,
-                "Chat message cannot exceed {MAX_CHAT_MESSAGE_LEN} characters"
-            )
-            .with_violation("body", length as u64, MAX_CHAT_MESSAGE_LEN as u64));
+            return Err(ApplyError::ChatTooLong { length });
         }
         self.messages.push(ChatMessageRecord {
             id: uuid::Uuid::new_v4().to_string(),
             player_id: player_id.to_string(),
-            display_name: display_name.to_string(),
+            display_name,
             body,
-            created_at: now_unix_seconds(),
+            created_at: now,
         });
-        self.mark_changed();
         Ok(())
     }
 
-    pub fn apply_place_move(
+    /// Plays a word. `elapsed_us` is the move's measured duration where the
+    /// caller knows it (an engine's compute time); otherwise the human turn's
+    /// wall clock from `turn_started_at`.
+    fn place_move(
         &mut self,
         seat_number: u8,
         candidate: MoveCandidate,
-    ) -> Result<(), Refusal> {
-        ensure_active_turn(self, seat_number)?;
-        // Human turn wall-clock (seconds resolution, from turn_started_at); a
-        // bot move overwrites this with its precise compute time in
-        // `maybe_run_engine_turn`.
-        let move_elapsed_us =
-            ((now_unix_seconds() - self.turn_started_at).max(0) as u64) * 1_000_000;
+        now: i64,
+        elapsed_us: Option<u64>,
+    ) -> Result<GameEvent, ApplyError> {
+        self.ensure_active_turn(seat_number)?;
+        let move_elapsed_us = elapsed_us.unwrap_or_else(|| self.turn_elapsed_us(now));
         let rules_engine = RulesEngine {
             rules: &self.rules,
             dictionary: rules_shared::dictionary_by_name(&self.rules.language)
@@ -968,23 +1107,24 @@ impl GameSession {
         let participant = self
             .participants
             .get_mut(seat_number as usize)
-            .ok_or_else(|| refusal!(Reason::UnknownSeat, "Unknown seat {seat_number}"))?;
+            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
         let validated = rules_engine
             .validate_game_move(&self.state, Some(&participant.rack), &candidate)
-            .map_err(|error| Refusal::new(Reason::MoveRefused, format_move_error(&error)))?;
+            .map_err(ApplyError::IllegalMove)?;
 
+        // Taken from a copy, so a rack that no longer matches changes nothing.
+        let mut rack = participant.rack;
         for placement in &candidate.tiles {
-            if !participant.rack.consume_tile(placement.tile) {
-                return Err(Refusal::new(
-                    Reason::MoveRefused,
-                    "Rack no longer matches move",
-                ));
+            if !rack.consume_tile(placement.tile) {
+                return Err(ApplyError::RackMismatch);
             }
         }
-
+        // The last step that can refuse: validation above and the placement
+        // here agree, so a failure is a defect, not a refused move.
         rules_engine
             .apply_move_to_game(&mut self.state, &validated)
-            .map_err(|error| Refusal::defect(Reason::Internal, format!("{error:?}")))?;
+            .map_err(|error| ApplyError::Unknown(format!("{error:?}")))?;
+        participant.rack = rack;
 
         participant.score += validated.score.total as i32;
         refill_rack(&mut participant.rack, &mut self.bag, self.rules.rack_size);
@@ -1017,23 +1157,32 @@ impl GameSession {
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns = 0;
-        if went_out {
-            self.finish_game(Some(seat_number));
+        let ended = if went_out {
+            Some(self.finish_game(Some(seat_number), now))
         } else {
-            self.advance_turn();
-        }
-        Ok(())
+            self.advance_turn(now)
+        };
+        Ok(GameEvent::Placed {
+            seat: seat_number,
+            main_word: validated.preview.main_word.clone(),
+            score: validated.score.total as i32,
+            ended,
+        })
     }
 
-    pub fn apply_pass(&mut self, seat_number: u8) -> Result<(), Refusal> {
-        ensure_active_turn(self, seat_number)?;
-        let move_elapsed_us =
-            ((now_unix_seconds() - self.turn_started_at).max(0) as u64) * 1_000_000;
+    fn pass_turn(
+        &mut self,
+        seat_number: u8,
+        now: i64,
+        elapsed_us: Option<u64>,
+    ) -> Result<GameEvent, ApplyError> {
+        self.ensure_active_turn(seat_number)?;
+        let move_elapsed_us = elapsed_us.unwrap_or_else(|| self.turn_elapsed_us(now));
         let next_move_number = self.next_move_number();
         let participant = self
             .participants
             .get(seat_number as usize)
-            .ok_or_else(|| refusal!(Reason::UnknownSeat, "Unknown seat {seat_number}"))?;
+            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
         self.moves.push(MoveRecord {
             move_number: next_move_number,
             seat_number,
@@ -1045,41 +1194,52 @@ impl GameSession {
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns += 1;
-        if self.consecutive_scoreless_turns >= SCORELESS_TURN_LIMIT {
-            self.finish_game(None);
-        } else {
-            self.advance_turn();
-        }
-        Ok(())
+        let ended = self.end_scoreless_turn(now);
+        Ok(GameEvent::Passed {
+            seat: seat_number,
+            ended,
+        })
     }
 
-    pub fn apply_exchange(&mut self, seat_number: u8, tiles: Vec<Tile>) -> Result<(), Refusal> {
-        ensure_active_turn(self, seat_number)?;
-        let move_elapsed_us =
-            ((now_unix_seconds() - self.turn_started_at).max(0) as u64) * 1_000_000;
+    /// What follows a pass or an exchange: the scoreless-turn limit ends the
+    /// game, otherwise play moves on.
+    fn end_scoreless_turn(&mut self, now: i64) -> Option<GameEnd> {
+        if self.consecutive_scoreless_turns >= SCORELESS_TURN_LIMIT {
+            Some(self.finish_game(None, now))
+        } else {
+            self.advance_turn(now)
+        }
+    }
+
+    fn exchange_tiles(
+        &mut self,
+        seat_number: u8,
+        tiles: Vec<Tile>,
+        now: i64,
+        elapsed_us: Option<u64>,
+    ) -> Result<GameEvent, ApplyError> {
+        self.ensure_active_turn(seat_number)?;
+        let move_elapsed_us = elapsed_us.unwrap_or_else(|| self.turn_elapsed_us(now));
         if self.bag.len() < tiles.len() {
-            return Err(Refusal::new(
-                Reason::MoveRefused,
-                "Not enough tiles left in bag to exchange",
-            ));
+            return Err(ApplyError::BagTooSmall);
         }
         let next_move_number = self.next_move_number();
         let participant = self
             .participants
             .get_mut(seat_number as usize)
-            .ok_or_else(|| refusal!(Reason::UnknownSeat, "Unknown seat {seat_number}"))?;
+            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
 
+        // Taken from a copy, so a refused exchange leaves the rack as it was.
+        let mut rack = participant.rack;
         for tile in &tiles {
-            if !participant.rack.consume_tile(*tile) {
-                return Err(Refusal::new(
-                    Reason::MoveRefused,
-                    "Rack does not contain exchange tiles",
-                ));
+            if !rack.consume_tile(*tile) {
+                return Err(ApplyError::TilesNotInRack);
             }
         }
+        participant.rack = rack;
 
         self.bag.extend(tiles.iter().copied().map(reset_blank_tile));
-        shuffle_bag(&mut self.bag, self.random_seed ^ self.turn_number as u64);
+        shuffle_bag(&mut self.bag, self.random_seed ^ self.turn as u64);
         refill_rack(&mut participant.rack, &mut self.bag, self.rules.rack_size);
 
         self.moves.push(MoveRecord {
@@ -1097,78 +1257,65 @@ impl GameSession {
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns += 1;
-        if self.consecutive_scoreless_turns >= SCORELESS_TURN_LIMIT {
-            self.finish_game(None);
-        } else {
-            self.advance_turn();
-        }
-        Ok(())
+        let ended = self.end_scoreless_turn(now);
+        Ok(GameEvent::Exchanged {
+            seat: seat_number,
+            count: tiles.len() as u8,
+            ended,
+        })
     }
 
-    pub fn apply_resign(&mut self, seat_number: u8) -> Result<(), Refusal> {
+    fn resign_seat(&mut self, seat_number: u8, now: i64) -> Result<GameEvent, ApplyError> {
         // A player may resign at any time, not only on their own turn — unlike
         // a scoring/pass/exchange move (which `ensure_active_turn` gates),
         // giving up doesn't require the turn. Same effect and `move_type`
         // ("resign") as before, so rating still treats it as a voluntary
         // resignation (distinct from the creator's `force_resign`). Ownership —
-        // that the caller holds this seat — is enforced by the handler.
+        // that the caller holds this seat — is the sender check, made before
+        // `apply`.
         if self.status != GameStatus::Active {
-            return Err(Refusal::new(
-                Reason::GameNotActive,
-                "The game must be active to resign",
-            ));
+            return Err(ApplyError::GameNotActiveToResign);
         }
         let participant = self
             .participants
             .get(seat_number as usize)
-            .ok_or_else(|| refusal!(Reason::UnknownSeat, "Unknown seat {seat_number}"))?;
+            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
         if participant.resigned {
-            return Err(Refusal::new(
-                Reason::SeatAlreadyResigned,
-                "That seat has already resigned",
-            ));
+            return Err(ApplyError::SeatNotPlaying { seat: seat_number });
         }
-        self.finish_via_resignation(seat_number, "resign", "resigned")
+        self.finish_via_resignation(seat_number, "resign", "resigned", now)?;
+        Ok(GameEvent::Resigned { seat: seat_number })
     }
 
     /// The game manager's override: removes a seat on behalf of a player
-    /// who isn't necessarily on turn — unlike self-`apply_resign` (which
-    /// requires it to be exactly that seat's turn, since a player resigns
-    /// *in place of* taking their move), a creator dealing with a player
-    /// who's gone quiet needs to act regardless of whose turn it currently
+    /// who isn't necessarily on turn, so a creator dealing with a player
+    /// who's gone quiet can act regardless of whose turn it currently
     /// is. Same effect otherwise: see `finish_via_resignation` — this seat
     /// drops out, everyone else keeps playing (the whole game only ends
     /// once at most one active seat remains).
-    pub fn force_resign(&mut self, seat_number: u8) -> Result<(), Refusal> {
+    fn force_resign_seat(&mut self, seat_number: u8, now: i64) -> Result<GameEvent, ApplyError> {
         if self.status != GameStatus::Active {
-            return Err(Refusal::new(
-                Reason::GameNotActive,
-                "The game must be active to force-resign a seat",
-            ));
+            return Err(ApplyError::GameNotActiveToForceResign);
         }
         let participant = self
             .participants
             .get(seat_number as usize)
-            .ok_or_else(|| refusal!(Reason::UnknownSeat, "Unknown seat {seat_number}"))?;
+            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
         if participant.player_id.as_deref() == self.creator_player_id.as_deref()
             && participant.player_id.is_some()
         {
-            return Err(Refusal::new(
-                Reason::CreatorSeatProtected,
-                "The creator's own seat can't be force-resigned",
-            ));
+            return Err(ApplyError::CreatorSeatProtected);
         }
         if participant.resigned {
-            return Err(Refusal::new(
-                Reason::SeatAlreadyResigned,
-                "That seat has already resigned",
-            ));
+            return Err(ApplyError::SeatNotPlaying { seat: seat_number });
         }
         self.finish_via_resignation(
             seat_number,
             "force_resign",
             "resigned (by the game creator)",
-        )
+            now,
+        )?;
+        Ok(GameEvent::ForceResigned { seat: seat_number })
     }
 
     /// `move_type` is `"resign"` for a voluntary self-resignation or
@@ -1220,7 +1367,7 @@ impl GameSession {
             self.bag.push(Tile::Blank { acting_as: None });
         }
 
-        shuffle_bag(&mut self.bag, self.random_seed ^ self.turn_number as u64);
+        shuffle_bag(&mut self.bag, self.random_seed ^ self.turn as u64);
     }
 
     fn finish_via_resignation(
@@ -1228,12 +1375,13 @@ impl GameSession {
         seat_number: u8,
         move_type: &str,
         reason: &str,
-    ) -> Result<(), Refusal> {
+        now: i64,
+    ) -> Result<Option<GameEnd>, ApplyError> {
         let next_move_number = self.next_move_number();
         let participant = self
             .participants
             .get_mut(seat_number as usize)
-            .ok_or_else(|| refusal!(Reason::UnknownSeat, "Unknown seat {seat_number}"))?;
+            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
         participant.resigned = true;
         let description = format!("{} {reason}", participant.display_name);
         self.return_rack_to_bag(seat_number);
@@ -1247,13 +1395,11 @@ impl GameSession {
             description,
             elapsed_us: None,
         });
-        self.mark_changed();
-        self.handle_seat_exit(seat_number);
-        Ok(())
+        Ok(self.handle_seat_exit(seat_number, now))
     }
 
     /// The admin cleanup tool's own ending path (`admin_force_end_game` in
-    /// app.rs) — for abandoned/stuck games, bypassing normal win/resign/
+    /// `app/admin.rs`, as `SystemMessage::AdminForceEnd`) — for abandoned/stuck games, bypassing normal win/resign/
     /// timeout logic entirely (no `winner_seat`, no `resigned` flag, can
     /// even apply to a `Waiting` game with unclaimed seats). Pushes a
     /// terminal move so downstream code can tell this ending apart from
@@ -1268,12 +1414,9 @@ impl GameSession {
     /// `admin_force_end` record onto a game that needed no intervention.
     /// The guard is what makes the command idempotent-by-refusal rather
     /// than destructive on a mistyped id.
-    pub fn admin_force_finish(&mut self) -> Result<(), Refusal> {
+    fn admin_force_finish(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
         if self.status == GameStatus::Finished || self.status == GameStatus::Aborted {
-            return Err(Refusal::new(
-                Reason::GameAlreadyEnded,
-                "The game has already ended",
-            ));
+            return Err(ApplyError::GameOver);
         }
         let next_move_number = self.next_move_number();
         self.moves.push(MoveRecord {
@@ -1286,9 +1429,8 @@ impl GameSession {
             description: "Game force-ended by admin".to_string(),
             elapsed_us: None,
         });
-        self.end_game(GameStatus::Finished);
-        self.mark_changed();
-        Ok(())
+        self.end_game(GameStatus::Finished, now);
+        Ok(GameEvent::Finished { winner: None })
     }
 
     /// The creator's "abort" — cancels the whole game at once, conceptually
@@ -1298,12 +1440,9 @@ impl GameSession {
     /// `Aborted` state, distinct from a played-out `Finished`. Allowed from
     /// `Waiting` (cancel before it starts) or `Active`; a game that's already
     /// terminal is rejected so an abort can't overwrite a real result.
-    pub fn abort(&mut self) -> Result<(), Refusal> {
+    fn abort_game(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
         if self.status == GameStatus::Finished || self.status == GameStatus::Aborted {
-            return Err(Refusal::new(
-                Reason::GameAlreadyEnded,
-                "The game has already ended",
-            ));
+            return Err(ApplyError::GameOver);
         }
         for participant in &mut self.participants {
             participant.resigned = true;
@@ -1319,9 +1458,8 @@ impl GameSession {
             description: "Game aborted by the creator".to_string(),
             elapsed_us: None,
         });
-        self.end_game(GameStatus::Aborted);
-        self.mark_changed();
-        Ok(())
+        self.end_game(GameStatus::Aborted, now);
+        Ok(GameEvent::Aborted)
     }
 
     /// Hides a finished game from one seat's player — a purely per-viewer
@@ -1370,42 +1508,29 @@ impl GameSession {
         ))
     }
 
-    /// Runs the current seat's engine (if any) and applies its chosen action
-    /// through exactly the same `apply_*` methods a human client's HTTP
-    /// action would go through, so the server stays authoritative over
-    /// engine-originated moves as much as human ones.
-    ///
-    /// The engine runs on a blocking-friendly thread pool (via
-    /// `spawn_blocking`, since move search is CPU-bound, not I/O-bound) and
-    /// is subject to `engine_timeout`. If the engine hasn't responded by
-    /// then, the seat auto-passes rather than stalling the game.
-    ///
-    /// **A search takes a permit of `engine_limit` first** (D62), waiting its
-    /// turn, and `engine_timeout` starts once the permit is held, so a queued
-    /// search loses none of its time. The permit moves into the blocking
-    /// thread and is released when the engine returns, not when the time runs
-    /// out: a search that overran and cannot be cancelled still counts.
-    pub async fn maybe_run_engine_turn(
-        &mut self,
-        engines: &EngineRegistry,
-        engine_limit: &Arc<Semaphore>,
-        engine_timeout: Duration,
-    ) -> Result<bool, Refusal> {
+    /// The seat on turn and the turn it is, where the game is under way and
+    /// an engine holds that seat: what `run_engine_turn` checks again under
+    /// the game's write lock before it applies what the engine chose.
+    pub fn engine_on_turn(&self) -> Option<(u8, i64)> {
         if self.status != GameStatus::Active {
-            return Ok(false);
+            return None;
         }
+        let current = self.participants.get(self.current_seat as usize)?;
+        (current.kind == SeatKind::Engine).then_some((self.current_seat, self.turn))
+    }
 
+    /// What a search needs, copied out of the game so the search holds no
+    /// lock on it: `None` where no engine is on turn.
+    pub fn engine_job(&self, engines: &EngineRegistry) -> Result<Option<Box<EngineJob>>, Refusal> {
+        if self.engine_on_turn().is_none() {
+            return Ok(None);
+        }
         let current = self
             .participants
             .get(self.current_seat as usize)
             .ok_or_else(|| {
                 Refusal::defect(Reason::Internal, "the current seat is not in the game")
             })?;
-
-        if current.kind != SeatKind::Engine {
-            return Ok(false);
-        }
-
         let engine_id = current.engine_id.clone().ok_or_else(|| {
             Refusal::defect(Reason::EngineFailed, "an engine seat has no engine id")
         })?;
@@ -1426,78 +1551,86 @@ impl GameSession {
                 ),
             ));
         }
-        let rack = current.rack;
-        let seat_number = self.current_seat;
-        let state_snapshot = self.state.clone();
-        let rules_snapshot = self.rules.clone();
-        let time_budget_ms = engine_timeout.as_millis() as u64;
+        Ok(Some(Box::new(EngineJob {
+            engine,
+            engine_id,
+            seat: self.current_seat,
+            turn: self.turn,
+            sender: current.player_id.clone().map(PlayerId),
+            rack: current.rack,
+            state: self.state.clone(),
+            rules: self.rules.clone(),
+        })))
+    }
 
+    /// One engine turn for a caller that owns the game outright, with no lock
+    /// to release: the same job, permit, search and apply the server's
+    /// `run_engine_turn` makes, in one call. The benchmark times it. Returns
+    /// whether an engine took its turn.
+    pub async fn play_engine_turn(
+        &mut self,
+        engines: &EngineRegistry,
+        engine_limit: &Arc<tokio::sync::Semaphore>,
+        engine_timeout: Duration,
+    ) -> Result<bool, Refusal> {
+        let Some(job) = self.engine_job(engines)? else {
+            return Ok(false);
+        };
         let permit = engine_limit.clone().acquire_owned().await.map_err(|_| {
             Refusal::defect(Reason::EngineFailed, "the engine limit has been closed")
         })?;
+        let outcome = search_engine(&job, permit, engine_timeout).await?;
+        self.apply_engine_outcome(&job, outcome)?;
+        Ok(true)
+    }
 
-        let compute_start = std::time::Instant::now();
-        let outcome = tokio::time::timeout(
-            engine_timeout,
-            tokio::task::spawn_blocking(move || {
-                // Held until the engine returns, however long that is.
-                let _permit = permit;
-                engine.choose_action(EngineRequest {
-                    state: &state_snapshot,
-                    seat_number,
-                    rack: &rack,
-                    rules: &rules_snapshot,
-                    time_budget_ms: Some(time_budget_ms),
-                    // The as-is call is bounded by the timeout above, not
-                    // asked to stop; WP A's bot sets this.
-                    stop: &std::sync::atomic::AtomicBool::new(false),
-                })
-            }),
-        )
-        .await;
-        // The engine's actual compute time — measured here, so it excludes the
-        // ENGINE_TURN_BROADCAST_DELAY pacing sleep (which runs later, in
-        // `run_engine_turns`). Overwrites the coarse turn-duration the apply_*
-        // method below records for this move.
-        let compute_us = compute_start.elapsed().as_micros() as u64;
-
-        let response = match outcome {
-            Ok(Ok(response)) => response,
-            Ok(Err(join_error)) => {
-                return Err(Refusal::defect(
-                    Reason::EngineFailed,
-                    format!("engine {engine_id} panicked while choosing a move: {join_error}"),
-                ));
-            }
-            Err(_elapsed) => {
+    /// Applies what an engine chose, through `apply`, as a `GameMessage`
+    /// exactly like a human client's, so the server stays authoritative over
+    /// engine-originated moves as much as human ones. A search that overran
+    /// its budget auto-passes the seat rather than stalling the game. The
+    /// caller holds the game's write lock and has checked, under it, that the
+    /// same engine is still on the same turn.
+    pub fn apply_engine_outcome(
+        &mut self,
+        job: &EngineJob,
+        outcome: EngineOutcome,
+    ) -> Result<(), Refusal> {
+        let (message, compute_us) = match outcome {
+            EngineOutcome::Overran {
+                budget_ms,
+                compute_us,
+            } => {
                 tracing::warn!(
                     game_id = %self.id,
-                    engine_id,
-                    seat_number,
-                    budget_ms = engine_timeout.as_millis() as u64,
+                    engine_id = job.engine_id,
+                    seat_number = job.seat,
+                    budget_ms,
                     "engine exceeded its move budget; auto-passing"
                 );
-                self.apply_pass(seat_number)?;
-                if let Some(last) = self.moves.last_mut() {
-                    last.elapsed_us = Some(compute_us);
-                }
-                return Ok(true);
+                (GameMessage::Pass { seat: job.seat }, compute_us)
             }
+            EngineOutcome::Chose { action, compute_us } => (
+                match action {
+                    EngineAction::Place(candidate) => GameMessage::Place {
+                        seat: job.seat,
+                        candidate,
+                    },
+                    EngineAction::Pass => GameMessage::Pass { seat: job.seat },
+                    EngineAction::Exchange(tiles) => GameMessage::Exchange {
+                        seat: job.seat,
+                        tiles,
+                    },
+                    EngineAction::Resign => GameMessage::Resign { seat: job.seat },
+                },
+                compute_us,
+            ),
         };
-
-        match response.action {
-            EngineAction::Place(candidate) => {
-                self.apply_place_move(self.current_seat, candidate)?
-            }
-            EngineAction::Pass => self.apply_pass(self.current_seat)?,
-            EngineAction::Exchange(tiles) => self.apply_exchange(self.current_seat, tiles)?,
-            EngineAction::Resign => self.apply_resign(self.current_seat)?,
-        }
-        if let Some(last) = self.moves.last_mut() {
-            last.elapsed_us = Some(compute_us);
-        }
-
-        Ok(true)
+        self.apply_measured(
+            GameCommand::sent_by(job.sender.clone(), message),
+            now_unix_seconds(),
+            Some(compute_us),
+        )?;
+        Ok(())
     }
 
     /// Ends the game via the standard endgame scoring adjustment: every
@@ -1507,7 +1640,7 @@ impl GameSession {
     /// of every other rack's value. `goer_out` is `None` when the game ends
     /// by a scoreless-turn streak instead, in which case only the
     /// deductions apply.
-    fn finish_game(&mut self, goer_out: Option<u8>) {
+    fn finish_game(&mut self, goer_out: Option<u8>, now: i64) -> GameEnd {
         let letter_values = self.rules.letter_values;
         let rack_value = |rack: &Rack| -> i32 {
             rack.counts
@@ -1518,12 +1651,14 @@ impl GameSession {
         };
 
         let mut opponents_total = 0i32;
+        let mut adjustments = Vec::new();
         for participant in &mut self.participants {
             let value = rack_value(&participant.rack);
             if Some(participant.seat_number) != goer_out {
                 opponents_total += value;
             }
             participant.score -= value;
+            adjustments.push((participant.seat_number, -value));
         }
         if let Some(seat) = goer_out {
             if let Some(participant) = self
@@ -1533,13 +1668,23 @@ impl GameSession {
             {
                 participant.score += opponents_total;
             }
+            if let Some((_, delta)) = adjustments.iter_mut().find(|(s, _)| *s == seat) {
+                *delta += opponents_total;
+            }
             self.final_bonus_seat = Some(seat);
             self.final_bonus_points = Some(opponents_total);
         }
 
-        self.end_game(GameStatus::Finished);
+        self.end_game(GameStatus::Finished, now);
         self.winner_seat = self.compute_winner_seat();
-        self.mark_changed();
+        GameEnd {
+            winner: self.winner_seat,
+            adjustments: adjustments
+                .into_iter()
+                .filter(|(_, delta)| *delta != 0)
+                .map(|(seat, score_delta)| api::game::RackAdjustmentDto { seat, score_delta })
+                .collect(),
+        }
     }
 
     /// Only among seats that were still active when the game ended — a
@@ -1576,26 +1721,30 @@ impl GameSession {
     /// force-resignation targeting a seat that isn't on turn still needs
     /// to end the game immediately if it was the second-to-last active
     /// seat, without otherwise touching whose turn it is).
-    fn finish_if_one_or_fewer_active(&mut self) -> bool {
+    fn finish_if_one_or_fewer_active(&mut self, now: i64) -> Option<GameEnd> {
         if self.participants.iter().filter(|p| !p.resigned).count() > 1 {
-            return false;
+            return None;
         }
-        self.end_game(GameStatus::Finished);
+        self.end_game(GameStatus::Finished, now);
         self.winner_seat = self
             .participants
             .iter()
             .find(|participant| !participant.resigned)
             .map(|participant| participant.seat_number);
-        self.mark_changed();
-        true
+        Some(GameEnd {
+            winner: self.winner_seat,
+            adjustments: Vec::new(),
+        })
     }
 
-    fn advance_turn(&mut self) {
+    /// Moves play to the next active seat, or ends the game where at most one
+    /// is left. Returns the end it caused, if any.
+    fn advance_turn(&mut self, now: i64) -> Option<GameEnd> {
         if self.status == GameStatus::Finished {
-            return;
+            return None;
         }
-        if self.finish_if_one_or_fewer_active() {
-            return;
+        if let Some(end) = self.finish_if_one_or_fewer_active(now) {
+            return Some(end);
         }
 
         let seat_count = self.participants.len();
@@ -1604,9 +1753,9 @@ impl GameSession {
             next_seat = (next_seat + 1) % seat_count;
         }
         self.current_seat = next_seat as u8;
-        self.turn_number += 1;
-        self.turn_started_at = now_unix_seconds();
-        self.mark_changed();
+        self.turn += 1;
+        self.turn_started_at = now;
+        None
     }
 
     /// Applies the turn-order consequence of a seat leaving the game
@@ -1619,13 +1768,101 @@ impl GameSession {
     /// current turn undisturbed, matching how `force_resign` already
     /// works today (it can target any seat regardless of whose turn it
     /// is).
-    fn handle_seat_exit(&mut self, seat_number: u8) {
-        if self.finish_if_one_or_fewer_active() {
-            return;
+    fn handle_seat_exit(&mut self, seat_number: u8, now: i64) -> Option<GameEnd> {
+        if let Some(end) = self.finish_if_one_or_fewer_active(now) {
+            return Some(end);
         }
         if seat_number == self.current_seat {
-            self.advance_turn();
+            return self.advance_turn(now);
         }
+        None
+    }
+}
+
+/// One engine search, copied out of a game: the engine, the position and the
+/// seat it plays for.
+pub struct EngineJob {
+    engine: Arc<dyn GameEngine>,
+    engine_id: String,
+    /// The seat the engine plays.
+    pub seat: u8,
+    /// The game's turn when the job was taken, to see it is still current.
+    pub turn: i64,
+    sender: Option<PlayerId>,
+    rack: Rack,
+    state: GameState,
+    rules: VariantRules,
+}
+
+/// What a search came to.
+pub enum EngineOutcome {
+    Chose {
+        action: EngineAction,
+        compute_us: u64,
+    },
+    /// The engine had not answered within its budget.
+    Overran { budget_ms: u64, compute_us: u64 },
+}
+
+/// Runs the search on the blocking pool, holding `permit` of `engine_limit`
+/// (D62) until the engine returns, not until the time runs out: a search that
+/// overran and cannot be cancelled still counts. `engine_timeout` starts here,
+/// once the permit is held, so a search that queued for it lost none of its
+/// time. **No lock on any game is held by this function or its caller**
+/// (71-03, *How the version uses Tokio*): the caller took the permit before it
+/// locked anything, and locks the game again afterwards.
+pub async fn search_engine(
+    job: &EngineJob,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    engine_timeout: Duration,
+) -> Result<EngineOutcome, Refusal> {
+    let engine = job.engine.clone();
+    // Boxed: a position is large, and this future is held across awaits.
+    let state_snapshot = Box::new(job.state.clone());
+    let rules_snapshot = Box::new(job.rules.clone());
+    let rack = job.rack;
+    let seat_number = job.seat;
+    let time_budget_ms = engine_timeout.as_millis() as u64;
+    let compute_start = std::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        engine_timeout,
+        tokio::task::spawn_blocking(move || {
+            // Held until the engine returns, however long that is.
+            let _permit = permit;
+            engine.choose_action(EngineRequest {
+                state: &state_snapshot,
+                seat_number,
+                rack: &rack,
+                rules: &rules_snapshot,
+                time_budget_ms: Some(time_budget_ms),
+                // The as-is call is bounded by the timeout above, not
+                // asked to stop; WP A's bot sets this.
+                stop: &std::sync::atomic::AtomicBool::new(false),
+            })
+        }),
+    )
+    .await;
+    // The engine's actual compute time, which excludes the
+    // ENGINE_TURN_BROADCAST_DELAY pacing sleep (run later, in
+    // `run_engine_turns`). It is the move's `elapsed_us`, in place of the
+    // coarse turn duration a human's move records.
+    let compute_us = compute_start.elapsed().as_micros() as u64;
+    match outcome {
+        Ok(Ok(response)) => Ok(EngineOutcome::Chose {
+            action: response.action,
+            compute_us,
+        }),
+        Ok(Err(join_error)) => Err(Refusal::defect(
+            Reason::EngineFailed,
+            format!(
+                "engine {} panicked while choosing a move: {join_error}",
+                job.engine_id
+            ),
+        )),
+        Err(_elapsed) => Ok(EngineOutcome::Overran {
+            budget_ms: time_budget_ms,
+            compute_us,
+        }),
     }
 }
 
@@ -1662,19 +1899,6 @@ pub(crate) fn now_unix_seconds() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("system time before epoch")
         .as_secs() as i64
-}
-
-fn ensure_active_turn(session: &GameSession, seat_number: u8) -> Result<(), Refusal> {
-    if session.status != GameStatus::Active {
-        return Err(Refusal::new(Reason::GameNotActive, "Game is not active"));
-    }
-    if session.current_seat != seat_number {
-        return Err(refusal!(
-            Reason::NotYourTurn,
-            "It is not seat {seat_number}'s turn"
-        ));
-    }
-    Ok(())
 }
 
 fn build_bag(rules: &VariantRules) -> Vec<Tile> {
@@ -1959,6 +2183,29 @@ impl PositionDtoToRules {
 mod tests {
     use super::*;
 
+    /// A test's clock: a fixed second, so a turn's age is arithmetic.
+    const NOW: i64 = 1_800_000_000;
+
+    fn send(game: &mut GameSession, message: GameMessage) -> Result<Applied, ApplyError> {
+        game.apply(GameCommand::player(message), NOW)
+    }
+
+    fn start(game: &mut GameSession) {
+        send(game, GameMessage::Start).expect("a waiting game starts");
+    }
+
+    fn chat(game: &mut GameSession, player: &str, body: &str) -> Result<Applied, ApplyError> {
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(player.to_string())),
+                GameMessage::ChatPosted {
+                    body: body.to_string(),
+                },
+            ),
+            NOW,
+        )
+    }
+
     #[test]
     fn flexible_i64_deserializes_from_a_number_or_a_digit_string() {
         #[derive(serde::Deserialize)]
@@ -2116,7 +2363,7 @@ mod tests {
     #[test]
     fn post_chat_message_rejects_a_non_seated_player() {
         let mut game = two_human_game(Some("carol"));
-        let result = game.post_chat_message("mallory", "Mallory", "hi".to_string());
+        let result = chat(&mut game, "mallory", "hi");
         assert!(result.is_err());
         assert!(game.messages.is_empty());
     }
@@ -2124,14 +2371,14 @@ mod tests {
     #[test]
     fn post_chat_message_rejects_an_unseated_creator() {
         let mut game = two_human_game(Some("carol"));
-        let result = game.post_chat_message("carol", "Carol", "hi".to_string());
+        let result = chat(&mut game, "carol", "hi");
         assert!(result.is_err());
     }
 
     #[test]
     fn post_chat_message_rejects_an_empty_body() {
         let mut game = two_human_game(Some("alice"));
-        let result = game.post_chat_message("alice", "Alice", "   ".to_string());
+        let result = chat(&mut game, "alice", "   ");
         assert!(result.is_err());
     }
 
@@ -2139,18 +2386,20 @@ mod tests {
     fn post_chat_message_rejects_an_over_length_body() {
         let mut game = two_human_game(Some("alice"));
         let body = "x".repeat(MAX_CHAT_MESSAGE_LEN + 1);
-        let result = game.post_chat_message("alice", "Alice", body);
+        let result = chat(&mut game, "alice", &body);
         assert!(result.is_err());
     }
 
     #[test]
     fn post_chat_message_appends_for_a_seated_player() {
         let mut game = two_human_game(Some("alice"));
-        game.post_chat_message("bob", "Bob", "  gg  ".to_string())
-            .expect("bob is seated and should be able to chat");
+        chat(&mut game, "bob", "  gg  ").expect("bob is seated and should be able to chat");
         assert_eq!(game.messages.len(), 1);
         assert_eq!(game.messages[0].player_id, "bob");
-        assert_eq!(game.messages[0].display_name, "Bob");
+        assert_eq!(
+            game.messages[0].display_name, "Seat 1",
+            "the name is the seat's"
+        );
         // Trimmed, matching `post_chat_message`'s own doc comment.
         assert_eq!(game.messages[0].body, "gg");
     }
@@ -2166,14 +2415,13 @@ mod tests {
     #[test]
     fn resigning_returns_the_rack_to_the_bag() {
         let mut game = three_human_game();
-        game.start();
+        start(&mut game);
 
         let rack_before = game.participants[0].rack.count();
         let bag_before = game.bag.len();
         assert!(rack_before > 0, "a started game should have dealt tiles");
 
-        game.apply_resign(0)
-            .expect("seat 0 should be able to resign");
+        send(&mut game, GameMessage::Resign { seat: 0 }).expect("seat 0 should be able to resign");
 
         assert_eq!(
             game.participants[0].rack.count(),
@@ -2195,7 +2443,7 @@ mod tests {
     fn timing_out_returns_the_rack_to_the_bag() {
         let mut game = three_human_game();
         game.move_time_limit_seconds = 1;
-        game.start();
+        start(&mut game);
         // Pretend the current seat's turn began long enough ago to expire.
         game.turn_started_at -= 10;
 
@@ -2203,7 +2451,12 @@ mod tests {
         let rack_before = game.participants[seat].rack.count();
         let bag_before = game.bag.len();
 
-        assert!(game.apply_move_timeout(), "the turn should have expired");
+        let on_turn = game.current_seat;
+        game.apply(
+            GameCommand::System(SystemMessage::TimeOut { seat: on_turn }),
+            NOW,
+        )
+        .expect("the turn should have expired");
 
         assert_eq!(game.participants[seat].rack.count(), 0);
         assert_eq!(game.bag.len(), bag_before + rack_before as usize);
@@ -2219,11 +2472,10 @@ mod tests {
     #[test]
     fn a_resigned_seats_score_is_final_when_the_game_later_finishes() {
         let mut game = three_human_game();
-        game.start();
+        start(&mut game);
         game.participants[0].score = 42;
 
-        game.apply_resign(0)
-            .expect("seat 0 should be able to resign");
+        send(&mut game, GameMessage::Resign { seat: 0 }).expect("seat 0 should be able to resign");
         let score_after_resigning = game.participants[0].score;
 
         // What seat 2 still holds — the only rack that should feed the bonus,
@@ -2238,7 +2490,7 @@ mod tests {
         };
         let seat_two_holds = rack_value(&game.participants[2].rack);
 
-        game.finish_game(Some(1));
+        game.finish_game(Some(1), NOW);
 
         assert_eq!(
             game.participants[0].score, score_after_resigning,
@@ -2347,10 +2599,10 @@ mod tests {
             "a Waiting game is not under way"
         );
 
-        game.start();
+        start(&mut game);
         assert!(game.has_active_seat_for("alice"));
 
-        game.apply_resign(0).expect("seat 0 should resign");
+        send(&mut game, GameMessage::Resign { seat: 0 }).expect("seat 0 should resign");
         assert!(
             !game.has_active_seat_for("alice"),
             "a resigned seat is not holding anyone up"
@@ -2364,12 +2616,12 @@ mod tests {
         let mut game = two_human_game(Some("alice"));
         assert_eq!(game.started_at, None, "a waiting game has not started");
 
-        game.start();
+        start(&mut game);
         let started = game.started_at.expect("start should stamp started_at");
 
         game.started_at = Some(started - 1000);
-        game.apply_pass(0).expect("seat 0 should be able to pass");
-        game.start(); // already Active: a no-op
+        send(&mut game, GameMessage::Pass { seat: 0 }).expect("seat 0 should be able to pass");
+        let _ = send(&mut game, GameMessage::Start); // already Active: a no-op
         assert_eq!(game.started_at, Some(started - 1000));
     }
 
@@ -2377,18 +2629,20 @@ mod tests {
     #[test]
     fn ended_at_is_set_by_each_ending_path_and_not_moved_by_a_repeat() {
         let mut aborted = two_human_game(Some("alice"));
-        aborted.start();
-        aborted.abort().expect("abort");
+        start(&mut aborted);
+        send(&mut aborted, GameMessage::Abort).expect("abort");
         assert!(aborted.ended_at.is_some(), "abort should stamp ended_at");
 
         let mut forced = two_human_game(Some("alice"));
-        forced.start();
-        forced.admin_force_finish().expect("force finish");
+        start(&mut forced);
+        forced
+            .apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW)
+            .expect("force finish");
         assert!(forced.ended_at.is_some(), "force-end should stamp ended_at");
 
         let mut resigned = two_human_game(Some("alice"));
-        resigned.start();
-        resigned.apply_resign(0).expect("resign");
+        start(&mut resigned);
+        send(&mut resigned, GameMessage::Resign { seat: 0 }).expect("resign");
         assert_eq!(resigned.status, GameStatus::Finished);
         assert!(
             resigned.ended_at.is_some(),
@@ -2396,7 +2650,7 @@ mod tests {
         );
 
         resigned.ended_at = Some(100);
-        resigned.end_game(GameStatus::Finished);
+        resigned.end_game(GameStatus::Finished, NOW);
         assert_eq!(resigned.ended_at, Some(100));
     }
 
@@ -2413,8 +2667,8 @@ mod tests {
     #[test]
     fn remove_for_player_accepts_an_aborted_game() {
         let mut game = two_human_game(Some("alice"));
-        game.start();
-        game.abort().expect("the creator should be able to abort");
+        start(&mut game);
+        send(&mut game, GameMessage::Abort).expect("the creator should be able to abort");
         assert_eq!(game.status, GameStatus::Aborted);
 
         game.remove_for_player("alice")
@@ -2431,9 +2685,8 @@ mod tests {
     #[test]
     fn remove_for_player_rejects_someone_not_seated_in_the_game() {
         let mut game = two_human_game(Some("alice"));
-        game.start();
-        game.apply_resign(0)
-            .expect("alice should be able to resign");
+        start(&mut game);
+        send(&mut game, GameMessage::Resign { seat: 0 }).expect("alice should be able to resign");
         let result = game.remove_for_player("carol");
         assert!(result.is_err());
     }
@@ -2441,9 +2694,8 @@ mod tests {
     #[test]
     fn remove_for_player_only_marks_the_calling_seat() {
         let mut game = two_human_game(Some("alice"));
-        game.start();
-        game.apply_resign(0)
-            .expect("alice should be able to resign");
+        start(&mut game);
+        send(&mut game, GameMessage::Resign { seat: 0 }).expect("alice should be able to resign");
         game.remove_for_player("alice")
             .expect("alice is seated in this finished game");
         assert!(game.participants[0].removed_by_player);
@@ -2498,7 +2750,7 @@ mod tests {
     #[test]
     fn swap_seats_rejects_once_the_game_has_started() {
         let mut game = two_human_game(Some("alice"));
-        game.start();
+        start(&mut game);
         let result = game.swap_seats(0, 1);
         assert!(result.is_err());
     }
@@ -2507,16 +2759,16 @@ mod tests {
     fn version_strictly_increases_on_each_state_change_and_surfaces_in_the_dto() {
         let mut game = two_human_game(Some("alice"));
         let v_new = game.version;
-        game.start();
+        start(&mut game);
         let v_start = game.version;
         assert!(v_start > v_new, "start should bump the version");
-        game.apply_pass(0).expect("seat 0 is on turn after start");
+        send(&mut game, GameMessage::Pass { seat: 0 }).expect("seat 0 is on turn after start");
         let v_move = game.version;
         assert!(v_move > v_start, "a move should bump the version");
         // The DTO the client sees carries the current version.
         assert_eq!(game.to_dto().version, game.version);
         // A rejected action does not decrease it (monotonicity holds).
-        let _ = game.apply_pass(0); // out of turn now → error, no state change
+        let _ = send(&mut game, GameMessage::Pass { seat: 0 }); // out of turn now → error, no state change
         assert!(game.version >= v_move);
     }
 

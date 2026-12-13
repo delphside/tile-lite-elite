@@ -667,9 +667,9 @@ async fn human_move_endpoint_advances_state_and_triggers_engine_reply() {
         // possible follow-up refill for Bob/Greedy). This test is about
         // the engine-reply plumbing, not the separate go-out endgame
         // path (see `human_going_out_with_empty_bag_finishes_game_with_rack_penalty`).
-        game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants[0].rack = rack_with_letters(&['A', 'T']);
-        game.participants[1].rack = rack_with_letters(&['Q']);
+        *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
+        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
+        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
     }
 
     let rules = VariantRules::official();
@@ -728,8 +728,8 @@ async fn placed_move_records_the_board_positions_it_used() {
             .lock_game(&created_id)
             .await
             .expect("created game should exist in memory");
-        game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants[0].rack = rack_with_letters(&['A', 'T']);
+        *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
+        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
     }
 
     let rules = VariantRules::official();
@@ -811,9 +811,9 @@ async fn human_going_out_with_empty_bag_finishes_game_with_rack_penalty() {
             .lock_game(&created_id)
             .await
             .expect("created game should exist in memory");
-        game.bag.clear();
-        game.participants[0].rack = rack_with_letters(&['A', 'T']);
-        game.participants[1].rack = rack_with_letters(&['Q']);
+        game.bag_mut().clear();
+        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
+        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
     }
 
     let rules = VariantRules::official();
@@ -934,7 +934,7 @@ async fn persisted_games_reload_into_new_app_state() {
         .expect("game should reload from sqlite snapshot");
     assert_eq!(restored.id, created.id);
     assert_eq!(restored.status, api::GameStatus::Active);
-    assert_eq!(restored.participants.len(), 2);
+    assert_eq!(restored.participants().len(), 2);
 }
 
 /// GAME-3. A one-seat game is not a small game — it is over on its first
@@ -1205,9 +1205,9 @@ async fn german_game_scores_the_same_move_differently_and_persists_its_own_rules
             .lock_game(game_id)
             .await
             .expect("created game should exist in memory");
-        game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants[0].rack = rack;
-        game.participants[1].rack = rack_with_letters(&['Q']);
+        *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
+        game.participants_mut()[0].rack = rack;
+        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
     }
 
     let candidate_dto = move_candidate_to_dto(&candidate, &official_rules.alphabet);
@@ -1331,9 +1331,9 @@ async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
             .lock_game(&created.id)
             .await
             .expect("created game should exist in memory");
-        game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants[0].rack = rack_with_letters(&['A', 'T']);
-        game.participants[1].rack = rack_with_letters(&['Q']);
+        *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
+        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
+        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
     }
 
     let rules = VariantRules::north_american();
@@ -1461,9 +1461,9 @@ async fn german_game_plays_a_move_with_an_umlaut_tile_and_persists_it() {
             .lock_game(&created.id)
             .await
             .expect("created game should exist in memory");
-        game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants[0].rack = umlaut_rack;
-        game.participants[1].rack = umlaut_rack;
+        *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
+        game.participants_mut()[0].rack = umlaut_rack;
+        game.participants_mut()[1].rack = umlaut_rack;
     }
 
     let board =
@@ -1570,7 +1570,7 @@ async fn create_and_start_spanish_game(
             .lock_game(&created.id)
             .await
             .expect("created game should exist in memory");
-        game.bag = vec![Tile::Letter(Letter::from('X')); 20];
+        *game.bag_mut() = vec![Tile::Letter(Letter::from('X')); 20];
     }
     (alice, started)
 }
@@ -1621,7 +1621,7 @@ async fn spanish_game_plays_carro_with_the_rr_digraph_tile() {
         for letter in ["C", "A", "RR", "O"] {
             rack.add_letter(spanish_letter(letter));
         }
-        game.participants[0].rack = rack;
+        game.participants_mut()[0].rack = rack;
     }
 
     let move_response = send_json_auth(
@@ -1710,7 +1710,7 @@ async fn spanish_game_plays_carro_with_two_ordinary_r_tiles() {
         for letter in ["C", "A", "R", "R", "O"] {
             rack.add_letter(spanish_letter(letter));
         }
-        game.participants[0].rack = rack;
+        game.participants_mut()[0].rack = rack;
     }
 
     let move_response = send_json_auth(
@@ -2526,7 +2526,7 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
                     move_number: i64,
                     move_type: &str,
                     description: &str| {
-            game.participants[seat as usize].resigned = true;
+            game.participants_mut()[seat as usize].resigned = true;
             game.moves.push(MoveRecord {
                 move_number,
                 seat_number: seat,
@@ -2554,8 +2554,8 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
             "timeout",
             "D6 was retired for exceeding the move time limit",
         );
-        game.participants[4].score = 100;
-        game.participants[5].score = 200;
+        game.participants_mut()[4].score = 100;
+        game.participants_mut()[5].score = 200;
         game.status = api::GameStatus::Finished;
         game.winner_seat = Some(5);
         persistence::save_game(&state.db, &game)
@@ -2628,9 +2628,12 @@ async fn compute_winner_seat_ignores_a_resigned_seats_frozen_score() {
             .lock_game(&started.game.id)
             .await
             .expect("game should exist");
-        game.apply_resign(0)
-            .expect("Alice should be able to resign on her own turn");
-        game.participants[0].score = 500;
+        game.apply(
+            GameCommand::player(GameMessage::Resign { seat: 0 }),
+            now_unix_seconds(),
+        )
+        .expect("Alice should be able to resign on her own turn");
+        game.participants_mut()[0].score = 500;
     }
 
     // Bob and Carol pass repeatedly to hit the scoreless-turn limit
@@ -2718,7 +2721,7 @@ async fn exchange_action_refills_rack_and_advances_turn() {
             .lock_game(&started.game.id)
             .await
             .expect("game should exist");
-        game.participants[0].rack = rack_with_letters(&['A', 'T']);
+        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
     }
 
     let response = send_json_auth(
@@ -3645,7 +3648,11 @@ async fn saves_keep_the_games_real_start_and_end_times_and_the_sweep_uses_the_en
             .lock_game(&started.id)
             .await
             .expect("game should exist");
-        game.admin_force_finish().expect("force finish");
+        game.apply(
+            GameCommand::System(SystemMessage::AdminForceEnd),
+            now_unix_seconds(),
+        )
+        .expect("force finish");
         game.ended_at = Some(long_ago);
         persistence::save_game(&state.db, &game)
             .await
@@ -4445,7 +4452,7 @@ async fn passing_out_a_game_ties_and_leaves_first_time_ratings_at_1500() {
             .lock_game(&started.game.id)
             .await
             .expect("game should exist");
-        for participant in &mut game.participants {
+        for participant in game.participants_mut() {
             participant.rack = Rack::default();
         }
     }
@@ -4508,7 +4515,7 @@ async fn voluntary_resignation_moves_rating_via_forfeit_ranking_even_when_ahead_
             .lock_game(&started.game.id)
             .await
             .expect("game should exist");
-        game.participants[0].score = 300;
+        game.participants_mut()[0].score = 300;
     }
 
     let response = send_json_auth(
@@ -7665,7 +7672,7 @@ async fn an_aborted_game_reloads_from_its_snapshot() {
         .expect("load ok")
         .expect("aborted game still loads");
     assert_eq!(reloaded.status, api::GameStatus::Aborted);
-    assert!(reloaded.participants.iter().all(|p| p.resigned));
+    assert!(reloaded.participants().iter().all(|p| p.resigned));
 }
 
 #[tokio::test]

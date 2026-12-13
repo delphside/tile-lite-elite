@@ -982,7 +982,7 @@ async fn a_game_in_play_ends_itself_when_the_clock_runs_out() {
         .lock_game(&playing.game.id)
         .await
         .expect("loaded")
-        .bag
+        .bag()
         .len();
 
     run_the_clock_out(&state, &playing.game.id).await;
@@ -994,11 +994,11 @@ async fn a_game_in_play_ends_itself_when_the_clock_runs_out() {
             .await
             .expect("still loaded");
         assert!(
-            game.participants[0].resigned,
+            game.participants()[0].resigned,
             "the seat that ran out of time should be retired"
         );
         assert!(
-            game.bag.len() > bag_before,
+            game.bag().len() > bag_before,
             "and the tiles it held should be back in the bag"
         );
         assert_eq!(
@@ -1037,7 +1037,7 @@ async fn a_timed_out_seat_leaves_the_others_playing() {
             .await
             .expect("still loaded");
         assert!(
-            game.participants[0].resigned,
+            game.participants()[0].resigned,
             "the seat on turn should be retired"
         );
         assert_eq!(

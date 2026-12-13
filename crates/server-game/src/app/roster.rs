@@ -238,7 +238,7 @@ pub(crate) async fn withdraw_from_seat(
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
         let holds_seat = game
-            .participants
+            .participants()
             .get(seat_number as usize)
             .is_some_and(|p| p.player_id.as_deref() == Some(caller_player_id.as_str()));
         if !holds_seat {
@@ -309,7 +309,14 @@ pub(crate) async fn force_resign_seat(
             ));
         }
 
-        game.force_resign(seat_number).map_err(ApiProblem::from)?;
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(caller_player_id.clone())),
+                GameMessage::ForceResign { seat: seat_number },
+            ),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
         let dto = game.to_dto();
         persistence::save_game(&state.db, &game)
             .await
@@ -371,7 +378,11 @@ pub(crate) async fn abort_game(
             ));
         }
 
-        game.abort().map_err(ApiProblem::from)?;
+        game.apply(
+            GameCommand::sent_by(Some(PlayerId(caller_player_id.clone())), GameMessage::Abort),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
         let dto = game.to_dto();
         persistence::save_game(&state.db, &game)
             .await

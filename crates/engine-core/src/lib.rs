@@ -163,7 +163,7 @@ impl GreedyEngine {
                 // as a deliberate declaration, not a limitation.
                 // Retired editions are included deliberately: the server
                 // refuses to run an engine whose metadata omits a game's
-                // variant (`game_state::maybe_run_engine_turn`), so dropping
+                // variant (`GameSession::engine_job`), so dropping
                 // a withdrawn edition from this list would strand any bot
                 // still seated in a game created under it.
                 supported_variants: VariantRules::EDITION_NAMES

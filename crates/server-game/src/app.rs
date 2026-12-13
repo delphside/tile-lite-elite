@@ -26,12 +26,13 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::game_state::{
-    EngineRegistry, GameSession, ParticipantState, ViewerAccess, attach_invitation_status,
-    move_candidate_from_dto, now_unix_seconds, redact_game_state, resolve_viewer_access,
-    tile_from_dto,
+    ApplyError, EngineRegistry, GameCommand, GameSession, ParticipantState, Refusal, SystemMessage,
+    ViewerAccess, attach_invitation_status, move_candidate_from_dto, now_unix_seconds,
+    redact_game_state, resolve_viewer_access, search_engine, tile_from_dto,
 };
 use crate::persistence;
 use crate::stats;
+use game_wire::{GameMessage, PlayerId};
 use rules_shared::format_move_error;
 
 // Handler modules split out of what was once one ~8.6k-line file. Each

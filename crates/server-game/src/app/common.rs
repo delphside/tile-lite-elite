@@ -12,7 +12,7 @@ pub(crate) fn caller_may_manage_game(game: &GameSession, caller_player_id: Optio
         Some(creator_id) => caller_player_id == Some(creator_id),
         None => {
             let claimed_owners: Vec<&str> = game
-                .participants
+                .participants()
                 .iter()
                 .filter_map(|participant| participant.player_id.as_deref())
                 .collect();

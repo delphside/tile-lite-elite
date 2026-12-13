@@ -3,7 +3,9 @@
 //! Rules: #71's design, *How the engine uses the blocking pool*: every search
 //! takes a permit before it starts; the permit moves into the blocking thread
 //! and is released only when the engine returns, not when the time runs out;
-//! `ENGINE_TURN_TIMEOUT` starts once the permit is held.
+//! `ENGINE_TURN_TIMEOUT` starts once the permit is held; and no game's lock is
+//! held while a search waits for its permit or runs (71-03, *How the version
+//! uses Tokio*).
 //!
 //! The tests seat a probe engine, which records how many searches are inside
 //! it at once and can be held until the test lets it go.
@@ -102,16 +104,16 @@ async fn game_with_probe_on_turn(state: &AppState, creator: &str) -> String {
     let mut game = state.lock_game(&created.id).await.expect("the game exists");
     game.status = GameStatus::Active;
     game.current_seat = 1;
-    game.participants[1].engine_id = Some("probe".to_string());
+    game.participants_mut()[1].engine_id = Some("probe".to_string());
     created.id
 }
 
-/// One search, as `run_engine_turns` makes it: the game's lock held across it.
+/// One search, as `run_engine_turns` makes it: no game's lock held across it.
 async fn search(state: &AppState, game_id: &str, timeout: Duration) -> bool {
-    let mut game = state.lock_game(game_id).await.expect("the game exists");
-    game.maybe_run_engine_turn(&state.engines, &state.engine_limit, timeout)
+    run_engine_turn(state, game_id, timeout)
         .await
         .expect("the turn should be taken")
+        .is_some()
 }
 
 #[tokio::test]
@@ -186,4 +188,120 @@ async fn a_search_that_timed_out_keeps_its_permit_until_the_engine_returns() {
     })
     .await
     .expect("the permit should come back when the engine returns");
+}
+
+/// R6-1. A game queued for a permit, and one whose engine is searching, hold
+/// no lock: reads of either, a listing over every game and the overdue-turn
+/// sweep all finish while the only permit is taken.
+#[tokio::test]
+async fn a_game_queued_for_a_permit_blocks_no_reader_listing_or_sweep() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1).await;
+    let a = game_with_probe_on_turn(&state, "Kit").await;
+    let b = game_with_probe_on_turn(&state, "Lena").await;
+
+    // A's engine takes the permit and does not return; B queues behind it.
+    let searching = tokio::spawn({
+        let (state, a) = (state.clone(), a.clone());
+        async move { search(&state, &a, FINISHES).await }
+    });
+    tokio::time::timeout(FINISHES, async {
+        while probe.inside.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("A's engine should be searching");
+    let queued = tokio::spawn({
+        let (state, b) = (state.clone(), b.clone());
+        async move { search(&state, &b, FINISHES).await }
+    });
+    tokio::time::sleep(STILL_WAITING).await;
+    assert!(!queued.is_finished(), "B waits for the permit");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(
+            state.read_game(&b).await.is_some(),
+            "B can be read while it queues"
+        );
+        assert!(
+            state.read_game(&a).await.is_some(),
+            "A can be read while its engine searches"
+        );
+        let mut seen = 0;
+        for handle in state.game_handles().await {
+            if read_handle(handle).await.is_some() {
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2, "a listing reaches every game");
+        expire_overdue_turns(&state).await;
+        assert!(
+            state.lock_game(&b).await.is_some(),
+            "B can be locked to write"
+        );
+    })
+    .await
+    .expect("nothing may wait on a game that is searching or queued");
+
+    probe.held.store(false, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(FINISHES, searching)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(
+        tokio::time::timeout(FINISHES, queued)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+}
+
+/// R6-2. A search's time starts when it holds the permit, not when it joins
+/// the queue: one that queued for longer than its whole budget still gets the
+/// engine's own answer, and is not auto-passed.
+#[tokio::test]
+async fn the_time_limit_starts_only_once_the_permit_is_held() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1).await;
+    let one = game_with_probe_on_turn(&state, "Mona").await;
+    let two = game_with_probe_on_turn(&state, "Nils").await;
+
+    // One's search overruns and keeps the permit while its engine is held.
+    assert!(search(&state, &one, Duration::from_millis(100)).await);
+
+    let budget = Duration::from_millis(150);
+    let queued = tokio::spawn({
+        let (state, two) = (state.clone(), two.clone());
+        async move { search(&state, &two, budget).await }
+    });
+    tokio::time::sleep(budget * 3).await;
+    assert!(
+        !queued.is_finished(),
+        "two is still queued, past its budget"
+    );
+
+    probe.held.store(false, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(FINISHES, queued)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
+    let game = state.read_game(&two).await.expect("the game exists");
+    let elapsed_us = game
+        .moves
+        .last()
+        .and_then(|record| record.elapsed_us)
+        .expect("the pass recorded how long the search took");
+    assert!(
+        elapsed_us < budget.as_micros() as u64,
+        "the engine answered inside its budget ({elapsed_us} us), so it was not auto-passed \
+         for the time spent queued"
+    );
 }

@@ -4785,6 +4785,7 @@ dependencies = [
  "argon2",
  "axum",
  "engine-core",
+ "game-wire",
  "libc",
  "rand 0.8.5",
  "reqwest",

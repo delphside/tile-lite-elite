@@ -57,11 +57,11 @@ pub(crate) async fn list_games(
         };
 
         let is_participant = game
-            .participants
+            .participants()
             .iter()
             .any(|p| p.player_id.as_deref() == Some(caller_player_id.as_str()));
         if is_participant {
-            let removed_by_caller = game.participants.iter().any(|p| {
+            let removed_by_caller = game.participants().iter().any(|p| {
                 p.player_id.as_deref() == Some(caller_player_id.as_str()) && p.removed_by_player
             });
             if removed_by_caller {
@@ -69,7 +69,7 @@ pub(crate) async fn list_games(
             }
             let relationship = if game.status == api::GameStatus::Active
                 && game
-                    .participants
+                    .participants()
                     .get(game.current_seat as usize)
                     .and_then(|p| p.player_id.as_deref())
                     == Some(caller_player_id.as_str())
@@ -299,8 +299,11 @@ pub(crate) async fn create_game(
     // Only fetched if there's at least one named or email invitee to notify
     // — the common case (no invitees, or open-only invitations) shouldn't
     // pay for a lookup nothing will use.
-    let has_notifiable_invitee =
-        !named_invitees.is_empty() || game.participants.iter().any(|p| p.invited_email.is_some());
+    let has_notifiable_invitee = !named_invitees.is_empty()
+        || game
+            .participants()
+            .iter()
+            .any(|p| p.invited_email.is_some());
     let creator_display_name = if has_notifiable_invitee {
         persistence::get_player_by_id(&state.db, &creator_player_id)
             .await
@@ -314,7 +317,7 @@ pub(crate) async fn create_game(
     // named, email, or open. Named and email invitations have a specific
     // address to notify — matches invite_player_to_game's identical
     // reasoning for the same cases.
-    for participant in &game.participants {
+    for participant in game.participants() {
         if participant.kind != api::SeatKind::Human || participant.player_id.is_some() {
             continue;
         }
@@ -361,7 +364,7 @@ pub(crate) async fn create_game(
     tracing::info!(
         game_id = %game.id,
         creator_player_id = %creator_player_id,
-        seats = game.participants.len(),
+        seats = game.participants().len(),
         move_time_limit_seconds,
         "game created"
     );
@@ -444,7 +447,7 @@ pub(crate) async fn start_game(
         // Checked again here, not only at creation: seats can be removed
         // afterwards, and a roster taken down to one would otherwise reach
         // the board and end on its first turn.
-        if game.participants.len() < MINIMUM_SEATS {
+        if game.participants().len() < MINIMUM_SEATS {
             return Err(ApiProblem::new(
                 Reason::TooFewSeats,
                 "A game needs at least two seats",
@@ -455,7 +458,7 @@ pub(crate) async fn start_game(
         // invitation) before play can start — an unclaimed human seat means
         // an invitation is still outstanding, not "open to anyone".
         if game
-            .participants
+            .participants()
             .iter()
             .any(|p| p.kind == api::SeatKind::Human && p.player_id.is_none())
         {
@@ -465,7 +468,13 @@ pub(crate) async fn start_game(
             ));
         }
 
-        game.start();
+        // A game that has started already is answered with the game as it
+        // stands, as it always has been: `apply` refuses a second start and
+        // there is nothing to undo.
+        match game.apply(GameCommand::player(GameMessage::Start), now_unix_seconds()) {
+            Ok(_) | Err(ApplyError::GameNotWaiting) => {}
+            Err(error) => return Err(ApiProblem::from(Refusal::from(error))),
+        }
     }
 
     // Deliberately released before this — see `run_engine_turns`'s own doc
@@ -548,7 +557,7 @@ fn require_own_seat(
 ) -> Result<(), ApiProblem> {
     let caller_player_id =
         caller_player_id.ok_or_else(|| no_session(headers, "Sign in to play this game"))?;
-    let holds_seat = game.participants.iter().any(|participant| {
+    let holds_seat = game.participants().iter().any(|participant| {
         participant.seat_number == seat_number
             && participant.kind == api::SeatKind::Human
             && participant.player_id.as_deref() == Some(caller_player_id)
@@ -590,29 +599,29 @@ pub(crate) async fn submit_action(
         // but the rules cannot index with is refused here rather than reaching
         // the engine while the game's lock is held.
         let action_alphabet = game.rules.alphabet.clone();
-        match request.action {
-            PlayerActionDto::Place { candidate } => {
-                let candidate =
-                    move_candidate_from_dto(candidate, &game.rules).map_err(ApiProblem::from)?;
-                game.apply_place_move(request.seat_number, candidate)
-                    .map_err(ApiProblem::from)?
-            }
-            PlayerActionDto::Pass => game
-                .apply_pass(request.seat_number)
-                .map_err(ApiProblem::from)?,
-            PlayerActionDto::Exchange { tiles } => {
-                let tiles = tiles
+        let seat = request.seat_number;
+        let message = match request.action {
+            PlayerActionDto::Place { candidate } => GameMessage::Place {
+                seat,
+                candidate: move_candidate_from_dto(candidate, &game.rules)
+                    .map_err(ApiProblem::from)?,
+            },
+            PlayerActionDto::Pass => GameMessage::Pass { seat },
+            PlayerActionDto::Exchange { tiles } => GameMessage::Exchange {
+                seat,
+                tiles: tiles
                     .into_iter()
                     .map(|tile| tile_from_dto(tile, &action_alphabet))
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(ApiProblem::from)?;
-                game.apply_exchange(request.seat_number, tiles)
-                    .map_err(ApiProblem::from)?
-            }
-            PlayerActionDto::Resign => game
-                .apply_resign(request.seat_number)
-                .map_err(ApiProblem::from)?,
-        }
+                    .map_err(ApiProblem::from)?,
+            },
+            PlayerActionDto::Resign => GameMessage::Resign { seat },
+        };
+        game.apply(
+            GameCommand::sent_by(caller_player_id.clone().map(PlayerId), message),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
     }
 
     // Deliberately released before this — see `run_engine_turns`'s own doc
@@ -682,20 +691,14 @@ pub(crate) async fn post_chat_message(
             .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-        let display_name = game
-            .participants
-            .iter()
-            .find(|participant| participant.player_id.as_deref() == Some(caller_player_id.as_str()))
-            .map(|participant| participant.display_name.clone())
-            .ok_or_else(|| {
-                ApiProblem::new(
-                    Reason::NotSeated,
-                    "Only seated players can chat in this game",
-                )
-            })?;
-
-        game.post_chat_message(&caller_player_id, &display_name, request.body)
-            .map_err(ApiProblem::from)?;
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(caller_player_id.clone())),
+                GameMessage::ChatPosted { body: request.body },
+            ),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
 
         let dto = game.to_dto();
         persistence::save_game(&state.db, &game)
@@ -791,7 +794,7 @@ pub(crate) async fn preview_move(
     }
 
     let rack = game
-        .participants
+        .participants()
         .get(request.seat_number as usize)
         .map(|p| p.rack)
         .unwrap_or_default();
@@ -804,7 +807,7 @@ pub(crate) async fn preview_move(
             .expect("game rules should reference a known dictionary"),
     };
 
-    let response = match engine.validate_game_move(&game.state, Some(&rack), &candidate) {
+    let response = match engine.validate_game_move(game.state(), Some(&rack), &candidate) {
         Ok(validated) => api::PreviewMoveResponse {
             is_legal: true,
             headline: format!(
@@ -843,7 +846,7 @@ pub(crate) async fn preview_move(
 pub(crate) const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Safety ceiling on engine turns run per trigger (a `/start` or `/actions`
-/// call). This isn't meant to be hit in practice: `maybe_run_engine_turn`
+/// call). This isn't meant to be hit in practice: `run_engine_turn`
 /// already stops as soon as the current seat isn't an engine, and a real
 /// game is bounded by its tile bag (well under 200 turns even worst-case).
 /// It exists only to keep a future buggy engine from hanging a request
@@ -899,28 +902,68 @@ pub(crate) struct EngineTurnsOutcome {
     pub(crate) announced: bool,
 }
 
+/// One engine turn, if an engine is on turn: the new state and whether the
+/// game has finished, or `None` where nothing was played (no engine on turn,
+/// the game gone, or the position moved on while the engine searched).
+///
+/// **The order is the permit, then the map, then the game, and no game's lock
+/// is held while the search waits or runs** (71-03, *How the version uses
+/// Tokio*; 71-06). The turn is read under a read guard that is dropped; the
+/// permit of `engine_limit` is awaited with nothing held, so a game queued for
+/// it blocks nobody's reads, listings or sweeps; the search runs on the
+/// blocking pool from a copy of the position; and only then is the game
+/// locked for writing, the engine's seat and turn checked again, and the
+/// choice applied through `apply`. A choice for a position that moved on is
+/// dropped, and its permit was released when the search returned.
+pub(crate) async fn run_engine_turn(
+    state: &AppState,
+    game_id: &str,
+    engine_timeout: Duration,
+) -> Result<Option<(api::GameStateDto, bool)>, ApiProblem> {
+    let job = {
+        let Some(game) = state.read_game(game_id).await else {
+            // Game vanished from under us (e.g. deleted concurrently).
+            return Ok(None);
+        };
+        match game.engine_job(&state.engines).map_err(ApiProblem::from)? {
+            Some(job) => job,
+            None => return Ok(None),
+        }
+    };
+    let permit = state
+        .engine_limit
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            ApiProblem::from(Refusal::defect(
+                Reason::EngineFailed,
+                "the engine limit has been closed",
+            ))
+        })?;
+    let outcome = search_engine(&job, permit, engine_timeout)
+        .await
+        .map_err(ApiProblem::from)?;
+
+    let Some(mut game) = state.lock_game(game_id).await else {
+        return Ok(None);
+    };
+    if game.engine_on_turn() != Some((job.seat, job.turn)) {
+        return Ok(None);
+    }
+    game.apply_engine_outcome(&job, outcome)
+        .map_err(ApiProblem::from)?;
+    let finished = game.status == api::GameStatus::Finished;
+    Ok(Some((game.to_dto(), finished)))
+}
+
 pub(crate) async fn run_engine_turns(
     state: &AppState,
     game_id: &str,
 ) -> Result<EngineTurnsOutcome, ApiProblem> {
     let mut announced = false;
     for _ in 0..MAX_ENGINE_TURNS_PER_TRIGGER {
-        let outcome = {
-            let Some(mut game) = state.lock_game(game_id).await else {
-                // Game vanished from under us (e.g. deleted concurrently) —
-                // nothing left to advance.
-                return Ok(EngineTurnsOutcome { announced });
-            };
-            let advanced = game
-                .maybe_run_engine_turn(&state.engines, &state.engine_limit, ENGINE_TURN_TIMEOUT)
-                .await
-                .map_err(ApiProblem::from)?;
-            advanced.then(|| {
-                let dto = game.to_dto();
-                let finished = game.status == api::GameStatus::Finished;
-                (dto, finished)
-            })
-        };
+        let outcome = run_engine_turn(state, game_id, ENGINE_TURN_TIMEOUT).await?;
         let Some((mut dto, finished)) = outcome else {
             break;
         };

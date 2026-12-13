@@ -101,7 +101,7 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
 
     if session.status != api::GameStatus::Finished {
         return session
-            .participants
+            .participants()
             .iter()
             .map(|p| ParticipantOutcome {
                 seat_number: p.seat_number,
@@ -117,14 +117,14 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
     // just one — win/loss/tie is decided purely among the seats that were
     // still active when the game ended.
     let max_score = session
-        .participants
+        .participants()
         .iter()
         .filter(|p| !p.resigned)
         .map(|p| p.score)
         .max();
 
     session
-        .participants
+        .participants()
         .iter()
         .map(|p| {
             let outcome = if p.resigned {
@@ -141,7 +141,7 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
                 match max_score {
                     Some(max) if p.score == max => {
                         let sharers = session
-                            .participants
+                            .participants()
                             .iter()
                             .filter(|q| !q.resigned && q.score == max)
                             .count();
@@ -175,7 +175,7 @@ const RATING_FLOOR: f64 = 100.0;
 ///
 /// - Skips entirely (no writes, no `games_rated` change) when the game's
 ///   terminal move was an admin force-end — the one ending with no
-///   per-seat signal at all (see `GameSession::admin_force_finish`), so
+///   per-seat signal at all (see `SystemMessage::AdminForceEnd`), so
 ///   there's nothing to attribute a rating change to.
 /// - A seat whose own exit was a force-resignation or a timeout is left
 ///   out of ranking entirely — not "last", simply not rated by this game
@@ -224,7 +224,7 @@ pub async fn settle_ratings(
     // `player_id` nor an `engine_id`, is skipped entirely: not ranked, not
     // in the pairwise comparison at all.
     let mut seats: Vec<(&'static str, String, (u8, i64))> = Vec::new();
-    for p in &session.participants {
+    for p in session.participants() {
         let subject = match (&p.player_id, &p.engine_id) {
             (Some(id), None) => ("player", id.clone()),
             (None, Some(id)) => ("engine", id.clone()),

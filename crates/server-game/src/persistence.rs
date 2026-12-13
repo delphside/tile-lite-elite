@@ -7,7 +7,8 @@ use sqlx::{
 use std::str::FromStr;
 
 use crate::game_state::{
-    ChatMessageRecord, GameSession, MoveRecord, ParticipantState, board_from_dto, now_unix_seconds,
+    ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, ParticipantState, board_from_dto,
+    now_unix_seconds,
 };
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
 
@@ -241,7 +242,7 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
         language: session.language.clone(),
         board_layout: session.board_layout.clone(),
         rules: PersistedVariantRules::from(&session.rules),
-        turn_number: session.turn_number,
+        turn_number: session.turn(),
         current_seat: session.current_seat,
         winner_seat: session.winner_seat,
         final_bonus_seat: session.final_bonus_seat,
@@ -250,8 +251,8 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
         removed_by_creator: session.removed_by_creator,
         random_seed: session.random_seed,
         board: session.to_dto().board,
-        bag: session.bag.clone(),
-        participants: session.participants.clone(),
+        bag: session.bag().to_vec(),
+        participants: session.participants().to_vec(),
         moves: session.moves.clone(),
         messages: session.messages.clone(),
         consecutive_scoreless_turns: session.consecutive_scoreless_turns,
@@ -259,7 +260,7 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
         turn_started_at: session.turn_started_at,
         started_at: session.started_at,
         ended_at: session.ended_at,
-        version: session.version,
+        version: session.version(),
     })
     .expect("game session should serialize");
 
@@ -292,7 +293,7 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
     .bind(&session.variant)
     .bind(&session.language)
     .bind(&session.board_layout)
-    .bind(session.turn_number)
+    .bind(session.turn())
     .bind(session.current_seat as i64)
     .bind(session.winner_seat.map(i64::from))
     .bind(session.random_seed as i64)
@@ -311,7 +312,7 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
     // values (harmless on a re-save, e.g. `remove_for_player`). `None`
     // outcome/0 bingo_count for a game still in progress.
     let outcomes = crate::stats::compute_participant_outcomes(session);
-    for participant in &session.participants {
+    for participant in session.participants() {
         let outcome = outcomes
             .iter()
             .find(|o| o.seat_number == participant.seat_number)
@@ -417,13 +418,13 @@ pub async fn load_game(pool: &Pool<Sqlite>, id: &str) -> Result<Option<GameSessi
         let dictionary = rules_shared::dictionary_by_name(&rules.language)
             .expect("persisted rules should reference a known dictionary");
         let state = GameState::from_board(board, &rules, dictionary);
-        GameSession {
+        GameSession::from_snapshot(GameSnapshot {
             id: persisted.id,
             status: persisted.status,
             variant: persisted.variant,
             language: persisted.language,
             board_layout: persisted.board_layout,
-            turn_number: persisted.turn_number,
+            turn: persisted.turn_number,
             current_seat: persisted.current_seat,
             winner_seat: persisted.winner_seat,
             final_bonus_seat: persisted.final_bonus_seat,
@@ -443,8 +444,7 @@ pub async fn load_game(pool: &Pool<Sqlite>, id: &str) -> Result<Option<GameSessi
             started_at: persisted.started_at,
             ended_at: persisted.ended_at,
             version: persisted.version,
-            deleted: false,
-        }
+        })
     }))
 }
 

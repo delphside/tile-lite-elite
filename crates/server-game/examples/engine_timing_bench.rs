@@ -1,7 +1,8 @@
 //! Dev-only benchmark: how long `GreedyEngine::choose_action` actually
 //! takes per move, measured across real games (not synthetic positions) —
 //! plays engine-vs-engine games start to finish via the exact same
-//! `GameSession::maybe_run_engine_turn` production Bot Showdown games use,
+//! `GameSession::play_engine_turn`, which makes the search production Bot
+//! Showdown games use (`engine_job`, `search_engine`, `apply_engine_outcome`),
 //! timing each call. Never built or run as part of the shipped
 //! server/image (examples aren't part of the release binary) — this is a
 //! `cargo run --example` tool only.
@@ -24,16 +25,17 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use api::{GameStatus, SeatKind};
+use game_wire::GameMessage;
 use rules_shared::MoveGenerator as _;
 use rules_shared::{Rack, VariantRules};
-use server_game::game_state::{EngineRegistry, GameSession, ParticipantState};
+use server_game::game_state::{EngineRegistry, GameCommand, GameSession, ParticipantState};
 
 const RESULTS_CSV_HEADER: &str = "timestamp_unix_seconds,git_commit,host,edition,num_games,games_completed,samples,min_ms,q1_ms,median_ms,mean_ms,q3_ms,p95_ms,p99_ms,max_ms,first_move_median_ms,first_move_mean_ms,first_move_max_ms,cpu_median_ms,cpu_mean_ms,cpu_p99_ms,run_wall_s,steal_ms,steal_pct_of_capacity,cpu_model,cores,slow_moves,slow_cpu_starved\n";
 
 /// CPU time consumed by this process so far, in milliseconds.
 ///
 /// `CLOCK_PROCESS_CPUTIME_ID`, not `CLOCK_THREAD_CPUTIME_ID`, and the
-/// difference is the whole measurement: `maybe_run_engine_turn` hands the
+/// difference is the whole measurement: `play_engine_turn` hands the
 /// search to `tokio::task::spawn_blocking`, so it runs on a *different*
 /// thread. Reading the calling thread's clock would report a move as costing
 /// no CPU at all. Nothing else in the process is doing work while a move is
@@ -326,12 +328,19 @@ async fn main() {
             rules,
             72 * 60 * 60,
         );
-        game.start();
+        game.apply(
+            GameCommand::player(GameMessage::Start),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_secs() as i64,
+        )
+        .expect("a new game starts");
 
         for turn in 0..MAX_TURNS_PER_GAME {
             let seat = game.current_seat as usize;
             let (blanks, rack_tiles) = game
-                .participants
+                .participants()
                 .get(seat)
                 .map(|p| (p.rack.blanks, p.rack.count()))
                 .unwrap_or((0, 0));
@@ -352,13 +361,13 @@ async fn main() {
                     dictionary: rules_shared::dictionary_by_name(&game.rules.language)
                         .expect("known dictionary"),
                 };
-                let r = game.participants[seat].rack;
-                re.enumerate_legal_moves(&game.state, &r).count()
+                let r = game.participants()[seat].rack;
+                re.enumerate_legal_moves(game.state(), &r).count()
             };
             let cpu_before = process_cpu_ms();
             let before = Instant::now();
             let advanced = game
-                .maybe_run_engine_turn(&engines, &engine_limit, ENGINE_TURN_TIMEOUT)
+                .play_engine_turn(&engines, &engine_limit, ENGINE_TURN_TIMEOUT)
                 .await
                 .expect("engine turn should not error in a clean engine-vs-engine game");
             let elapsed_ms = before.elapsed().as_secs_f64() * 1000.0;

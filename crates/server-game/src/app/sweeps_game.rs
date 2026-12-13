@@ -27,7 +27,7 @@ use super::*;
 /// before.
 pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
     // Named `retired` rather than `finished` because retiring a seat is not
-    // the same as ending the game: `apply_move_timeout` returns true whenever
+    // the same as ending the game: a `TimeOut` that `apply` accepts retires a seat whenever
     // it takes a seat, and `handle_seat_exit` only finishes the game once at
     // most one seat is still playing. With three or more, the others play on.
     let mut retired = Vec::new();
@@ -47,7 +47,14 @@ pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
         // process, so this is what tells a reader which game a panic
         // interrupted rather than only which one last succeeded.
         tracing::debug!(game_id = %game.id, "examining for overdue-turn retirement");
-        if game.apply_move_timeout() {
+        let seat = game.current_seat;
+        if game
+            .apply(
+                GameCommand::System(SystemMessage::TimeOut { seat }),
+                now_unix_seconds(),
+            )
+            .is_ok()
+        {
             tracing::info!(game_id = %game.id, seat = game.current_seat, "seat auto-retired for exceeding the move time limit");
             if let Err(error) = persistence::save_game(&state.db, &game).await {
                 tracing::error!(game_id = %game.id, %error, "failed to persist timeout retirement");
@@ -138,8 +145,8 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
             continue;
         }
         let seat = game.current_seat;
-        let turn_number = game.turn_number;
-        let Some(participant) = game.participants.get_mut(seat as usize) else {
+        let turn_number = game.turn();
+        let Some(participant) = game.participants().get(seat as usize) else {
             continue;
         };
         if participant.kind != api::SeatKind::Human
@@ -150,8 +157,18 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
         let Some(player_id) = participant.player_id.clone() else {
             continue;
         };
-        participant.reminder_sent_turn = Some(turn_number);
         let display_name = participant.display_name.clone();
+        // Recorded in the game so it is not sent twice; moves no version, as
+        // no client is shown anything.
+        if game
+            .apply(
+                GameCommand::System(SystemMessage::ReminderSent { seat }),
+                now_unix_seconds(),
+            )
+            .is_err()
+        {
+            continue;
+        }
 
         if let Err(error) = persistence::save_game(&state.db, &game).await {
             tracing::error!(game_id = %game.id, %error, "failed to persist move-time reminder flag");
@@ -222,7 +239,7 @@ pub(crate) fn format_duration_days_hours(total_seconds: u64) -> String {
 /// Every `GET /games/{id}` and every move comes through here, so it looks
 /// under a read guard first and takes the write guard only for a game whose
 /// turn is overdue. The guard is dropped and the game locked again, which
-/// finds `deleted` anew, and `apply_move_timeout` checks the clock again.
+/// finds `deleted` anew, and `apply` checks the clock again.
 pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
     match state.read_game(game_id).await {
         Some(game) if game.seconds_remaining_on_turn() == Some(0) => {}
@@ -232,7 +249,14 @@ pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
         let Some(mut game) = state.lock_game(game_id).await else {
             return;
         };
-        if !game.apply_move_timeout() {
+        let seat = game.current_seat;
+        if game
+            .apply(
+                GameCommand::System(SystemMessage::TimeOut { seat }),
+                now_unix_seconds(),
+            )
+            .is_err()
+        {
             return;
         }
         tracing::info!(

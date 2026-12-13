@@ -18,9 +18,9 @@
 //! and reports that as where it breaks.
 //!
 //! **Why passing, not playing, generates engine-bounded load.**
-//! `GameSession::apply_pass` has one precondition — it must be the caller's
+//! `GameSession::apply` of a pass has one precondition — it must be the caller's
 //! turn — and no move-legality check, so a harness that never thinks still
-//! triggers a real `maybe_run_engine_turn` on every response. This is
+//! triggers a real `play_engine_turn` on every response. This is
 //! deliberately not #10's bot client, which plays intelligently and is
 //! blocked on #9's DTO-conversion move; this package does not need that.
 //!
