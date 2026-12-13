@@ -55,7 +55,7 @@ impl GameSession {
                 SeatKind::Human,
                 None,
             ),
-            // The bot's account is `lookup.player` from step 12; until then the
+            // The bot's account is `lookup.player` once bots have accounts; until then the
             // engine is named by `lookup.engine_id` and the seat holds no one.
             NewSeat::Bot { .. } => Seat::claimed(
                 lookup.player,

@@ -10,6 +10,52 @@ fn seat_id_of(game: &GameSession, number: u8) -> SeatId {
         .map_or(SeatId(u32::MAX), |seat| seat.id)
 }
 
+/// The row of a seat the creator spent: its pending invitation is cancelled.
+/// The withdrawal is saved by now, so a failure is logged and the change
+/// stands.
+pub(crate) async fn cancel_pending_invitation_of_saved_withdrawal(
+    state: &AppState,
+    game_id: &str,
+    seat: SeatId,
+) {
+    let cancelled = async {
+        if let Some(pending) =
+            persistence::get_pending_invitation_for_seat(&state.db, game_id, seat).await?
+        {
+            persistence::update_invitation_status(&state.db, &pending.id, "cancelled").await?;
+        }
+        Ok::<(), sqlx::Error>(())
+    };
+    if let Err(error) = cancelled.await {
+        tracing::error!(game_id, %error, "an invitation's record could not be updated after its change was saved");
+    }
+}
+
+/// The row of a seat its own player gave back: the accepted invitation reads
+/// `rejected`, as a declined seat's does (a deliberate blur between "never said
+/// yes" and "said yes, then withdrew"). Logged and carried on, as
+/// [`cancel_pending_invitation_of_saved_withdrawal`] is.
+pub(crate) async fn reject_accepted_invitation_of_saved_withdrawal(
+    state: &AppState,
+    game_id: &str,
+    seat: SeatId,
+) {
+    let rejected = async {
+        let invitations = persistence::get_invitations_for_game(&state.db, game_id).await?;
+        if let Some(accepted) = invitations
+            .iter()
+            .filter(|invitation| invitation.seat_id == seat && invitation.status == "accepted")
+            .max_by(|a, b| a.created_at.cmp(&b.created_at))
+        {
+            persistence::update_invitation_status(&state.db, &accepted.id, "rejected").await?;
+        }
+        Ok::<(), sqlx::Error>(())
+    };
+    if let Err(error) = rejected.await {
+        tracing::error!(game_id, %error, "an invitation's record could not be updated after its change was saved");
+    }
+}
+
 /// Reorders two seats before the game starts, as `SeatsSwapped`. Only the
 /// creator may reorder (`caller_may_manage_game`).
 ///
@@ -163,18 +209,7 @@ pub(crate) async fn add_seat_to_game(
         _ => None,
     };
     if let Some(added) = added {
-        let creator_display_name = persistence::get_player_by_id(&state.db, &caller_player_id)
-            .await
-            .map_err(ApiProblem::from_sqlx)?
-            .map(|player| player.display_name);
-        send_seat_invitation(
-            &state,
-            &game_id,
-            &added,
-            &caller_player_id,
-            creator_display_name.as_deref(),
-        )
-        .await?;
+        send_invitation_of_saved_seat(&state, &game_id, &added, &caller_player_id).await;
     }
 
     tracing::info!(game_id, "seat added");
@@ -213,14 +248,7 @@ pub(crate) async fn remove_seat_from_game(
     })
     .await?;
 
-    if let Some(pending) = persistence::get_pending_invitation_for_seat(&state.db, &game_id, id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-    {
-        persistence::update_invitation_status(&state.db, &pending.id, "cancelled")
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-    }
+    cancel_pending_invitation_of_saved_withdrawal(&state, &game_id, id).await;
 
     tracing::info!(game_id, seat_number, "seat removed");
 
@@ -261,18 +289,7 @@ pub(crate) async fn withdraw_from_seat(
     })
     .await?;
 
-    let invitations = persistence::get_invitations_for_game(&state.db, &game_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    if let Some(accepted) = invitations
-        .iter()
-        .filter(|invitation| invitation.seat_id == id && invitation.status == "accepted")
-        .max_by(|a, b| a.created_at.cmp(&b.created_at))
-    {
-        persistence::update_invitation_status(&state.db, &accepted.id, "rejected")
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-    }
+    reject_accepted_invitation_of_saved_withdrawal(&state, &game_id, id).await;
 
     tracing::info!(game_id, seat_number, player_id = %caller_player_id, "seat withdrawn");
 

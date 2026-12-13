@@ -139,7 +139,8 @@ pub struct MoveRecord {
     #[serde(default)]
     pub positions: Vec<PositionDto>,
     /// How long this move took, in microseconds — a human's turn wall-clock or
-    /// a bot's compute time (see `api::MoveRecordDto.elapsed_us`). `#[serde(default)]`
+    /// a bot's time from the arrival of the view it answered to its submit,
+    /// permit wait included (see `api::MoveRecordDto.elapsed_us`). `#[serde(default)]`
     /// so pre-field snapshots still deserialize.
     #[serde(default)]
     pub elapsed_us: Option<u64>,
@@ -532,6 +533,20 @@ impl GameSession {
         &self.seats
     }
 
+    /// How many seats the start will keep, and how many of them are filled: the
+    /// spent seats drop, and a seat still `Invited` is not yet held. What a
+    /// game shows of itself before it starts (an invitation's page, the list of
+    /// open seats).
+    pub fn seats_filled_and_total(&self) -> (u8, u8) {
+        let staying = self.seats.iter().filter(|seat| !seat.is_spent());
+        let total = staying.clone().count();
+        let filled = staying.filter(|seat| !seat.is_pending()).count();
+        (
+            u8::try_from(filled).unwrap_or(u8::MAX),
+            u8::try_from(total).unwrap_or(u8::MAX),
+        )
+    }
+
     /// The seat with this id, while the game has it.
     pub fn seat(&self, id: game_wire::SeatId) -> Option<&Seat> {
         self.seats.iter().find(|seat| seat.id == id)
@@ -759,7 +774,8 @@ impl GameSession {
     }
 
     /// One seat as the old DTO shows it. The old DTO is a flat record, so a
-    /// seat's state is flattened into it, and it goes at step 10.
+    /// seat's state is flattened into it, and it goes when #268 switches reads to
+    /// the new DTOs.
     ///
     /// - `player_id` is the seat's holder: a seat invited, declined or
     ///   withdrawn shows nobody, as an unclaimed seat always did.
@@ -902,8 +918,9 @@ impl GameSession {
     }
 
     /// Plays a word. `elapsed_us` is the move's measured duration where the
-    /// caller knows it (an engine's compute time); otherwise the human turn's
-    /// wall clock from `turn_started_at`.
+    /// caller knows it (a bot's: from the view it answered to its submit, permit
+    /// wait included); otherwise the human turn's wall clock from
+    /// `turn_started_at`.
     fn place_move(
         &mut self,
         seat_number: u8,

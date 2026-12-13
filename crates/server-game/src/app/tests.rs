@@ -6673,9 +6673,20 @@ async fn invitation_preview_returns_the_inviter_and_status_without_auth() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let preview: api::InvitationPreviewDto = read_json(response).await;
-    assert_eq!(preview.inviting_player_display_name, "Alice");
-    assert_eq!(preview.status, api::InvitationStatus::Pending);
+    let preview: api::game::InvitationPreviewDto = read_json(response).await;
+    // A link nobody has claimed: the seat can be had.
+    match preview {
+        api::game::InvitationPreviewDto::Open {
+            inviter,
+            seats_filled,
+            seats_total,
+            ..
+        } => {
+            assert_eq!(inviter, "Alice");
+            assert_eq!((seats_filled, seats_total), (1, 2));
+        }
+        other => panic!("an unclaimed link is open, not {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -8029,15 +8040,12 @@ async fn a_player_can_resign_on_another_players_turn() {
 
 /// One event per state change, and every event complete.
 ///
-/// Both halves matter together. `run_engine_turns` and its calling handler
-/// each used to broadcast the state after an engine turn, at the *same*
-/// `version` — and since the client applies an update only on a strictly
-/// greater version (`should_apply_update`), the second was always
-/// discarded. That was invisible while the two payloads agreed, and a
-/// silent bug the moment they didn't: the loop sent a bare `to_dto()`, so
-/// the event the client actually kept had `current_rating` unset (opponent
-/// ratings blanked out of the panel after every engine move) and, at the
-/// end of a game, no rating change either.
+/// Both halves matter together. The client applies an update only on a
+/// strictly greater version (`should_apply_update`), so a second event at the
+/// same version is always discarded. That is invisible while the two payloads
+/// agree, and a silent bug the moment they don't: a bare `to_dto()` has no
+/// `current_rating` (opponent ratings blanked out of the panel after every
+/// engine move) and, at the end of a game, no rating change.
 ///
 /// Asserting "no two events share a version" is what stops that class of
 /// bug returning, rather than fixing the fields one at a time as each is
@@ -8648,7 +8656,7 @@ async fn adding_a_seat_keeps_the_engine_id_on_an_engine_seat() {
     );
 }
 
-// --- Invitations through `apply` (#71 WP A step 4b) -----------------------------
+// --- Invitations through `apply` (#268) -----------------------------
 
 /// Alice with an open seat (1) and a seat for Bob (2), and Bob's invitation.
 async fn game_with_an_open_seat_and_a_seat_for_bob(

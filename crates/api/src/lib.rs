@@ -358,7 +358,7 @@ pub struct ParticipantDto {
 #[serde(rename_all = "snake_case")]
 pub enum SeatInvitationStatus {
     /// No longer produced: an invited seat's invitation is sent when the seat
-    /// is added (71-04). Goes with the old DTOs at step 10.
+    /// is added (71-04). Goes with the old DTOs when #268 switches reads to the new ones.
     NotSent,
     /// Invitation sent, awaiting response.
     Pending,
@@ -456,8 +456,9 @@ pub struct MoveRecordDto {
     pub positions: Vec<PositionDto>,
     pub description: String,
     /// How long this move took, in **microseconds** — a human's turn wall-clock
-    /// (seconds resolution, from `turn_started_at`) or a bot's actual compute
-    /// time (excludes the engine broadcast-pacing delay). Microseconds because
+    /// (seconds resolution, from `turn_started_at`) or a bot's time from the
+    /// arrival of the view it answered to its submit, the wait for a search
+    /// permit included. Microseconds because
     /// bot moves are routinely sub-millisecond; i64 still holds a multi-hour
     /// human turn. `None` where it isn't meaningful/wasn't captured
     /// (resign/timeout/abort/admin, or a snapshot predating the field).

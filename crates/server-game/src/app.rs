@@ -25,6 +25,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::game_state::Viewer;
 use crate::game_state::{
     ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, InvitationId,
     MINIMUM_SEATS, Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess,
@@ -50,6 +51,7 @@ mod events;
 mod game_service;
 mod games;
 mod invitations;
+mod messages;
 mod metrics;
 mod ratings;
 mod roster;
@@ -78,6 +80,8 @@ mod tests_game_service;
 #[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
+mod tests_messages;
+#[cfg(test)]
 mod tests_metrics;
 #[cfg(test)]
 mod tests_routes;
@@ -92,6 +96,7 @@ use self::events::*;
 use self::game_service::*;
 use self::games::*;
 use self::invitations::*;
+use self::messages::*;
 use self::ratings::*;
 use self::roster::*;
 use self::sweeps_capacity::*;
@@ -230,7 +235,7 @@ impl AppState {
             events::open_feed(&feeds, id);
         }
 
-        let (events, _) = broadcast::channel(64);
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (deleted_games, _) = broadcast::channel(16);
         let (shutdown, _) = tokio::sync::watch::channel(false);
 

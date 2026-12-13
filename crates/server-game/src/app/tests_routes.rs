@@ -115,7 +115,8 @@ impl World {
                 | "/games/{game_id}/seats/{seat_number}/withdraw"
                 | "/games/{game_id}/seats/{seat_number}/force-resign"
                 | "/invitations/{invitation_id}/accept"
-                | "/invitations/{invitation_id}/reject",
+                | "/invitations/{invitation_id}/reject"
+                | "/invitations/{invitation_id}/claim",
             ) => None,
             (Verb::Post, path) => match path {
                 "/auth/register" => {
@@ -181,6 +182,12 @@ impl World {
                     })
                     .unwrap(),
                 ),
+                // A seat the game has no id for: anybody signed in gets past the
+                // route to `apply`, which answers 400, and a message that
+                // needs more than a session is refused 403 by its own rule.
+                "/games/{game_id}/messages" => {
+                    Some(json!({"kind": "invitation_accepted", "seat": 99}))
+                }
                 "/games/{game_id}/chat" => Some(
                     to_value(PostChatMessageRequest {
                         body: "hello".to_string(),

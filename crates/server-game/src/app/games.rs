@@ -298,24 +298,10 @@ pub(crate) async fn create_game(
 
     // Every invited seat's invitation goes out with the game (71-04, *Adding
     // an invited seat sends its invitation*): a row under the ID the seat was
-    // added with, and an email where there is somebody to tell. Only fetched
-    // if there is a seat to send for — the common case (no invitees, or open
-    // seats only) still pays for nothing it will not use.
-    if game.seats().iter().any(Seat::is_pending) {
-        let creator_display_name = persistence::get_player_by_id(&state.db, &creator_player_id)
-            .await
-            .map_err(ApiProblem::from_sqlx)?
-            .map(|player| player.display_name);
-        for seat in game.seats() {
-            send_seat_invitation(
-                &state,
-                &game.id,
-                seat,
-                &creator_player_id,
-                creator_display_name.as_deref(),
-            )
-            .await?;
-        }
+    // added with, and an email where there is somebody to tell. The game is
+    // saved, so a failure to send is logged and the game is still answered.
+    for seat in game.seats().iter().filter(|seat| seat.is_pending()) {
+        send_invitation_of_saved_seat(&state, &game.id, seat, &creator_player_id).await;
     }
 
     tracing::info!(
@@ -466,7 +452,7 @@ async fn current_state_for(
 /// is authenticated and not allowed, which is what 403 means; 401 tells a
 /// client to refresh its session, and a client that does will refresh, retry
 /// and get 401 forever.
-fn require_own_seat(
+pub(super) fn require_own_seat(
     game: &GameSession,
     seat_number: u8,
     caller_player_id: Option<&str>,

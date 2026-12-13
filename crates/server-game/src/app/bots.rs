@@ -35,7 +35,7 @@ use game_wire::{
     SubmitError,
 };
 
-use super::events::{GameUpdates, lookup_players, updates_for};
+use super::events::{GameUpdates, updates_for};
 use super::game_service::{self, Submission};
 use super::*;
 use crate::game_state::Viewer;
@@ -49,6 +49,11 @@ pub(crate) const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(crate) struct RunningBots {
     seats: Mutex<HashSet<(String, SeatId)>>,
+    /// How many bot tasks have ever been spawned, for the test that the guard
+    /// in [`ensure_bot`] stops a second: the set's size cannot show it, as it
+    /// stays one however many tasks share a key.
+    #[cfg(test)]
+    spawned: std::sync::atomic::AtomicUsize,
 }
 
 impl RunningBots {
@@ -64,6 +69,12 @@ impl RunningBots {
     #[cfg(test)]
     pub(crate) fn is_running(&self, game_id: &str, seat: SeatId) -> bool {
         self.lock().contains(&(game_id.to_string(), seat))
+    }
+
+    /// How many bot tasks have been spawned in all, finished ones included.
+    #[cfg(test)]
+    pub(crate) fn spawned(&self) -> usize {
+        self.spawned.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many bots are running.
@@ -108,6 +119,11 @@ pub(crate) fn ensure_bot(state: &AppState, game_id: &str, seat: SeatId) {
         bots: state.bots.clone(),
         key,
     };
+    #[cfg(test)]
+    state
+        .bots
+        .spawned
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let state = state.clone();
     let game_id = game_id.to_string();
     tokio::spawn(async move {
@@ -116,9 +132,10 @@ pub(crate) fn ensure_bot(state: &AppState, game_id: &str, seat: SeatId) {
     });
 }
 
-/// Starts a bot for each engine seat of each game under way: the first thing
-/// the server does once it is listening, so a game already on an engine's turn
-/// is played.
+/// Starts a bot for each engine seat of each game under way: the binary calls
+/// it after the games are loaded and before it starts the scheduler and binds
+/// its port, so a game already on an engine's turn is played from the first
+/// moment, the bot waiting on its game's channel for anything it must answer.
 pub async fn resume(state: &AppState) {
     for handle in state.game_handles().await {
         let Some(game) = read_saved_or_skip(state, handle).await else {
@@ -292,17 +309,10 @@ impl GameLink for InProcessLink {
                 });
             }
         };
-        let Some(game) = accepted.snapshot.clone() else {
-            return Err(refuse(ApiProblem::internal()));
-        };
-        let players = lookup_players(&self.state, &game).await;
-        let view = game
-            .view_as(Some(&Viewer::EngineSeat(seat)), &players)
-            .ok_or_else(|| refuse(ApiProblem::internal()))?;
-        Ok(Accepted {
-            view,
-            reason: accepted.applied.info,
-        })
+        accepted
+            .told_to(&self.state, &Viewer::EngineSeat(seat))
+            .await
+            .map_err(refuse)
     }
 }
 

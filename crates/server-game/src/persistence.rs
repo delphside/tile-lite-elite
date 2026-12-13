@@ -1668,8 +1668,11 @@ pub async fn get_invitations_for_player(
 /// - **Chat.** A message carries the writer's id and their display name, so a
 ///   game that still holds one still shows them.
 /// - **The game's log.** A row whose `actor_id` is the account, or a chat
-///   event whose payload holds its id (DEL-2). The log names a seat or the
-///   server in practice, so this is a defensive check that should find nothing.
+///   event whose payload holds its id (DEL-2). A person's change carries the
+///   sender's account as its actor, and the sender is already the game's
+///   creator, a seat's holder or an invitee, which the other sources find, so
+///   this finds nothing more today. It stays because the owner wants an account
+///   the log names never deleted, whatever changes the log is given to hold.
 pub async fn game_ids_mentioning_player(
     pool: &Pool<Sqlite>,
     player_id: &str,

@@ -1630,7 +1630,8 @@ mod websocket {
         assert_eq!(close_code(&mut socket.stream).await, 4404);
 
         // Sending fails for the server's own reason: the socket fell behind the
-        // broadcast. Nothing awaits between these sends, so the receiver lags.
+        // broadcast. Nothing awaits between these sends, so the receiver lags
+        // once more are sent than the channel holds.
         let (state, _app, g, addr) = fixture().await;
         let path = format!(
             "/games/{}/events?token={}",
@@ -1639,7 +1640,7 @@ mod websocket {
         let mut socket = connect(addr, &path).await;
         assert_eq!(socket.status, 101);
         let dto = state.lock_game(&g.game.id).await.unwrap().to_dto();
-        for _ in 0..200 {
+        for _ in 0..EVENT_CHANNEL_CAPACITY * 2 {
             let _ = state
                 .events
                 .send(api::GameEventDto::StateUpdated { game: dto.clone() });

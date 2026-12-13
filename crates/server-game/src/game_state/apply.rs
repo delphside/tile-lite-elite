@@ -70,13 +70,13 @@ impl GameCommand {
 /// seat, because a game holds no accounts: `apply` is a function of the game
 /// and the message, and a name or a bot's engine is neither.
 ///
-/// `engine_id` is transitional: a bot's account (step 12) replaces it with
-/// `player`, and `display_name` goes at step 10 with the other copies of a
-/// name on the seat.
+/// `engine_id` is transitional: a bot's account (#268's database rebuild)
+/// replaces it with `player`, and `display_name` goes with the other copies of
+/// a name on the seat when #268 switches reads to the new DTOs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Resolved {
     /// The account the message's name resolves to (a seat by name), or a
-    /// bot's (a bot's seat, from step 12).
+    /// bot's (a bot's seat, once bots have accounts).
     pub player: Option<PlayerId>,
     /// What the seat is called: the name as its owner spells it for a seat by
     /// name, otherwise the label the creator gave it.
@@ -108,8 +108,8 @@ pub enum SystemMessage {
     ReminderSent { seat: u8 },
     /// The creator sent the invitation of a legacy seat nothing was sent for
     /// (`/invite`): the seat takes `invitation`, the ID the row and the link
-    /// carry, in place of the one derived for it. Goes with `/invite` at step
-    /// 10.
+    /// carry, in place of the one derived for it. Goes with `/invite`, which
+    /// #268 removes.
     InvitationSent {
         seat: SeatId,
         invitation: InvitationId,
@@ -188,7 +188,7 @@ pub enum GameEvent {
     /// A deleted account was taken off the game's seats or its creator.
     PlayerReleased,
     /// A legacy seat's invitation was sent (`SystemMessage::InvitationSent`).
-    /// The wire has no event for it: it goes with `/invite` at step 10.
+    /// The wire has no event for it: it goes with `/invite`, which #268 removes.
     InvitationSent {
         seat: SeatId,
     },
@@ -550,9 +550,9 @@ impl GameSession {
         self.apply_measured(command, now, None)
     }
 
-    /// `apply` for a move whose duration the caller measured, an engine's
-    /// compute time, in microseconds. A human's move records its turn's wall
-    /// clock instead.
+    /// `apply` for a move whose duration the caller measured, a bot's, from the
+    /// view it answered to its submit with the permit wait included, in
+    /// microseconds. A human's move records its turn's wall clock instead.
     pub(crate) fn apply_measured(
         &mut self,
         command: GameCommand,

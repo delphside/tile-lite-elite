@@ -406,6 +406,19 @@ pub(crate) const CLOSE_GOING_AWAY: u16 = 1001;
 /// instance, and short beside the platform's own grace period for a stop.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
+/// How many events the one broadcast channel holds for a socket that is
+/// reading slowly; a socket that falls further behind is closed with `4500`
+/// (the client reconnects for the current state). A setting of the WebSocket
+/// area, listed in 4.4.1. Every game's every change goes through it, and a
+/// game of engines alone is not paced, so a burst is a whole game's moves: at
+/// most its placements, one a tile at the least, 104 for the largest bag (102
+/// tiles and the blanks of the editions), with a pass or an exchange between
+/// some. Two such games at once come to 208, rounded up to 256. A choice, not
+/// a measurement: the channel holds `256` states of the games it carries, a
+/// few tens of kilobytes each, which the 2-CPU host's memory carries
+/// comfortably.
+pub(crate) const EVENT_CHANNEL_CAPACITY: usize = 256;
+
 /// `state.events` is a single broadcast channel shared by every game on the
 /// server, not one per game — every subscriber sees every game's events
 /// unless it filters, which this previously didn't do at all (the path's

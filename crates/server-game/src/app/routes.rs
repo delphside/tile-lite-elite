@@ -141,10 +141,15 @@ pub(super) fn all() -> Vec<Route> {
         // The token comes from the query: a browser cannot set headers on a
         // WebSocket handshake.
         row(Get,  EVENTS_PATH,                 Game, Authenticated, game_events),
+        // Any signed-in player: which messages a caller may send is the
+        // message's own rule (71-03), checked under the game's lock.
+        row(Post, "/games/{game_id}/messages", Session, Authenticated, post_game_message),
+        row(Get,  "/open-seats",               Session, Authenticated, list_open_seats),
         // Game Invitations
         row(Post, "/games/{game_id}/invite",   Creator, Authenticated, invite_player_to_game),
         row(Get,  "/players/{player_id}/invitations",       Owner,   Authenticated, list_player_invitations),
         row(Get,  "/invitations/{invitation_id}/preview",   Public,  Authenticated, preview_invitation),
+        row(Post, "/invitations/{invitation_id}/claim",     Session, Authenticated, claim_invitation),
         row(Post, "/invitations/{invitation_id}/accept",    Session, Authenticated, accept_invitation),
         row(Post, "/invitations/{invitation_id}/reject",    Session, Authenticated, reject_invitation),
         // Admin routes are for operating the server, not for players: no

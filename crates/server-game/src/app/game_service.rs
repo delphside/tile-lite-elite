@@ -26,7 +26,7 @@
 //! reload succeeds. Nothing is retried after the caller has been answered.
 
 use super::*;
-use crate::game_state::{Applied, GameEvent};
+use crate::game_state::{Applied, GameEvent, Viewer};
 use crate::persistence::GameLogRow;
 
 /// The log's actor for an administrator's change (GAME-11). The administrator
@@ -125,6 +125,34 @@ impl Accepted {
     /// The whole game, redacted to nobody: for the administrator.
     pub(crate) fn state(self) -> Result<api::GameStateDto, ApiProblem> {
         state_asked_for(self.state)
+    }
+}
+
+impl Accepted {
+    /// What a client of the new wire is told of an accepted message
+    /// (`game_wire::Accepted`): the game as `viewer` may see it once the change
+    /// was saved, with the reason the message changed nothing where it did not.
+    /// For a submission made `with_snapshot`; the one mapping the in-process
+    /// link and `POST /games/{game_id}/messages` share. The change has
+    /// happened, so nothing here answers 503: a name or rating that cannot be
+    /// read falls back (`lookup_players`).
+    pub(crate) async fn told_to(
+        &self,
+        state: &AppState,
+        viewer: &Viewer,
+    ) -> Result<game_wire::Accepted, ApiProblem> {
+        let Some(game) = &self.snapshot else {
+            tracing::error!("an answer was read from a submission that asked for no snapshot");
+            return Err(ApiProblem::internal());
+        };
+        let players = lookup_players(state, game).await;
+        let view = game
+            .view_as(Some(viewer), &players)
+            .ok_or_else(ApiProblem::internal)?;
+        Ok(game_wire::Accepted {
+            view,
+            reason: self.applied.info,
+        })
     }
 }
 

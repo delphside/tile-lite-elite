@@ -350,14 +350,17 @@ async fn an_answer_for_a_position_that_moved_on_is_dropped() {
     start_bot(&state, &id, 1).await;
     probe_is_searching(&probe).await;
 
-    // Meanwhile the engine's seat is force-resigned: the game is over.
+    // Meanwhile the engine's seat is force-resigned, through the Game service
+    // so the bot is told: the game is over.
+    game_service::submit(
+        &state,
+        &id,
+        game_service::Submission::new(GameCommand::player(GameMessage::ForceResign { seat: 1 })),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the creator's override resigns the engine's seat"));
     let (moves, version) = {
-        let mut game = state.lock_game(&id).await.expect("the game exists");
-        game.apply(
-            GameCommand::player(GameMessage::ForceResign { seat: 1 }),
-            now_unix_seconds(),
-        )
-        .expect("the creator's override resigns the engine's seat");
+        let game = state.read_game(&id).await.expect("the game exists");
         assert_eq!(game.status, GameStatus::Finished);
         (game.moves.len(), game.version())
     };
@@ -367,8 +370,13 @@ async fn an_answer_for_a_position_that_moved_on_is_dropped() {
         state.engine_limit.available_permits() >= 1
     })
     .await;
-    // The bot submits as the search returns; give it the time.
-    tokio::time::sleep(STILL_WAITING).await;
+    // The bot submits as the search returns and ends with the game, so its
+    // place being free means its stale answer has been dealt with.
+    let seat = state.read_game(&id).await.expect("the game exists").seats()[1].id;
+    until("the bot has ended", async || {
+        !state.bots.is_running(&id, seat)
+    })
+    .await;
 
     let game = state.read_game(&id).await.expect("the game exists");
     assert_eq!(game.moves.len(), moves, "no move was recorded");

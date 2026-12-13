@@ -126,6 +126,52 @@ pub enum InfoReason {
     Unknown,
 }
 
+// ----- invitations: the link's page and the open seats ----------------------
+
+/// What the page behind an invitation's link shows
+/// (`GET /invitations/{invitation_id}/preview`), tagged by `kind`. The link is
+/// a bearer credential and the page is public, so it holds only what the
+/// visitor needs to decide whether to sign in and claim: never who took a seat
+/// (INV-8), and the game's own ID only to the addressee and for a seat anybody
+/// may take. `inviter` is the creator's display name, as the old preview gave.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InvitationPreviewDto {
+    /// The seat can be had: no addressee has claimed the link yet, or it is
+    /// open to anybody.
+    Open {
+        inviter: String,
+        game_id: String,
+        variant: String,
+        seats_filled: u8,
+        seats_total: u8,
+    },
+    /// The visitor is signed in as the seat's addressee, or already holds it.
+    Yours { game_id: String, seat: u32 },
+    /// The seat has another addressee, or is held or spent.
+    Spent { inviter: String },
+    /// The game was aborted.
+    Aborted { inviter: String },
+    /// The game has started.
+    Started { inviter: String },
+}
+
+/// One seat anybody may take (`GET /open-seats`, GAME-10): `Invited` with an
+/// `Open` invitation, in a game that is still `Waiting`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenSeatDto {
+    pub game_id: String,
+    /// The seat's id, which `InvitationAccepted { seat }` names.
+    pub seat: u32,
+    pub creator: PlayerRefDto,
+    pub variant: String,
+    /// Seats held, of the seats the start will keep: the spent ones drop.
+    pub seats_filled: u8,
+    pub seats_total: u8,
+    /// Seconds since the Unix epoch.
+    pub created_at: i64,
+}
+
 // ----- the seat -----------------------------------------------------------
 
 /// One seat as its viewer may see it (71-05b, *The seat, on the wire*).
@@ -472,8 +518,18 @@ mod tests {
         e: &GameEventDto,
         s: &SeatStateDto,
         (n, i, r, f): (&NewSeatDto, &InvitationDto, &SeatRackDto, &ServerMessageDto),
-        (d, t, x): (&DepartureDto, &MoveTypeDto, &InfoReason),
+        (d, t, x, p): (
+            &DepartureDto,
+            &MoveTypeDto,
+            &InfoReason,
+            &InvitationPreviewDto,
+        ),
     ) {
+        match p {
+            InvitationPreviewDto::Open { .. } | InvitationPreviewDto::Yours { .. } => {}
+            InvitationPreviewDto::Spent { .. } | InvitationPreviewDto::Aborted { .. } => {}
+            InvitationPreviewDto::Started { .. } => {}
+        }
         match d {
             DepartureDto::Resigned | DepartureDto::ForceResigned | DepartureDto::TimedOut => {}
         }
@@ -606,6 +662,46 @@ mod tests {
                 ),
             ],
             6,
+        );
+        pin(
+            &[
+                (
+                    InvitationPreviewDto::Open {
+                        inviter: "i".into(),
+                        game_id: "g".into(),
+                        variant: "official".into(),
+                        seats_filled: 1,
+                        seats_total: 2,
+                    },
+                    "open",
+                ),
+                (
+                    InvitationPreviewDto::Yours {
+                        game_id: "g".into(),
+                        seat: 1,
+                    },
+                    "yours",
+                ),
+                (
+                    InvitationPreviewDto::Spent {
+                        inviter: "i".into(),
+                    },
+                    "spent",
+                ),
+                (
+                    InvitationPreviewDto::Aborted {
+                        inviter: "i".into(),
+                    },
+                    "aborted",
+                ),
+                (
+                    InvitationPreviewDto::Started {
+                        inviter: "i".into(),
+                    },
+                    "started",
+                ),
+            ],
+            5,
         );
         pin(
             &[

@@ -50,6 +50,15 @@ async fn the_start_starts_one_bot_for_each_engine_seat_and_never_a_second() {
     bots::ensure_bot(&state, &game_id, seat);
     bots::ensure_bot(&state, &game_id, seat);
     assert_eq!(state.bots.count(), 1, "one bot for one seat");
+    // The set holds one key however many tasks share it, so what shows a
+    // second bot is a second task: with no guard in `ensure_bot` two more are
+    // spawned, and two bots for one seat would each answer a view and apply
+    // a stale answer, since a message names no turn.
+    assert_eq!(
+        state.bots.spawned(),
+        1,
+        "the start's bot is the only one ever spawned for the seat"
+    );
 }
 
 #[tokio::test]

@@ -2414,13 +2414,34 @@ pub(crate) async fn reset_password(
     post_no_content(&format!("{server_url}/auth/reset-password"), None, &request).await
 }
 
-/// Unauthenticated — see `api::InvitationPreviewDto`'s doc comment for why
-/// this is safe to call before the visitor has registered or logged in.
+/// Unauthenticated — see `api::game::InvitationPreviewDto`'s doc comment for
+/// why this is safe to call before the visitor has registered or logged in.
+///
+/// The server answers the new shape, tagged by what the link is for the
+/// visitor; this page still reads the old one, so it is mapped here until
+/// #268 moves the page onto the new DTOs (WP B). A link the visitor cannot use
+/// reads as one that is no longer pending, which the page already treats as
+/// unavailable.
 pub(crate) async fn preview_invitation(
     server_url: &str,
     invitation_id: &str,
 ) -> Result<api::InvitationPreviewDto, String> {
-    get_json(&format!("{server_url}/invitations/{invitation_id}/preview")).await
+    use api::game::InvitationPreviewDto as Preview;
+    let preview: Preview =
+        get_json(&format!("{server_url}/invitations/{invitation_id}/preview")).await?;
+    let (inviter, status) = match preview {
+        Preview::Open { inviter, .. } => (inviter, api::InvitationStatus::Pending),
+        // The page does not name the inviter for the addressee's own seat.
+        Preview::Yours { .. } => ("A player".to_string(), api::InvitationStatus::Pending),
+        Preview::Spent { inviter } => (inviter, api::InvitationStatus::Accepted),
+        Preview::Aborted { inviter } | Preview::Started { inviter } => {
+            (inviter, api::InvitationStatus::Cancelled)
+        }
+    };
+    Ok(api::InvitationPreviewDto {
+        inviting_player_display_name: inviter,
+        status,
+    })
 }
 
 async fn validate_session(server_url: &str, session_token: &str) -> Result<api::PlayerDto, String> {

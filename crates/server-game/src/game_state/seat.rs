@@ -8,9 +8,10 @@
 //! privately, can change one.
 //!
 //! **Where this is still the old seat.** `kind`, `display_name` and `engine_id`
-//! are copies the old routes and DTOs still read. A bot's account (step 12)
-//! replaces `kind` and `engine_id`, and the lookup the new read shape does
-//! replaces `display_name` (step 10).
+//! are copies the old routes and DTOs still read. A bot's account (#268's
+//! database rebuild) replaces `kind` and `engine_id`, and the lookup the new
+//! read shape does replaces `display_name` (#268's switch of reads to the new
+//! DTOs).
 
 use api::SeatKind;
 use game_wire::{Departure, PlayerId, SeatId};
@@ -89,7 +90,7 @@ pub struct Seat {
     /// Set when it is known: at creation for the creator's seat, a bot's or a
     /// named seat, otherwise when the seat is claimed; kept by a seat that is
     /// declined or withdrawn, which names whoever said no or walked away. A
-    /// bot's seat has none until its account exists (step 12).
+    /// bot's seat has none until bot accounts exist (#268's database rebuild).
     pub player: Option<PlayerId>,
     /// Fixed at creation; `None` for the creator's own seat and a bot's.
     pub invitation: Option<Invitation>,
