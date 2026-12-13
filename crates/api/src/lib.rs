@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod game;
 pub mod settings;
 
 /// The API contract version this build implements. Both server and client
@@ -609,6 +610,11 @@ pub enum Reason {
     SeatAlreadyResigned,
     NotYourTurn,
     MoveRefused,
+    SeatNotPlaying,
+    GameOver,
+    GameAborted,
+    InvitationNotAvailable,
+    IllegalMove,
     ChatEmpty,
     ChatTooLong,
     EngineFailed,
@@ -679,6 +685,11 @@ impl Reason {
         Self::SeatAlreadyResigned,
         Self::NotYourTurn,
         Self::MoveRefused,
+        Self::SeatNotPlaying,
+        Self::GameOver,
+        Self::GameAborted,
+        Self::InvitationNotAvailable,
+        Self::IllegalMove,
         Self::ChatEmpty,
         Self::ChatTooLong,
         Self::EngineFailed,
@@ -745,6 +756,11 @@ impl Reason {
             Self::SeatAlreadyResigned => (400, ErrorType::Business, false),
             Self::NotYourTurn => (400, ErrorType::Business, false),
             Self::MoveRefused => (400, ErrorType::Business, false),
+            Self::SeatNotPlaying => (400, ErrorType::Business, false),
+            Self::GameOver => (400, ErrorType::Business, false),
+            Self::GameAborted => (400, ErrorType::Business, false),
+            Self::InvitationNotAvailable => (400, ErrorType::Business, false),
+            Self::IllegalMove => (400, ErrorType::Business, false),
             Self::ChatEmpty => (400, ErrorType::Business, false),
             Self::ChatTooLong => (400, ErrorType::Business, false),
             Self::EngineFailed => (500, ErrorType::Unexpected, false),

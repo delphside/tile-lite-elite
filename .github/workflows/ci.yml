@@ -112,7 +112,7 @@ jobs:
       - name: Format check
         run: >
           cargo fmt
-          -p api -p engine-core -p rules-shared
+          -p api -p engine-core -p rules-shared -p game-wire
           -p server-game -p admin-cli -p tile-lite-elite-ui
           --check
 
@@ -203,6 +203,11 @@ jobs:
 
       - name: Wasm build (web client)
         run: cargo build -p tile-lite-elite-ui --target wasm32-unknown-unknown
+
+      # game-wire without its `bot` feature is what the web client will
+      # build on, so it must stay wasm32-clean before the client uses it.
+      - name: Wasm build (game-wire, no bot)
+        run: cargo build -p game-wire --target wasm32-unknown-unknown
 
   # End-to-end UI tests: build + run the preview Docker stack (the same images
   # scripts/deliver/deploy.sh ships — so the fragile dx/wasm-bindgen packaging is done

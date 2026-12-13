@@ -1615,6 +1615,21 @@ impl engine_core::GameEngine for PanickingEngine {
     fn choose_action(&self, _: engine_core::EngineRequest<'_>) -> engine_core::EngineResponse {
         panic!("the engine blew up on its own words")
     }
+
+    fn max_level(&self) -> engine_core::Level {
+        engine_core::Level(1)
+    }
+
+    fn default_level(&self) -> engine_core::Level {
+        engine_core::Level(1)
+    }
+
+    fn start(
+        &self,
+        _: engine_core::Level,
+    ) -> Result<Box<dyn engine_core::EnginePlayer>, engine_core::LevelError> {
+        unreachable!("the as-is server calls choose_action, not start")
+    }
 }
 
 /// A started game, a human and the engine, with the engine to move.
