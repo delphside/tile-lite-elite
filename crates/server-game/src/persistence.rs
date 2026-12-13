@@ -1,7 +1,7 @@
 use api::{BoardCellDto, GameStatus, SeatKind};
 use serde::{Deserialize, Serialize};
 use sqlx::{
-    Pool, Row, Sqlite,
+    AssertSqlSafe, Pool, Row, Sqlite,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::str::FromStr;
@@ -1107,20 +1107,23 @@ pub async fn record_database_size(
     games_in_memory: i64,
 ) -> Result<bool, sqlx::Error> {
     let now = now_unix_seconds();
-    let count = |table: &str| format!("select count(*) from {table}");
-    let players: i64 = sqlx::query_scalar(&count("players"))
+    // Each table is a literal, so its count is a `&'static str` that sqlx 0.9
+    // accepts as SQL without an `AssertSqlSafe`.
+    let players: i64 = sqlx::query_scalar("select count(*) from players")
         .fetch_one(pool)
         .await?;
-    let sessions: i64 = sqlx::query_scalar(&count("sessions"))
+    let sessions: i64 = sqlx::query_scalar("select count(*) from sessions")
         .fetch_one(pool)
         .await?;
-    let games: i64 = sqlx::query_scalar(&count("games")).fetch_one(pool).await?;
-    let invitations: i64 = sqlx::query_scalar(&count("game_invitations"))
+    let games: i64 = sqlx::query_scalar("select count(*) from games")
+        .fetch_one(pool)
+        .await?;
+    let invitations: i64 = sqlx::query_scalar("select count(*) from game_invitations")
         .fetch_one(pool)
         .await?;
     // `game_messages` — the chat table's name predates the feature being called
     // chat anywhere else. Named for what it holds in the row below.
-    let chat_messages: i64 = sqlx::query_scalar(&count("game_messages"))
+    let chat_messages: i64 = sqlx::query_scalar("select count(*) from game_messages")
         .fetch_one(pool)
         .await?;
 
@@ -1393,6 +1396,9 @@ fn invitation_from_row(row: sqlx::sqlite::SqliteRow) -> InvitationRecord {
     }
 }
 
+// Only ever interpolated into SQL as a constant, which is the audit each
+// `AssertSqlSafe(format!(...))` below relies on: no query here formats in a
+// value from outside, and every value is bound.
 const INVITATION_COLUMNS: &str = "id, game_id, invited_player_id, inviting_player_id, seat_number, status, created_at, responded_at, invited_email";
 
 pub async fn create_invitation(
@@ -1436,9 +1442,9 @@ pub async fn get_invitations_for_player(
     pool: &Pool<Sqlite>,
     player_id: &str,
 ) -> Result<Vec<InvitationRecord>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(AssertSqlSafe(format!(
         "select {INVITATION_COLUMNS} from game_invitations where invited_player_id = ?1"
-    ))
+    )))
     .bind(player_id)
     .fetch_all(pool)
     .await?;
@@ -1489,9 +1495,9 @@ pub async fn get_invitations_for_game(
     pool: &Pool<Sqlite>,
     game_id: &str,
 ) -> Result<Vec<InvitationRecord>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(AssertSqlSafe(format!(
         "select {INVITATION_COLUMNS} from game_invitations where game_id = ?1"
-    ))
+    )))
     .bind(game_id)
     .fetch_all(pool)
     .await?;
@@ -1507,10 +1513,10 @@ pub async fn get_invitations_for_game(
 pub async fn get_open_invitations(
     pool: &Pool<Sqlite>,
 ) -> Result<Vec<InvitationRecord>, sqlx::Error> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(AssertSqlSafe(format!(
         "select {INVITATION_COLUMNS} from game_invitations
          where invited_player_id is null and invited_email is null and status = 'pending'"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
 
@@ -1524,9 +1530,9 @@ pub async fn get_invitation_by_id(
     pool: &Pool<Sqlite>,
     invitation_id: &str,
 ) -> Result<Option<InvitationRecord>, sqlx::Error> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(AssertSqlSafe(format!(
         "select {INVITATION_COLUMNS} from game_invitations where id = ?1"
-    ))
+    )))
     .bind(invitation_id)
     .fetch_optional(pool)
     .await?;
@@ -1542,10 +1548,10 @@ pub async fn get_pending_invitation_for_seat(
     game_id: &str,
     seat_number: u8,
 ) -> Result<Option<InvitationRecord>, sqlx::Error> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(AssertSqlSafe(format!(
         "select {INVITATION_COLUMNS} from game_invitations
          where game_id = ?1 and seat_number = ?2 and status = 'pending'"
-    ))
+    )))
     .bind(game_id)
     .bind(seat_number as i64)
     .fetch_optional(pool)
@@ -1612,9 +1618,9 @@ pub async fn claim_invitation(
     invitation_id: &str,
     claimant_player_id: &str,
 ) -> Result<InvitationRecord, ClaimInvitationError> {
-    let existing = sqlx::query(&format!(
+    let existing = sqlx::query(AssertSqlSafe(format!(
         "select {INVITATION_COLUMNS} from game_invitations where id = ?1"
-    ))
+    )))
     .bind(invitation_id)
     .fetch_optional(pool)
     .await
