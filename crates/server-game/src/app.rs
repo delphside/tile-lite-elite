@@ -29,7 +29,7 @@ use crate::game_state::{
     ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, InvitationId,
     MINIMUM_SEATS, Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess,
     move_candidate_from_dto, now_unix_seconds, redact_game_state, resolve_viewer_access,
-    search_engine, tile_from_dto,
+    tile_from_dto,
 };
 use crate::persistence;
 use crate::stats;
@@ -42,6 +42,7 @@ use rules_shared::format_move_error;
 // together. See docs/1.2-components-and-interactions.md.
 mod admin;
 mod auth;
+mod bots;
 mod catalog;
 mod common;
 pub(crate) mod error;
@@ -62,6 +63,8 @@ mod sweeps_game;
 mod tests;
 #[cfg(test)]
 mod tests_account_lifecycle;
+#[cfg(test)]
+mod tests_bots;
 #[cfg(test)]
 mod tests_engine_limit;
 #[cfg(test)]
@@ -162,12 +165,17 @@ pub struct AppState {
     /// A semaphore rather than a smaller pool: engine search shares that
     /// pool, and each workload wants its own bound. See `engine_limit`.
     pub hash_limit: Arc<Semaphore>,
-    /// How many engine move searches may run at once. `run_engine_turns`
-    /// already bounds a single search's *duration* with `tokio::time::timeout`,
-    /// but nothing bounded how many ran together: ten concurrent games meant
-    /// ten blocking threads competing for two cores, and a bot harness (#10)
-    /// makes that the normal case rather than the unlucky one.
+    /// How many engine move searches may run at once. Every bot takes a permit
+    /// before its search starts (`bots`, 71-06): without a bound, ten
+    /// concurrent games meant ten blocking threads competing for two cores, and
+    /// a bot harness (#10) makes that the normal case rather than the unlucky
+    /// one.
     pub engine_limit: Arc<Semaphore>,
+    /// How long a search gets once it holds a permit (`ENGINE_TURN_TIMEOUT`);
+    /// a field so a test can shorten it.
+    pub(crate) engine_turn_timeout: Duration,
+    /// The seats with a bot running (`bots`).
+    pub(crate) bots: Arc<bots::RunningBots>,
     /// When each scheduled job (#400) last completed a pass, and how many
     /// items on that pass errored. Empty until `spawn_scheduler` runs a job
     /// for the first time — read by `admin_scheduler_health`, never written
@@ -252,6 +260,8 @@ impl AppState {
             schema_version,
             hash_limit,
             engine_limit,
+            engine_turn_timeout: bots::ENGINE_TURN_TIMEOUT,
+            bots: Arc::default(),
             scheduler_health: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             support_mail: None,
             metrics: Arc::new(metrics::Metrics::new()),

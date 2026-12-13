@@ -20,7 +20,7 @@
 //! **Why passing, not playing, generates engine-bounded load.**
 //! `GameSession::apply` of a pass has one precondition — it must be the caller's
 //! turn — and no move-legality check, so a harness that never thinks still
-//! triggers a real `play_engine_turn` on every response. This is
+//! makes the engine's bot take a real turn after every response. This is
 //! deliberately not #10's bot client, which plays intelligently and is
 //! blocked on #9's DTO-conversion move; this package does not need that.
 //!
@@ -277,6 +277,37 @@ async fn hit_pass(client: &Client, base: &str, identity: &Identity, game: &Engin
         .unwrap_or(false)
 }
 
+/// Waits until the engine's bot has answered and the turn is the caller's
+/// again: the bot replies after the request, so the next pass would otherwise
+/// arrive out of turn. Not part of any timed request.
+async fn await_our_turn(
+    client: &Client,
+    base: &str,
+    identity: &Identity,
+    game: &EngineGame,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Seen {
+        current_seat: u8,
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let seen = client
+            .get(format!("{base}/games/{}", game.id))
+            .bearer_auth(&identity.session_token)
+            .send()
+            .await;
+        if let Ok(response) = seen
+            && let Ok(seen) = response.json::<Seen>().await
+            && seen.current_seat == game.seat_number
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
 // --- the ramp, shared across categories -----------------------------------
 
 async fn run_step<F, Fut>(concurrency: u32, work: F) -> StepStats
@@ -440,7 +471,7 @@ async fn main() -> anyhow::Result<()> {
             let started = Instant::now();
             let ok = hit_pass(&client, &base, &identity, &game).await;
             stats.record(started.elapsed(), ok);
-            if !ok {
+            if !ok || !await_our_turn(&client, &base, &identity, &game).await {
                 break; // the game likely ended; a fresh-game loop is the next increment
             }
         }

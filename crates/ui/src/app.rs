@@ -1201,14 +1201,11 @@ pub fn RootApp() -> Element {
                                     // rather than after — this makes the reactive
                                     // WebSocket-subscription effect connect right away.
                                     // A roster with no invitation left to wait on starts
-                                    // immediately, and for an all-engine game `/start`
-                                    // runs the entire game to completion inside that one
-                                    // request; without an already-open connection, the
-                                    // moves would never be visible, only the final
-                                    // state once the request finally resolves. With one
-                                    // open, `run_engine_turns` broadcasting after every
-                                    // individual engine turn means they stream in live
-                                    // while the request is still in flight.
+                                    // immediately, and for an all-engine game the engines'
+                                    // bots play the game after `/start` has answered, each
+                                    // move published as it is made; without an already-open
+                                    // connection, the moves would never be visible, only
+                                    // the final state. With one open, they stream in live.
                                     apply_game_update(game, created.clone());
                                     // The games list only renders a detail panel (where
                                     // live moves would actually show up) for a game that

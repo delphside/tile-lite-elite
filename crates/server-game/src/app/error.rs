@@ -236,6 +236,22 @@ impl ApiProblem {
         StatusCode::from_u16(self.reason.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
 
+    /// The body a refusal carries, for a caller that is not a route: the
+    /// in-process link hands it to a bot as the `ErrorDto` a client would read.
+    pub(crate) fn error_dto(&self) -> ApiError {
+        self.body()
+    }
+
+    /// The reason the problem carries.
+    pub(crate) fn reason(&self) -> Reason {
+        self.reason
+    }
+
+    /// Seconds to wait before trying again, where the problem says.
+    pub(crate) fn retry_after_seconds(&self) -> Option<u32> {
+        self.retry_after
+    }
+
     fn body(&self) -> ApiError {
         let status = self.status();
         ApiError {

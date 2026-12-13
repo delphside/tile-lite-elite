@@ -410,20 +410,17 @@ pub(crate) async fn start_game(
         Err(error) => return Err(error.into()),
     }
 
-    // The game's lock is let go before the engines play: see
-    // `run_engine_turns`'s own doc comment for why holding it across the whole
-    // multi-turn loop would starve the game's other requests for the entire
-    // duration of an all-engine game.
-    run_engine_turns(&state, &game_id).await?;
-
+    // The answer is the game as the start left it. An engine on turn is played
+    // by its bot, which hears of the start from the game's channel
+    // (`bots`), so no request waits for it.
     let dto = current_state_for(&state, &game_id, &caller_player_id).await?;
     tracing::info!(game_id = %game_id, status = ?dto.status, "game started");
     Ok(Json(dto))
 }
 
 /// The game as it stands, for the caller to see, with the ratings a client
-/// shows. For a route whose answer is the game after the engines have played,
-/// which is later than the change the caller made.
+/// shows: the game as the caller's own change left it, or later where a bot has
+/// already answered it.
 ///
 /// `resolve_viewer_access` may resolve a caller who is tied to the game not at
 /// all (any signed-in user may start an all-engine game) to `Rejected`, and
@@ -445,9 +442,9 @@ async fn current_state_for(
     stats::attach_current_ratings(&state.db, &mut dto)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    // An all-engine game can finish entirely within `run_engine_turns`, so
-    // `dto.status` may already be `Finished` here, and a seated participant's
-    // rating may have just moved.
+    // A bot may have finished the game since the change, so `dto.status` may
+    // already be `Finished` here, and a seated participant's rating may have
+    // just moved.
     stats::attach_rating_deltas(&state.db, &mut dto)
         .await
         .map_err(ApiProblem::from_sqlx)?;
@@ -539,11 +536,6 @@ pub(crate) async fn submit_action(
         .without_state())
     })
     .await?;
-
-    // Deliberately released before this: see `run_engine_turns`'s own doc
-    // comment for why holding the lock across the whole multi-turn loop would
-    // starve the game's other requests.
-    run_engine_turns(&state, &game_id).await?;
 
     // `require_own_seat` has refused a caller with no session, so there is one.
     let caller = caller_player_id.ok_or_else(ApiProblem::internal)?;
@@ -722,120 +714,4 @@ pub(crate) async fn preview_move(
     };
 
     Ok(Json(response))
-}
-
-/// How long an engine gets to choose an action before the seat auto-passes.
-/// Hobby-project default; not yet configurable per engine or per game.
-pub(crate) const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Safety ceiling on engine turns run per trigger (a `/start` or `/actions`
-/// call). This isn't meant to be hit in practice: `run_engine_turn`
-/// already stops as soon as the current seat isn't an engine, and a real
-/// game is bounded by its tile bag (well under 200 turns even worst-case).
-/// It exists only to keep a future buggy engine from hanging a request
-/// forever in an all-engine game, where there's no human seat to naturally
-/// break the loop.
-pub(crate) const MAX_ENGINE_TURNS_PER_TRIGGER: usize = 400;
-
-/// Paced gap between broadcasting one engine turn and computing the next.
-/// A greedy move search on a 15x15 board is fast enough (single-digit
-/// milliseconds) that an all-engine game would otherwise finish before a
-/// freshly-opened WebSocket even completes its handshake, let alone before
-/// the client can render each state — so *some* artificial pacing is
-/// required for the moves to be visible at all, not just theoretically
-/// broadcast. Short enough that a full engine-vs-engine game (well under
-/// `MAX_ENGINE_TURNS_PER_TRIGGER`) still finishes in a few seconds.
-pub(crate) const ENGINE_TURN_BROADCAST_DELAY: Duration = Duration::from_millis(120);
-
-/// One engine turn, if an engine is on turn: the change the Game service
-/// accepted, or `None` where nothing was played (no engine on turn, the game
-/// gone, or the position moved on while the engine searched).
-///
-/// **The order is the permit, then the map, then the game, and no game's lock
-/// is held while the search waits or runs** (71-03, *How the version uses
-/// Tokio*; 71-06). The turn is read under a read guard that is dropped; the
-/// permit of `engine_limit` is awaited with nothing held, so a game queued for
-/// it blocks nobody's reads, listings or sweeps; the search runs on the
-/// blocking pool from a copy of the position; and only then is the choice
-/// submitted like any other change, the engine's seat and turn checked again
-/// under the game's lock. A choice for a position that moved on is dropped, and
-/// its permit was released when the search returned.
-pub(crate) async fn run_engine_turn(
-    state: &AppState,
-    game_id: &str,
-    engine_timeout: Duration,
-) -> Result<Option<Accepted>, ApiProblem> {
-    let job = {
-        let Some(game) = state.read_saved_game(game_id).await? else {
-            // Game vanished from under us (e.g. deleted concurrently).
-            return Ok(None);
-        };
-        match game.engine_job(&state.engines).map_err(ApiProblem::from)? {
-            Some(job) => job,
-            None => return Ok(None),
-        }
-    };
-    let permit = state
-        .engine_limit
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            ApiProblem::from(Refusal::defect(
-                Reason::EngineFailed,
-                "the engine limit has been closed",
-            ))
-        })?;
-    let outcome = search_engine(&job, permit, engine_timeout)
-        .await
-        .map_err(ApiProblem::from)?;
-
-    submit_if(state, game_id, |game| {
-        if game.engine_on_turn() != Some((job.seat, job.turn)) {
-            return Ok(None);
-        }
-        let (command, compute_us) = game.engine_command(&job, outcome);
-        Ok(Some(
-            Submission::new(command)
-                .measured(compute_us)
-                .without_state(),
-        ))
-    })
-    .await
-    .map_err(ApiProblem::from)
-}
-
-/// Plays every engine turn the game is waiting on, one at a time, each its own
-/// change: saved, logged and published by the Game service before the next is
-/// searched, so a client watching sees every move as it is made and an
-/// all-engine game does not run start to finish in one announcement.
-///
-/// The game's lock is taken fresh each turn, rather than held for the loop:
-/// holding it continuously starved every other request needing the game for the
-/// entire multi-turn duration (a WebSocket connection's own read among them). A
-/// turn is single-digit milliseconds against the pacing gap below, so releasing
-/// the lock between turns leaves plenty of room for a pending reader to get in.
-/// Other games' requests never wait on it: the lock is the game's own.
-pub(crate) async fn run_engine_turns(state: &AppState, game_id: &str) -> Result<(), ApiProblem> {
-    for _ in 0..MAX_ENGINE_TURNS_PER_TRIGGER {
-        let Some(turn) = run_engine_turn(state, game_id, ENGINE_TURN_TIMEOUT).await? else {
-            // Nothing was played. If the position moved on while the engine
-            // searched, its answer was dropped, and whoever is on turn now
-            // may be an engine too: read again and go on. Where no engine is
-            // on turn, or the game is gone, the loop is over.
-            let engine_on_turn = state
-                .read_saved_game(game_id)
-                .await
-                .is_ok_and(|game| game.is_some_and(|game| game.engine_on_turn().is_some()));
-            if engine_on_turn {
-                continue;
-            }
-            break;
-        };
-        if turn.applied.finished.is_some() {
-            break;
-        }
-        tokio::time::sleep(ENGINE_TURN_BROADCAST_DELAY).await;
-    }
-    Ok(())
 }

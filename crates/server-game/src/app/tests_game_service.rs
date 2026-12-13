@@ -1,4 +1,4 @@
-//! The Game service (71-03, *The one handler*; step 5 of #268): every change to
+//! The Game service (71-03, *The one handler*; #268 *#71 WP A: Core Game Lifecycle*): every change to
 //! a game goes through `submit`, which applies it, saves it with a row of the
 //! game log, and publishes it, under the game's lock and in that order.
 //!
@@ -811,6 +811,11 @@ async fn an_engines_turns_are_logged_with_no_actor_and_published_one_at_a_time()
     )
     .await;
     assert_eq!(started.status(), StatusCode::OK);
+    // The bots play the game out after the request has answered.
+    super::tests::wait_for_game(&state, &created.id, "the engines have finished", |game| {
+        game.status == api::GameStatus::Finished
+    })
+    .await;
 
     let rows = log(&state, &created.id).await;
     assert_eq!(rows[0].kind, "created");
@@ -828,7 +833,45 @@ async fn an_engines_turns_are_logged_with_no_actor_and_published_one_at_a_time()
     // for each of them.
     let versions: Vec<i64> = rows.iter().map(|row| row.version).collect();
     assert_eq!(versions, (1..=rows.len() as i64).collect::<Vec<_>>());
-    assert_eq!(published(&mut events).len(), rows.len() - 1);
+    // The last change is published once its lock is let go, a moment after it
+    // is saved, so wait for it.
+    let mut broadcasts = 0;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while broadcasts < rows.len() - 1 {
+            broadcasts += published(&mut events).len();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every change is broadcast");
+    assert_eq!(broadcasts, rows.len() - 1);
+}
+
+/// What a route that reads the seat it added needs without a second read of the
+/// game: a read that finds the game stuck would answer 503 for a change that
+/// happened. The snapshot is the game as the change left it, saved.
+#[tokio::test]
+async fn a_submission_can_ask_for_the_game_as_the_change_left_it() {
+    let state = create_test_state(&test_database_url()).await;
+    let game_id = started_game(&state).await;
+
+    let accepted = submit(
+        &state,
+        &game_id,
+        from(ALICE, GameMessage::Pass { seat: 0 }).with_snapshot(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("a pass is accepted"));
+
+    let snapshot = accepted.snapshot.expect("the snapshot was asked for");
+    assert_eq!(snapshot.version(), accepted.applied.version);
+    assert_eq!(snapshot.moves.len(), 1, "it holds the change");
+
+    // Not asked for, not made.
+    let plain = submit(&state, &game_id, from(BOB, GameMessage::Pass { seat: 1 }))
+        .await
+        .unwrap_or_else(|_| panic!("a pass is accepted"));
+    assert!(plain.snapshot.is_none());
 }
 
 // ---- a legacy seat nothing was sent for -------------------------------------

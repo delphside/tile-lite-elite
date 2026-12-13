@@ -60,6 +60,7 @@ pub(crate) struct Submission {
     elapsed_us: Option<u64>,
     viewer: Option<String>,
     wants_state: bool,
+    wants_snapshot: bool,
 }
 
 impl Submission {
@@ -69,6 +70,7 @@ impl Submission {
             elapsed_us: None,
             viewer: None,
             wants_state: true,
+            wants_snapshot: false,
         }
     }
 
@@ -92,6 +94,14 @@ impl Submission {
         self.wants_state = false;
         self
     }
+
+    /// The caller reads the game as the change left it, through
+    /// [`Accepted::snapshot`]: the in-process link, which answers a bot with
+    /// the view its message produced.
+    pub(crate) fn with_snapshot(mut self) -> Self {
+        self.wants_snapshot = true;
+        self
+    }
 }
 
 /// A change the game accepted.
@@ -100,6 +110,8 @@ pub(crate) struct Accepted {
     pub(crate) applied: Applied,
     state: Option<api::GameStateDto>,
     access: ViewerAccess,
+    /// The game once the change was saved, where the submission asked.
+    pub(crate) snapshot: Option<Arc<GameSession>>,
 }
 
 impl Accepted {
@@ -236,6 +248,7 @@ async fn run(
         elapsed_us,
         viewer,
         wants_state,
+        wants_snapshot,
     }) = prepare(&game)?
     else {
         return Ok(Run::Skipped);
@@ -266,8 +279,16 @@ async fn run(
     // The watch channel is sent what the change left, cloned under the lock
     // and only where somebody is watching: a subscriber joins the channel
     // before it reads the game, so one who joins later reads this change.
-    let watched =
-        (moved && state.game_is_watched(&game.id)).then(|| Arc::new(GameSession::clone(&game)));
+    let watched = moved && state.game_is_watched(&game.id);
+    let snapshot = (watched || wants_snapshot).then(|| Arc::new(GameSession::clone(&game)));
+    // An engine seat on turn needs a bot (71-06, *The model*): started once the
+    // change is saved, and only if one is not already running for the seat.
+    let bots = if moved {
+        bots::engine_seats_to_run(&game)
+    } else {
+        Vec::new()
+    };
+    let game_id = game.id.clone();
     let mut dto = (wants_state || moved).then(|| game.to_dto());
     let access = resolve_viewer_access(&game, viewer.as_deref());
     drop(game);
@@ -286,21 +307,25 @@ async fn run(
         }
         if moved {
             publish(state, &applied, dto);
-            if let Some(game) = watched {
-                publish_to_watchers(state, &applied, game).await;
+            if watched && let Some(game) = &snapshot {
+                publish_to_watchers(state, &applied, game.clone()).await;
             }
         }
+    }
+    for seat in bots {
+        bots::ensure_bot(state, &game_id, seat);
     }
     Ok(Run::Accepted(Box::new(Accepted {
         applied,
         state: dto,
         access,
+        snapshot: if wants_snapshot { snapshot } else { None },
     })))
 }
 
 /// Who made the change, for the log's `actor_id`: the account that sent the
 /// message, the administrator for an administrator's, nobody for the server's
-/// own and for an engine's seat, which has no account until step 12.
+/// own and for an engine's seat, which has no account until bots have accounts (migration 0009).
 fn actor_of(command: &GameCommand) -> Option<String> {
     match command {
         GameCommand::Player { sender, .. } => sender.as_ref().map(|sender| sender.0.clone()),

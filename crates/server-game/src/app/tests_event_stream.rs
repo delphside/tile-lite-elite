@@ -1,9 +1,9 @@
-//! The Event stream (71-06, *How the Event stream uses watch*; step 6 of #268):
+//! The Event stream (71-06, *How the Event stream uses watch*; #268 *#71 WP A: Core Game Lifecycle*):
 //! what `view_for` shows each kind of viewer, and what `updates_for` tells an
 //! account of one game: the game as it is, each state after it in version
 //! order, the latest state for one that fell behind, and `GameRemoved` at the
 //! end. The old broadcast the served ui reads is pinned here too, as it is
-//! unchanged until step 10.
+//! unchanged until the ui moves onto the new shape.
 //!
 //! Rules: 71-05's *The interface layer* (a viewer's rack is its own, the chat
 //! is a seat holder's, an invitation shows what 71-04's *Who may accept* and
@@ -238,6 +238,49 @@ fn an_invitation_shows_each_viewer_only_what_the_rules_allow() {
             "nothing of the email seat for {viewer:?}"
         );
     }
+}
+
+/// INV-6: until accepted, the creator sees the address and never the account
+/// behind it, and a decline or a withdrawal does not change that: the seat keeps
+/// the addressee for the game's own sake and shows it to that account alone.
+#[test]
+fn a_spent_email_seat_shows_its_addressee_to_that_account_alone() {
+    let by = |game: &mut GameSession, sender: &str, message: GameMessage| {
+        game.apply(GameCommand::sent_by(Some(id(sender)), message), 1000)
+            .expect("the change is accepted");
+    };
+    let named_in = |view: &GameView| view.players.iter().any(|player| player.id == id(DAVE));
+    for how in ["declined", "withdrawn"] {
+        let mut game = waiting_with_invitations();
+        let seat = game.seats()[2].id;
+        if how == "declined" {
+            by(&mut game, DAVE, GameMessage::InvitationDeclined { seat });
+        } else {
+            by(&mut game, ALICE, GameMessage::SeatWithdrawn { seat });
+        }
+        for viewer in [Some(ALICE), Some(CAROL), Some(ERIN), None] {
+            let view = game
+                .view_for(viewer.map(id).as_ref(), &lookup())
+                .expect("a known variant");
+            assert_eq!(
+                view.seats[2].player, None,
+                "{how}: no account on the seat for {viewer:?}"
+            );
+            assert!(
+                !named_in(&view),
+                "{how}: the view names no addressee for {viewer:?}"
+            );
+        }
+        // A seat by name is for everybody to see, whatever became of it.
+        let view = game.view_for(Some(&id(ALICE)), &lookup()).unwrap();
+        assert_eq!(view.seats[1].player, Some(id(CAROL)));
+    }
+    // The addressee sees their own account on the seat they declined.
+    let mut game = waiting_with_invitations();
+    let seat = game.seats()[2].id;
+    by(&mut game, DAVE, GameMessage::InvitationDeclined { seat });
+    let dave = game.view_for(Some(&id(DAVE)), &lookup()).unwrap();
+    assert_eq!(dave.seats[2].player, Some(id(DAVE)));
 }
 
 #[test]
@@ -546,6 +589,76 @@ async fn a_deleted_game_ends_its_stream_with_game_removed() {
     assert!(!state.game_is_watched(&game_id));
 }
 
+/// What the game's channel holds now, without joining it.
+fn held(state: &AppState, game_id: &str) -> bool {
+    let feeds = state.feeds.lock().unwrap();
+    matches!(&*feeds.get(game_id).unwrap().borrow(), Feed::State(_))
+}
+
+#[tokio::test]
+async fn the_last_subscriber_to_leave_takes_the_published_game_with_it() {
+    let state = create_test_state(&test_database_url()).await;
+    let game_id = started_game(&state).await;
+    let mut alice = watching(&state, &game_id, ALICE).await;
+    let mut bob = watching(&state, &game_id, BOB).await;
+    next(&mut alice).await;
+    next(&mut bob).await;
+    submit_pass(&state, &game_id).await;
+    assert!(
+        held(&state, &game_id),
+        "a change is held for its subscribers"
+    );
+
+    drop(alice);
+    assert!(held(&state, &game_id), "Bob still listens");
+    drop(bob);
+    assert!(
+        !held(&state, &game_id),
+        "nobody listens, so no clone is kept"
+    );
+
+    // A later subscriber starts from the game itself and is told what follows.
+    let mut carol_less = watching(&state, &game_id, ALICE).await;
+    let (view, _) = game_of(next(&mut carol_less).await);
+    assert_eq!(view.version, version_of(&state, &game_id).await);
+}
+
+#[tokio::test]
+async fn a_stream_ends_when_its_account_loses_its_place_in_the_game() {
+    let state = create_test_state(&test_database_url()).await;
+    let game_id = waiting_game(&state).await;
+    let mut alice = watching(&state, &game_id, ALICE).await;
+    let mut bob = watching(&state, &game_id, BOB).await;
+    next(&mut alice).await;
+    next(&mut bob).await;
+
+    // Bob gives up his own seat: he holds none, and did not create the game.
+    let seat = in_memory(&state, &game_id)
+        .await
+        .seats()
+        .iter()
+        .find(|seat| seat.holder() == Some(BOB))
+        .unwrap()
+        .id;
+    submit(
+        &state,
+        &game_id,
+        from(BOB, GameMessage::SeatWithdrawn { seat }),
+    )
+    .await
+    .expect("a seat holder withdraws their own seat");
+
+    // Alice is told of the change; Bob's stream ends with nothing more, and the
+    // new state, which has no place for him, is not shown to him.
+    next(&mut alice).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), bob.next())
+            .await
+            .expect("the stream ends rather than waits")
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn a_game_is_told_only_to_its_own_subscribers() {
     let state = create_test_state(&test_database_url()).await;
@@ -589,7 +702,7 @@ async fn an_update_converts_to_the_state_frame_with_its_game_and_because() {
     assert_eq!(frame["because"], serde_json::Value::Null);
 }
 
-// ---- the old broadcast, unchanged until step 10 ------------------------------
+// ---- the old broadcast, unchanged until the ui moves -------------------------
 
 #[tokio::test]
 async fn the_old_broadcast_still_carries_the_whole_game_in_the_old_frame() {
@@ -604,12 +717,22 @@ async fn the_old_broadcast_still_carries_the_whole_game_in_the_old_frame() {
     // One old event for the one change, whatever the watch carries.
     let event = events.try_recv().expect("the change is broadcast");
     assert!(events.try_recv().is_err());
-    let frame = serde_json::to_value(redact_event(
+    let text = serde_json::to_string(&redact_event(
         event,
         &ViewerAccess::Participant { seat_number: 0 },
     ))
     .unwrap();
+    let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(frame["type"], "state_updated");
+    // The bytes the served ui reads: the tag first, then the game with its
+    // fields in order. What follows varies with the clock and the dealt racks.
+    let version = frame["game"]["version"].clone();
+    assert!(
+        text.starts_with(&format!(
+            r#"{{"type":"state_updated","game":{{"id":"{game_id}","version":{version},"status":"active","creator_player_id":"{ALICE}","variant":"official","language":"#
+        )),
+        "{text}"
+    );
     let game = &frame["game"];
     assert_eq!(game["id"], game_id);
     for key in [

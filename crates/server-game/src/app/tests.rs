@@ -121,6 +121,29 @@ pub(super) async fn create_test_state(database_url: &str) -> AppState {
     .expect("test app state should initialize")
 }
 
+/// Waits, polling, until `condition` holds for the game: how a test sees what
+/// a bot has done, since no request waits for a bot's move. The wait is long
+/// enough for a slow CI runner and a fast machine never uses it.
+pub(super) async fn wait_for_game(
+    state: &AppState,
+    game_id: &str,
+    what: &str,
+    condition: impl Fn(&GameSession) -> bool,
+) {
+    let waited = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(game) = state.read_game(game_id).await
+                && condition(&game)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting until {what}");
+}
+
 pub(super) fn test_database_url() -> String {
     let path = std::env::temp_dir().join(format!(
         "tile-lite-elite-server-test-{}.sqlite3",
@@ -612,16 +635,14 @@ async fn a_second_start_answers_the_game_and_saves_and_announces_nothing() {
 /// The `GameFinished` event must carry the rating change, because that is
 /// the one the client keeps.
 ///
-/// When an engine plays the finishing move, `run_engine_turns` broadcasts
-/// the finish itself; the calling handler then saves, attaches deltas and
-/// broadcasts again — but with the *same* `version`, which the client drops
-/// (`should_apply_update` needs strictly greater). So the delta-less event
-/// was the one that stuck, and the end-of-game panel showed the result with
+/// A finish is broadcast once, with the same `version` the client keeps
+/// (`should_apply_update` needs strictly greater), so a delta-less event would
+/// be the one that stuck, and the end-of-game panel would show the result with
 /// no rating change until you navigated away and back.
 ///
-/// An engine-vs-engine game exercises exactly that path: `/start` runs it to
-/// completion inside `run_engine_turns`, so every event including the finish
-/// comes from the loop.
+/// An engine-vs-engine game exercises exactly that path: its bots play it to
+/// completion after `/start` has answered, so every event including the finish
+/// comes from the Game service on a bot's move.
 #[tokio::test]
 async fn the_finished_event_from_an_engine_turn_carries_the_rating_change() {
     let database_url = test_database_url();
@@ -679,14 +700,18 @@ async fn the_finished_event_from_an_engine_turn_carries_the_rating_change() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let mut finished: Option<GameStateDto> = None;
-    while let Ok(event) = events.try_recv() {
-        if let GameEventDto::GameFinished { game } = event {
-            finished = Some(game);
+    let finished = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await {
+                Ok(GameEventDto::GameFinished { game }) => break Some(game),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break None,
+            }
         }
-    }
-
-    let finished = finished.expect("an engine-vs-engine game should broadcast GameFinished");
+    })
+    .await
+    .expect("the bots should finish the game")
+    .expect("an engine-vs-engine game should broadcast GameFinished");
     assert_eq!(finished.status, api::GameStatus::Finished);
     for participant in &finished.participants {
         assert!(
@@ -797,7 +822,21 @@ async fn human_move_endpoint_advances_state_and_triggers_engine_reply() {
     )
     .await;
     assert_eq!(move_response.status(), StatusCode::OK);
-    let updated: GameStateDto = read_json(move_response).await;
+    let answered: GameStateDto = read_json(move_response).await;
+    // The answer is to the person's own move: the engine replies after it,
+    // through its bot, and no request waits for it.
+    assert!(!answered.moves.is_empty());
+    assert_eq!(answered.moves[0].seat_number, 0);
+
+    wait_for_game(&state, &created.id, "the engine has replied", |game| {
+        game.moves.len() >= 2
+    })
+    .await;
+    let updated = state
+        .read_game(&created.id)
+        .await
+        .expect("the game exists")
+        .to_dto();
 
     assert_eq!(updated.status, api::GameStatus::Active);
     assert_eq!(updated.current_seat, 0);
@@ -1461,11 +1500,19 @@ async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
     )
     .await;
     assert_eq!(move_response.status(), StatusCode::OK);
-    let updated: GameStateDto = read_json(move_response).await;
+    let _: GameStateDto = read_json(move_response).await;
     // Confirms `place_move` validated against ENABLE2K (not
-    // SOWPODS) without panicking, and the greedy engine's reply
-    // (`GreedyEngine::choose_action`) resolved its own dictionary the
-    // same way.
+    // SOWPODS) without panicking, and the greedy engine's reply, which its
+    // bot sends after the request, resolved its own dictionary the same way.
+    wait_for_game(&state, &created.id, "the engine has replied", |game| {
+        game.moves.len() >= 2
+    })
+    .await;
+    let updated = state
+        .read_game(&created.id)
+        .await
+        .expect("the game exists")
+        .to_dto();
     assert_eq!(updated.moves.len(), 2);
     assert_eq!(updated.moves[0].seat_number, 0);
     assert_eq!(updated.moves[1].seat_number, 1);
@@ -4413,11 +4460,11 @@ async fn engine_vs_engine_game_runs_to_completion() {
     .await;
     assert_eq!(created.status, api::GameStatus::Waiting);
 
-    // A single /start call should drive both engine seats all the way
-    // to game-over: no human ever exists to trigger a follow-up round,
-    // so `run_engine_turns` has to run the whole game in one go. Neither
-    // seat is claimed (both are engines), so any signed-in caller may
-    // start it.
+    // A single /start call should set both engine seats playing to
+    // game-over: no human ever exists to trigger a follow-up round, so the
+    // bots play the whole game on their own, after the request has
+    // answered. Neither seat is claimed (both are engines), so any signed-in
+    // caller may start it.
     let response = send_json_auth(
         app,
         Method::POST,
@@ -4427,7 +4474,15 @@ async fn engine_vs_engine_game_runs_to_completion() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let finished: GameStateDto = read_json(response).await;
+    wait_for_game(&state, &created.id, "the engines have finished", |game| {
+        game.status == api::GameStatus::Finished
+    })
+    .await;
+    let finished = state
+        .read_game(&created.id)
+        .await
+        .expect("the game exists")
+        .to_dto();
 
     assert_eq!(finished.status, api::GameStatus::Finished);
     assert!(
@@ -4502,6 +4557,10 @@ async fn bot_showdown_nets_to_exactly_zero_rating_change_but_still_counts_the_ga
         Some(&owner.session_token),
         &StartGameRequest::default(),
     )
+    .await;
+    wait_for_game(&state, &created.id, "the engines have finished", |game| {
+        game.status == api::GameStatus::Finished
+    })
     .await;
 
     let stats = stats::get_subject_stats(&state.db, "engine", "greedy-v1")
@@ -4936,7 +4995,11 @@ async fn removing_a_finished_engine_vs_engine_game_hides_it_from_its_unseated_cr
         .await,
     )
     .await;
-    assert_eq!(started.status, api::GameStatus::Finished);
+    // The bots play the game after `/start` has answered.
+    wait_for_game(&state, &started.id, "the engines have finished", |game| {
+        game.status == api::GameStatus::Finished
+    })
+    .await;
 
     let remove_response = send_empty_auth(
         app.clone(),

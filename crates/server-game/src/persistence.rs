@@ -1667,6 +1667,9 @@ pub async fn get_invitations_for_player(
 ///   by coincidence.
 /// - **Chat.** A message carries the writer's id and their display name, so a
 ///   game that still holds one still shows them.
+/// - **The game's log.** A row whose `actor_id` is the account, or a chat
+///   event whose payload holds its id (DEL-2). The log names a seat or the
+///   server in practice, so this is a defensive check that should find nothing.
 pub async fn game_ids_mentioning_player(
     pool: &Pool<Sqlite>,
     player_id: &str,
@@ -1675,7 +1678,11 @@ pub async fn game_ids_mentioning_player(
         "select distinct game_id from game_invitations
          where invited_player_id = ?1 or inviting_player_id = ?1
          union
-         select distinct game_id from game_messages where player_id = ?1",
+         select distinct game_id from game_messages where player_id = ?1
+         union
+         select distinct game_id from game_events
+         where actor_id = ?1
+            or (kind = 'chat_posted' and instr(payload_json, ?1) > 0)",
     )
     .bind(player_id)
     .fetch_all(pool)

@@ -91,6 +91,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::new(&database_url, public_base_url, email_config)
         .await?
         .with_support_mail(support_mail);
+    // A game already under way with an engine seat is played by its bot, which
+    // is started here for the games just loaded (71-06, *The model*) and by
+    // the Game service for every change after.
+    state.resume_bots().await;
     // Turn expiry, move-time reminders and the stall watchdog (#400), and the
     // support-mail poller when configured — everything else this server does
     // lazily stays lazy; see `docs/3.7`.

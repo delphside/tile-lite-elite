@@ -138,7 +138,7 @@ pub(crate) async fn invite_player_to_game(
     // own invitation that is sent. A seat nothing was sent for takes the ID the
     // row and the link carry, which is random.
     let mut seat_id = SeatId(u32::MAX);
-    submit_if(&state, &game_id, |game| {
+    let sent = submit_if(&state, &game_id, |game| {
         if !caller_may_manage_game(game, Some(&inviting_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
@@ -190,18 +190,26 @@ pub(crate) async fn invite_player_to_game(
                 seat: seat.id,
                 invitation: InvitationId::new(),
             }))
-            .without_state(),
+            .without_state()
+            .with_snapshot(),
         ))
     })
     .await?;
 
-    // The seat's own invitation, as it now stands. A game that has gone since
-    // is answered as one that does not exist.
-    let seat = state
-        .read_saved_game(&game_id)
-        .await?
-        .and_then(|game| game.seat(seat_id).cloned())
-        .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
+    // The seat's own invitation, as it now stands. Where the seat was changed,
+    // it is read from the game as the change left it, so nothing after the
+    // change answers 503 for a change that happened; where nothing was to
+    // change, from the game, and a game that has gone since is answered as one
+    // that does not exist.
+    let changed = sent.and_then(|accepted| accepted.snapshot);
+    let seat = match changed {
+        Some(game) => game.seat(seat_id).cloned(),
+        None => state
+            .read_saved_game(&game_id)
+            .await?
+            .and_then(|game| game.seat(seat_id).cloned()),
+    }
+    .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
     if let Some(invitation) = seat.pending_invitation()
         && persistence::get_invitations_for_game(&state.db, &game_id)
             .await

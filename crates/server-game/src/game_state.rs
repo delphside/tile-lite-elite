@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use api::Reason;
 use api::{
@@ -7,7 +6,7 @@ use api::{
     MoveCandidateDto, MoveRecordDto, ParticipantDto, PositionDto, PremiumDto, RackDto,
     SeatInvitationStatus, SeatKind, TileDto, TilePlacementDto,
 };
-use engine_core::{EngineAction, EngineMetadata, EngineRequest, GameEngine, GreedyEngine};
+use engine_core::{EngineMetadata, GameEngine, GreedyEngine};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rules_shared::{
@@ -16,7 +15,7 @@ use rules_shared::{
 };
 use serde::{Deserialize, Serialize};
 
-use game_wire::{Departure, GameMessage, PlayerId, SeatId};
+use game_wire::{Departure, SeatId};
 
 /// **A refusal by a game's own rules**, naming its `Reason` so the handler that
 /// passes it on has no status to choose: `ApiProblem` takes the reason and the
@@ -90,7 +89,7 @@ pub use apply::{
     SystemMessage,
 };
 pub use seat::{Invitation, InvitationId, Seat, SeatState, unsent_invitation_id};
-pub use view::PlayerLookup;
+pub use view::{PlayerLookup, Viewer};
 
 /// The fewest seats a game may have. Below this the finish rule — one seat or
 /// fewer still playing means the last one standing has won — is true before
@@ -1304,134 +1303,6 @@ impl GameSession {
         Ok(GameEvent::Aborted)
     }
 
-    /// The seat on turn and the turn it is, where the game is under way and
-    /// an engine holds that seat: what `run_engine_turn` checks again under
-    /// the game's write lock before it applies what the engine chose.
-    pub fn engine_on_turn(&self) -> Option<(u8, i64)> {
-        if self.status != GameStatus::Active {
-            return None;
-        }
-        let current = self.seats.get(self.current_seat as usize)?;
-        (current.kind == SeatKind::Engine).then_some((self.current_seat, self.turn))
-    }
-
-    /// What a search needs, copied out of the game so the search holds no
-    /// lock on it: `None` where no engine is on turn.
-    pub fn engine_job(&self, engines: &EngineRegistry) -> Result<Option<Box<EngineJob>>, Refusal> {
-        if self.engine_on_turn().is_none() {
-            return Ok(None);
-        }
-        let current = self.seats.get(self.current_seat as usize).ok_or_else(|| {
-            Refusal::defect(Reason::Internal, "the current seat is not in the game")
-        })?;
-        let engine_id = current.engine_id.clone().ok_or_else(|| {
-            Refusal::defect(Reason::EngineFailed, "an engine seat has no engine id")
-        })?;
-        let engine = engines.find(&engine_id).ok_or_else(|| {
-            Refusal::defect(Reason::EngineFailed, format!("unknown engine {engine_id}"))
-        })?;
-        if !engine
-            .metadata()
-            .supported_variants
-            .iter()
-            .any(|variant| variant == &self.variant)
-        {
-            return Err(Refusal::defect(
-                Reason::EngineFailed,
-                format!(
-                    "engine {engine_id} does not support the {} variant",
-                    self.variant
-                ),
-            ));
-        }
-        Ok(Some(Box::new(EngineJob {
-            engine,
-            engine_id,
-            seat: self.current_seat,
-            turn: self.turn,
-            sender: current.player.clone(),
-            rack: current.rack(),
-            state: (*self.state).clone(),
-            rules: self.rules.clone(),
-        })))
-    }
-
-    /// One engine turn for a caller that owns the game outright, with no lock
-    /// to release: the same job, permit, search and apply the server's
-    /// `run_engine_turn` makes, in one call. The benchmark times it. Returns
-    /// whether an engine took its turn.
-    pub async fn play_engine_turn(
-        &mut self,
-        engines: &EngineRegistry,
-        engine_limit: &Arc<tokio::sync::Semaphore>,
-        engine_timeout: Duration,
-    ) -> Result<bool, Refusal> {
-        let Some(job) = self.engine_job(engines)? else {
-            return Ok(false);
-        };
-        let permit = engine_limit.clone().acquire_owned().await.map_err(|_| {
-            Refusal::defect(Reason::EngineFailed, "the engine limit has been closed")
-        })?;
-        let outcome = search_engine(&job, permit, engine_timeout).await?;
-        self.apply_engine_outcome(&job, outcome)?;
-        Ok(true)
-    }
-
-    /// Applies what an engine chose, through `apply`, as a `GameMessage`
-    /// exactly like a human client's, so the server stays authoritative over
-    /// engine-originated moves as much as human ones. A search that overran
-    /// its budget auto-passes the seat rather than stalling the game. The
-    /// caller holds the game's write lock and has checked, under it, that the
-    /// same engine is still on the same turn.
-    pub fn apply_engine_outcome(
-        &mut self,
-        job: &EngineJob,
-        outcome: EngineOutcome,
-    ) -> Result<(), Refusal> {
-        let (command, compute_us) = self.engine_command(job, outcome);
-        self.apply_measured(command, now_unix_seconds(), Some(compute_us))?;
-        Ok(())
-    }
-
-    /// The command an engine's answer is, with the microseconds the search
-    /// took, which `apply_measured` records as the move's `elapsed_us`.
-    pub fn engine_command(&self, job: &EngineJob, outcome: EngineOutcome) -> (GameCommand, u64) {
-        let (message, compute_us) = match outcome {
-            EngineOutcome::Overran {
-                budget_ms,
-                compute_us,
-            } => {
-                tracing::warn!(
-                    game_id = %self.id,
-                    engine_id = job.engine_id,
-                    seat_number = job.seat,
-                    budget_ms,
-                    "engine exceeded its move budget; auto-passing"
-                );
-                (GameMessage::Pass { seat: job.seat }, compute_us)
-            }
-            EngineOutcome::Chose { action, compute_us } => (
-                match action {
-                    EngineAction::Place(candidate) => GameMessage::Place {
-                        seat: job.seat,
-                        candidate,
-                    },
-                    EngineAction::Pass => GameMessage::Pass { seat: job.seat },
-                    EngineAction::Exchange(tiles) => GameMessage::Exchange {
-                        seat: job.seat,
-                        tiles,
-                    },
-                    EngineAction::Resign => GameMessage::Resign { seat: job.seat },
-                },
-                compute_us,
-            ),
-        };
-        (
-            GameCommand::sent_by(job.sender.clone(), message),
-            compute_us,
-        )
-    }
-
     /// Ends the game via the standard endgame scoring adjustment: every
     /// participant's score is reduced by the value of the tiles left on
     /// their rack, and if `goer_out` went out (emptied their rack while
@@ -1581,93 +1452,6 @@ impl GameSession {
             return self.advance_turn(now);
         }
         None
-    }
-}
-
-/// One engine search, copied out of a game: the engine, the position and the
-/// seat it plays for.
-pub struct EngineJob {
-    engine: Arc<dyn GameEngine>,
-    engine_id: String,
-    /// The seat the engine plays.
-    pub seat: u8,
-    /// The game's turn when the job was taken, to see it is still current.
-    pub turn: i64,
-    sender: Option<PlayerId>,
-    rack: Rack,
-    state: GameState,
-    rules: VariantRules,
-}
-
-/// What a search came to.
-pub enum EngineOutcome {
-    Chose {
-        action: EngineAction,
-        compute_us: u64,
-    },
-    /// The engine had not answered within its budget.
-    Overran { budget_ms: u64, compute_us: u64 },
-}
-
-/// Runs the search on the blocking pool, holding `permit` of `engine_limit`
-/// (D62) until the engine returns, not until the time runs out: a search that
-/// overran and cannot be cancelled still counts. `engine_timeout` starts here,
-/// once the permit is held, so a search that queued for it lost none of its
-/// time. **No lock on any game is held by this function or its caller**
-/// (71-03, *How the version uses Tokio*): the caller took the permit before it
-/// locked anything, and locks the game again afterwards.
-pub async fn search_engine(
-    job: &EngineJob,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    engine_timeout: Duration,
-) -> Result<EngineOutcome, Refusal> {
-    let engine = job.engine.clone();
-    // Boxed: a position is large, and this future is held across awaits.
-    let state_snapshot = Box::new(job.state.clone());
-    let rules_snapshot = Box::new(job.rules.clone());
-    let rack = job.rack;
-    let seat_number = job.seat;
-    let time_budget_ms = engine_timeout.as_millis() as u64;
-    let compute_start = std::time::Instant::now();
-    let outcome = tokio::time::timeout(
-        engine_timeout,
-        tokio::task::spawn_blocking(move || {
-            // Held until the engine returns, however long that is.
-            let _permit = permit;
-            engine.choose_action(EngineRequest {
-                state: &state_snapshot,
-                seat_number,
-                rack: &rack,
-                rules: &rules_snapshot,
-                time_budget_ms: Some(time_budget_ms),
-                // The as-is call is bounded by the timeout above, not
-                // asked to stop; WP A's bot sets this.
-                stop: &std::sync::atomic::AtomicBool::new(false),
-            })
-        }),
-    )
-    .await;
-    // The engine's actual compute time, which excludes the
-    // ENGINE_TURN_BROADCAST_DELAY pacing sleep (run later, in
-    // `run_engine_turns`). It is the move's `elapsed_us`, in place of the
-    // coarse turn duration a human's move records.
-    let compute_us = compute_start.elapsed().as_micros() as u64;
-    match outcome {
-        Ok(Ok(response)) => Ok(EngineOutcome::Chose {
-            action: response.action,
-            compute_us,
-        }),
-        Ok(Err(join_error)) => Err(Refusal::defect(
-            Reason::EngineFailed,
-            format!(
-                "engine {} panicked while choosing a move: {join_error}",
-                job.engine_id
-            ),
-        )),
-        Err(_elapsed) => Ok(EngineOutcome::Overran {
-            budget_ms: time_budget_ms,
-            compute_us,
-        }),
     }
 }
 
@@ -1997,6 +1781,7 @@ impl PositionDtoToRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use game_wire::{GameMessage, PlayerId};
 
     /// A test's clock: a fixed second, so a turn's age is arithmetic.
     const NOW: i64 = 1_800_000_000;

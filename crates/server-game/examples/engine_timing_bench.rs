@@ -1,9 +1,10 @@
 //! Dev-only benchmark: how long `GreedyEngine::choose_action` actually
 //! takes per move, measured across real games (not synthetic positions) —
-//! plays engine-vs-engine games start to finish via the exact same
-//! `GameSession::play_engine_turn`, which makes the search production Bot
-//! Showdown games use (`engine_job`, `search_engine`, `apply_engine_outcome`),
-//! timing each call. Never built or run as part of the shipped
+//! plays engine-vs-engine games start to finish through the decision the
+//! server's bots make (`game_wire::Turn`, on the view `GameSession::view_as`
+//! gives an engine seat) and the `apply` they submit to, timing each turn. The
+//! bots' permit, thread and timeout are left out, as they are not the engine's
+//! cost. Never built or run as part of the shipped
 //! server/image (examples aren't part of the release binary) — this is a
 //! `cargo run --example` tool only.
 //!
@@ -28,18 +29,20 @@ use api::{GameStatus, SeatKind};
 use game_wire::GameMessage;
 use rules_shared::MoveGenerator as _;
 use rules_shared::VariantRules;
-use server_game::game_state::{EngineRegistry, GameCommand, GameSession, Seat};
+use server_game::game_state::{
+    EngineRegistry, GameCommand, GameSession, PlayerLookup, Seat, Viewer,
+};
 
 const RESULTS_CSV_HEADER: &str = "timestamp_unix_seconds,git_commit,host,edition,num_games,games_completed,samples,min_ms,q1_ms,median_ms,mean_ms,q3_ms,p95_ms,p99_ms,max_ms,first_move_median_ms,first_move_mean_ms,first_move_max_ms,cpu_median_ms,cpu_mean_ms,cpu_p99_ms,run_wall_s,steal_ms,steal_pct_of_capacity,cpu_model,cores,slow_moves,slow_cpu_starved\n";
 
 /// CPU time consumed by this process so far, in milliseconds.
 ///
 /// `CLOCK_PROCESS_CPUTIME_ID`, not `CLOCK_THREAD_CPUTIME_ID`, and the
-/// difference is the whole measurement: `play_engine_turn` hands the
-/// search to `tokio::task::spawn_blocking`, so it runs on a *different*
-/// thread. Reading the calling thread's clock would report a move as costing
-/// no CPU at all. Nothing else in the process is doing work while a move is
-/// being timed, so the process clock attributes it correctly.
+/// difference is the whole measurement: an engine may use a thread other than
+/// the caller's (the server's bots search on the blocking pool), and reading the
+/// calling thread's clock would then report a move as costing no CPU at all.
+/// Nothing else in the process is doing work while a move is being timed, so
+/// the process clock attributes it correctly.
 fn process_cpu_ms() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -247,8 +250,7 @@ fn append_result_row(row: &str) -> std::io::Result<std::path::PathBuf> {
 
 const ENGINE_ID: &str = "greedy-v1";
 const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
-// Defensive cap matching production's own MAX_ENGINE_TURNS_PER_TRIGGER, in
-// case a future rules bug ever made a game fail to terminate.
+// Defensive cap, in case a future rules bug ever made a game fail to terminate.
 const MAX_TURNS_PER_GAME: usize = 500;
 
 fn engine_participant(_seat_number: u8, display_name: &str) -> Seat {
@@ -282,8 +284,8 @@ async fn main() {
         .unwrap_or_else(|| panic!("unknown edition '{edition}' — see VariantRules::EDITION_NAMES"));
 
     let engines = EngineRegistry::default();
-    // One game at a time here, so a one-permit limit never makes it wait.
-    let engine_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let engine = engines.find(ENGINE_ID).expect("the engine is registered");
+    let no_stop = std::sync::atomic::AtomicBool::new(false);
     let mut samples_ms: Vec<f64> = Vec::new();
     // The opening move of a game is a distinct population: an empty board
     // with no anchors, and the first turn to touch any lazily-built shared
@@ -330,6 +332,14 @@ async fn main() {
         )
         .expect("a new game starts");
 
+        // One player for each seat, as the server starts one for each bot.
+        let mut players: Vec<_> = (0..2)
+            .map(|_| {
+                engine
+                    .start(engine.default_level())
+                    .expect("a default level starts")
+            })
+            .collect();
         for turn in 0..MAX_TURNS_PER_GAME {
             let seat = game.current_seat as usize;
             let (blanks, rack_tiles) = game
@@ -359,10 +369,31 @@ async fn main() {
             };
             let cpu_before = process_cpu_ms();
             let before = Instant::now();
-            let advanced = game
-                .play_engine_turn(&engines, &engine_limit, ENGINE_TURN_TIMEOUT)
-                .await
-                .expect("engine turn should not error in a clean engine-vs-engine game");
+            let seat_id = game.seats()[seat].id;
+            let view = game
+                .view_as(Some(&Viewer::EngineSeat(seat_id)), &PlayerLookup::default())
+                .expect("a known variant");
+            let message = game_wire::take_turn(
+                &mut *players[seat],
+                &view,
+                game.current_seat,
+                Some(ENGINE_TURN_TIMEOUT),
+                &no_stop,
+            );
+            let advanced = match message {
+                Some(message) => {
+                    game.apply(
+                        GameCommand::sent_by(None, message),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .expect("after the epoch")
+                            .as_secs() as i64,
+                    )
+                    .expect("engine turn should not error in a clean engine-vs-engine game");
+                    true
+                }
+                None => false,
+            };
             let elapsed_ms = before.elapsed().as_secs_f64() * 1000.0;
             let cpu_elapsed_ms = process_cpu_ms() - cpu_before;
             if turn == 0 {

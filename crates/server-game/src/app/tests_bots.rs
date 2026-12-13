@@ -1,0 +1,187 @@
+//! The server's bots (71-06, *The model*): one bot for each engine seat of a
+//! game under way, started where a change puts the game in play and for the
+//! games loaded at start-up, seeing the game as a person in its seat would, and
+//! able to move for its own seat alone. The permit and the time are tested in
+//! `tests_engine_limit.rs`.
+
+use super::tests::{create_test_state, send_json_auth, test_database_url, wait_for_game};
+use super::tests_game_lock::another_game;
+use super::*;
+use axum::http::Method;
+use game_wire::{GameLink, GameUpdate, SeatRack, SubmitError};
+
+/// A game of a person (seat 0) and Greedy (seat 1), as the route makes it,
+/// waiting; and the engine seat's id.
+async fn waiting_with_greedy(state: &AppState, creator: &str) -> (String, SeatId, String) {
+    let (created, token) = another_game(build_router(state.clone()), creator).await;
+    let seat = {
+        let game = state.read_game(&created.id).await.expect("the game exists");
+        game.seats()
+            .iter()
+            .find(|seat| seat.kind == api::SeatKind::Engine)
+            .expect("an engine seat")
+            .id
+    };
+    (created.id, seat, token)
+}
+
+async fn start(state: &AppState, game_id: &str, token: &str) {
+    let response = send_json_auth(
+        build_router(state.clone()),
+        Method::POST,
+        &format!("/games/{game_id}/start"),
+        Some(token),
+        &StartGameRequest::default(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_start_starts_one_bot_for_each_engine_seat_and_never_a_second() {
+    let state = create_test_state(&test_database_url()).await;
+    let (game_id, seat, token) = waiting_with_greedy(&state, "Ada").await;
+    assert_eq!(state.bots.count(), 0, "a game not started has no bot");
+
+    start(&state, &game_id, &token).await;
+    assert!(state.bots.is_running(&game_id, seat));
+    assert_eq!(state.bots.count(), 1);
+
+    bots::ensure_bot(&state, &game_id, seat);
+    bots::ensure_bot(&state, &game_id, seat);
+    assert_eq!(state.bots.count(), 1, "one bot for one seat");
+}
+
+#[tokio::test]
+async fn a_bot_ends_with_its_game_and_frees_its_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let (game_id, seat, token) = waiting_with_greedy(&state, "Bea").await;
+    start(&state, &game_id, &token).await;
+    assert!(state.bots.is_running(&game_id, seat));
+
+    assert!(delete_game(&state, &game_id).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while state.bots.is_running(&game_id, seat) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the bot ends when its game is deleted");
+}
+
+#[tokio::test]
+async fn a_bot_ends_when_its_game_is_over() {
+    let state = create_test_state(&test_database_url()).await;
+    let (game_id, seat, token) = waiting_with_greedy(&state, "Cleo").await;
+    start(&state, &game_id, &token).await;
+    // The person resigns: the game is over, which is a change the bot is told of.
+    game_service::submit(
+        &state,
+        &game_id,
+        game_service::Submission::new(GameCommand::player(GameMessage::Resign { seat: 0 })),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the person resigns"));
+    wait_for_game(&state, &game_id, "the game is over", |game| {
+        game.status != api::GameStatus::Active
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while state.bots.is_running(&game_id, seat) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the bot ends when its game is over");
+}
+
+/// The games a server loads that are already under way get their bots, so an
+/// engine already on turn is played.
+#[tokio::test]
+async fn the_server_starts_a_bot_for_each_game_it_loads_under_way() {
+    let database_url = test_database_url();
+    let first = create_test_state(&database_url).await;
+    let (game_id, _, _) = waiting_with_greedy(&first, "Dot").await;
+    {
+        // Put in play with the engine on turn, as a restart finds a game.
+        let mut game = first.lock_game(&game_id).await.expect("the game exists");
+        game.put_in_play();
+        game.current_seat = 1;
+        let mut saved = GameSession::clone(&game);
+        saved.set_unsaved(false);
+        persistence::save_game_logged(&first.db, &saved, None)
+            .await
+            .expect("saved");
+    }
+    drop(first);
+
+    let second = create_test_state(&database_url).await;
+    assert_eq!(
+        second.bots.count(),
+        0,
+        "nothing is started before the server says"
+    );
+    second.resume_bots().await;
+    wait_for_game(&second, &game_id, "the engine has moved", |game| {
+        game.moves.iter().any(|record| record.seat_number == 1)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_bot_is_shown_its_own_rack_and_only_the_count_of_the_others() {
+    let state = create_test_state(&test_database_url()).await;
+    let (game_id, seat, token) = waiting_with_greedy(&state, "Eve").await;
+    start(&state, &game_id, &token).await;
+
+    let mut link = bots::InProcessLink::open(&state, &game_id, seat)
+        .await
+        .expect("an engine seat may watch its game");
+    let GameUpdate::Game { view, .. } = link.on_event().await.expect("the opening view") else {
+        panic!("a game's state");
+    };
+    let racks: Vec<(bool, SeatId)> = view
+        .seats
+        .iter()
+        .map(|shown| match &shown.state {
+            game_wire::SeatState::Playing { rack, .. } => {
+                (matches!(rack, SeatRack::Visible(_)), shown.id)
+            }
+            other => panic!("a seat in play, not {other:?}"),
+        })
+        .collect();
+    for (visible, id) in racks {
+        assert_eq!(visible, id == seat, "only the bot's own rack is shown");
+    }
+}
+
+#[tokio::test]
+async fn a_bot_may_move_for_its_own_seat_alone_and_only_by_playing() {
+    let state = create_test_state(&test_database_url()).await;
+    let (game_id, seat, token) = waiting_with_greedy(&state, "Fay").await;
+    start(&state, &game_id, &token).await;
+    let link = bots::InProcessLink::open(&state, &game_id, seat)
+        .await
+        .expect("an engine seat may watch its game");
+    let id = game_wire::GameId(game_id.clone());
+
+    for message in [
+        // The person's seat, which is not the bot's.
+        GameMessage::Resign { seat: 0 },
+        // Not a move at all.
+        GameMessage::Abort,
+        GameMessage::ChatPosted {
+            body: "hi".to_string(),
+        },
+    ] {
+        match link.submit(id.clone(), message.clone()).await {
+            Err(SubmitError::Refused(error)) => {
+                assert_eq!(error.reason, Some(Reason::NotYourSeat), "{message:?}");
+            }
+            other => panic!("{message:?} should be refused, got {other:?}"),
+        }
+    }
+    let game = state.read_game(&game_id).await.expect("the game exists");
+    assert_eq!(game.status, api::GameStatus::Active);
+    assert!(game.moves.is_empty(), "nothing was applied");
+}

@@ -10,7 +10,7 @@ api = { path = "../api" }
 argon2 = "0.5"
 axum = { version = "0.8", features = ["ws", "macros"] }
 engine-core = { path = "../engine-core" }
-game-wire = { path = "../game-wire" }
+game-wire = { path = "../game-wire", features = ["bot"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rules-shared = { path = "../rules-shared" }

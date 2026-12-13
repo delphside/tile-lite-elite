@@ -146,17 +146,20 @@ pub(crate) async fn add_seat_to_game(
             )
             .resolving(lookup),
         )
+        .with_snapshot()
         .viewed_by(Some(&caller_player_id)))
     })
     .await?;
 
     // The seat's invitation goes out with it, after the game's lock is let
     // go: the email talks to an external service.
-    let added = match accepted.applied.event {
-        Some(GameEvent::SeatAdded { seat }) => state
-            .read_saved_game(&game_id)
-            .await?
-            .and_then(|game| game.seat(seat).cloned()),
+    // Read from the game as the change left it, not from a second read of the
+    // game: the change has happened, so nothing after it may answer 503.
+    let added = match &accepted.applied.event {
+        Some(GameEvent::SeatAdded { seat }) => accepted
+            .snapshot
+            .as_ref()
+            .and_then(|game| game.seat(*seat).cloned()),
         _ => None,
     };
     if let Some(added) = added {

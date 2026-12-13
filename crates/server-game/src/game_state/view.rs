@@ -32,6 +32,40 @@ use rules_shared::Position;
 
 use super::{GameSession, SeatState, ViewerAccess, resolve_viewer_access};
 
+/// Who a view is built for: an account, or, until bot accounts exist
+/// (migration 0009 adds them), the engine seat a bot plays. A seat with no
+/// account cannot be named by a `PlayerId`, so the bot's identity as a viewer
+/// is the seat's own id, which is stable across the start's renumbering. The
+/// engine seat sees what any participant sees: its own rack and the chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Viewer {
+    Account(PlayerId),
+    EngineSeat(game_wire::SeatId),
+}
+
+impl From<&PlayerId> for Viewer {
+    fn from(account: &PlayerId) -> Self {
+        Viewer::Account(account.clone())
+    }
+}
+
+impl Viewer {
+    /// The viewer's tier in `game` as it now stands; `Rejected` where the
+    /// account has no place in it or the engine seat is not in it.
+    pub fn access(&self, game: &GameSession) -> ViewerAccess {
+        match self {
+            Viewer::Account(account) => resolve_viewer_access(game, Some(account.0.as_str())),
+            Viewer::EngineSeat(id) => game
+                .seats
+                .iter()
+                .find(|seat| seat.id == *id && seat.kind == api::SeatKind::Engine)
+                .map_or(ViewerAccess::Rejected, |seat| ViewerAccess::Participant {
+                    seat_number: seat.number,
+                }),
+        }
+    }
+}
+
 /// What a game shows of each account it mentions: the display name and the
 /// rating, looked up when a view is built and never copied into the game
 /// (71-05, *The interface layer*). The caller reads them from Accounts and
@@ -89,8 +123,22 @@ impl GameSession {
     /// not carried from when a stream opened: the start renumbers the seats,
     /// and a viewer's tier follows their seat.
     pub fn view_for(&self, viewer: Option<&PlayerId>, players: &PlayerLookup) -> Option<GameView> {
+        self.view_as(viewer.map(Viewer::from).as_ref(), players)
+    }
+
+    /// [`view_for`](Self::view_for) for any kind of viewer: what a bot's seat
+    /// is shown is what an account in that seat would be.
+    pub fn view_as(&self, viewer: Option<&Viewer>, players: &PlayerLookup) -> Option<GameView> {
         let variant = Variant::new(&self.variant)?;
-        let access = resolve_viewer_access(self, viewer.map(|viewer| viewer.0.as_str()));
+        let access = viewer.map_or(ViewerAccess::Rejected, |viewer| viewer.access(self));
+        let engine_seat = match viewer {
+            Some(Viewer::EngineSeat(id)) => Some(*id),
+            _ => None,
+        };
+        let viewer = match viewer {
+            Some(Viewer::Account(account)) => Some(account),
+            _ => None,
+        };
         let viewer_is_creator = viewer
             .is_some_and(|viewer| self.creator_player_id.as_deref() == Some(viewer.0.as_str()));
 
@@ -100,7 +148,16 @@ impl GameSession {
             .map(|seat| SeatView {
                 id: seat.id,
                 number: seat.number,
-                player: seat.player.clone(),
+                // A seat the account holds, or one named for it by name, shows
+                // it. A declined or withdrawn email seat keeps the addressee on
+                // the seat for the game's own sake, and shows it to that
+                // account alone: until accepted, the creator sees the address
+                // and never the account behind it (INV-6).
+                player: seat.player.clone().filter(|player| {
+                    seat.holder().is_some()
+                        || matches!(seat.invitation, Some(super::Invitation::ByName { .. }))
+                        || viewer.is_some_and(|viewer| viewer == player)
+                }),
                 state: match &seat.state {
                     SeatState::Invited { .. } => ViewSeatState::Invited(
                         seat.invitation_seen_by(viewer, viewer_is_creator)
@@ -112,7 +169,9 @@ impl GameSession {
                     SeatState::Declined => ViewSeatState::Declined,
                     SeatState::Withdrawn => ViewSeatState::Withdrawn,
                     SeatState::Playing { rack, score } => ViewSeatState::Playing {
-                        rack: if viewer.is_some() && seat.holder() == viewer.map(|v| v.0.as_str()) {
+                        rack: if engine_seat == Some(seat.id)
+                            || (viewer.is_some() && seat.holder() == viewer.map(|v| v.0.as_str()))
+                        {
                             SeatRack::Visible(*rack)
                         } else {
                             SeatRack::Hidden(rack.count())

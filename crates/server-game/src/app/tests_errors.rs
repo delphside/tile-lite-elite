@@ -473,6 +473,55 @@ async fn the_delete_user_refusal_keeps_its_blocking_games() {
     assert_eq!(body["blocking_games"][0]["id"], game.game.id);
 }
 
+/// DEL-2, defensively: a game whose log names the account blocks its deletion,
+/// as an actor and as a chat event's payload, though nothing else in the game
+/// does, and the refusal names the game (DEL-6).
+#[tokio::test]
+async fn an_account_a_games_log_names_cannot_be_deleted() {
+    for (actor, kind, payload) in [
+        (Some("{id}"), "placed", "{}"),
+        (
+            None,
+            "chat_posted",
+            r#"{"kind":"chat_posted","player":"{id}"}"#,
+        ),
+    ] {
+        let (app, state) = fresh_app().await;
+        let game = create_two_human_game_waiting(app.clone()).await;
+        let zed = register(&app, "Zed").await.player_id;
+        let delete = |app: Router| {
+            let zed = zed.clone();
+            async move {
+                read(
+                    send_admin::<()>(
+                        app,
+                        Method::DELETE,
+                        &format!("/admin/users/{zed}"),
+                        crate::app::tests::loopback_peer(),
+                        None,
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        sqlx::query(
+            "insert into game_events (game_id, seq, version, kind, actor_id, payload_json, created_at)
+             values (?1, 1000, 1000, ?2, ?3, ?4, 0)",
+        )
+        .bind(&game.game.id)
+        .bind(kind)
+        .bind(actor.map(|a| a.replace("{id}", &zed)))
+        .bind(payload.replace("{id}", &zed))
+        .execute(&state.db)
+        .await
+        .expect("the log row is inserted");
+        let reply = delete(app.clone()).await;
+        let body = assert_problem(&reply, Reason::AccountHasGames);
+        assert_eq!(body["blocking_games"][0]["id"], game.game.id, "{kind}");
+    }
+}
+
 #[tokio::test]
 async fn a_refusal_from_outside_loopback_answers_the_admin_reason() {
     let (app, _state) = fresh_app().await;
@@ -1610,10 +1659,18 @@ mod websocket {
     }
 }
 
-// --- T6: an engine's fault is a defect, said in the one sentence ------------------
+// --- T6: an engine's fault is the bot's problem, and a person's request never sees it ---
 
 /// An engine that always panics, under the id the registry already lists.
 struct PanickingEngine(engine_core::EngineMetadata);
+
+struct PanickingPlayer;
+
+impl engine_core::EnginePlayer for PanickingPlayer {
+    fn choose_action(&mut self, _: engine_core::EngineRequest<'_>) -> engine_core::EngineResponse {
+        panic!("the engine blew up on its own words")
+    }
+}
 
 impl engine_core::GameEngine for PanickingEngine {
     fn metadata(&self) -> &engine_core::EngineMetadata {
@@ -1636,13 +1693,20 @@ impl engine_core::GameEngine for PanickingEngine {
         &self,
         _: engine_core::Level,
     ) -> Result<Box<dyn engine_core::EnginePlayer>, engine_core::LevelError> {
-        unreachable!("the as-is server calls choose_action, not start")
+        Ok(Box::new(PanickingPlayer))
     }
 }
 
-/// A started game, a human and the engine, with the engine to move.
-async fn engine_to_move(panicking: bool) -> (AppState, String) {
+/// A started game, a human and the engine: the human's pass puts the engine on
+/// turn, and the answer to it is the human's own.
+async fn engine_to_move(panicking: bool) -> (AppState, String, StatusCode) {
     let mut state = create_test_state(&test_database_url()).await;
+    if panicking {
+        let metadata = engine_core::GameEngine::metadata(&engine_core::GreedyEngine::new()).clone();
+        state.engines = crate::game_state::EngineRegistry {
+            engines: vec![std::sync::Arc::new(PanickingEngine(metadata))],
+        };
+    }
     let app = build_router_with(state.clone(), Router::new());
     let ann = register(&app, "Ann").await.session_token;
     let engine = CreateSeatRequest {
@@ -1664,7 +1728,6 @@ async fn engine_to_move(panicking: bool) -> (AppState, String) {
     )
     .await;
     let game_id = created.json()["id"].as_str().unwrap().to_string();
-    // Started with the engine that works; the registry is swapped after.
     call(
         &app,
         Method::POST,
@@ -1673,82 +1736,69 @@ async fn engine_to_move(panicking: bool) -> (AppState, String) {
         Some(json!({})),
     )
     .await;
-    {
-        let mut game = state
+    let current = {
+        let game = state
             .lock_game(&game_id)
             .await
             .expect("the game is in memory");
         assert_eq!(game.status, api::GameStatus::Active);
-        game.current_seat = 1;
-    }
-    if panicking {
-        let metadata = engine_core::GameEngine::metadata(&engine_core::GreedyEngine::new()).clone();
-        state.engines = crate::game_state::EngineRegistry {
-            engines: vec![std::sync::Arc::new(PanickingEngine(metadata))],
-        };
-    }
-    (state, game_id)
-}
-
-/// The route that runs the engine's turn the way a handler does, so the answer
-/// goes through the request-ID layer and the body is the real one.
-fn engine_route(state: AppState) -> Router {
-    let extra = Router::new().route(
-        "/__engine/{id}",
-        get(
-            |State(state): State<AppState>, Path(id): Path<String>| async move {
-                games::run_engine_turns(&state, &id).await?;
-                Ok::<_, ApiProblem>("played")
-            },
-        ),
-    );
-    build_router_with(state, extra)
+        game.current_seat
+    };
+    assert_eq!(current, 0, "the human moves first");
+    let answer = call(
+        &app,
+        Method::POST,
+        &format!("/games/{game_id}/actions"),
+        Some(&ann),
+        Some(json!({"seat_number": 0, "action": {"type": "pass"}})),
+    )
+    .await;
+    (state, game_id, answer.status)
 }
 
 #[tokio::test]
-async fn an_engine_that_panics_answers_the_one_sentence_and_logs_the_cause() {
+async fn an_engine_that_panics_leaves_the_seat_on_turn_and_never_fails_a_persons_request() {
     let log = start_capturing_log_on_this_thread();
-    let (state, game_id) = engine_to_move(true).await;
-    let app = engine_route(state);
-    let reply = call(
-        &app,
-        Method::GET,
-        &format!("/__engine/{game_id}"),
-        None,
-        None,
-    )
-    .await;
-    let body = assert_problem(&reply, Reason::EngineFailed);
-    assert_eq!(body["detail"], INTERNAL_MESSAGE);
-    for word in ["greedy-v1", "panicked", "blew up"] {
-        assert!(
-            !reply.text.to_lowercase().contains(word),
-            "{word}: {}",
-            reply.text
-        );
-    }
+    let (state, game_id, answer) = engine_to_move(true).await;
+    assert_eq!(
+        answer,
+        StatusCode::OK,
+        "the person's pass is answered as saved, whatever the engine does next"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !log.text().contains("engine panicked while choosing a move") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the panic should be logged");
     let logged = log.text();
     let line = logged
         .lines()
-        .find(|line| line.contains("a game rule reached a state it should not"))
-        .unwrap_or_else(|| panic!("no defect line in {logged}"));
+        .find(|line| line.contains("engine panicked while choosing a move"))
+        .expect("the line");
     assert!(line.contains("ERROR"), "{line}");
     assert!(
-        line.contains("greedy-v1") && line.contains("blew up"),
+        line.contains(&game_id) && line.contains("blew up"),
         "{line}"
     );
-    assert!(line.contains(&reply.request_id()), "{line}");
+    let game = state.lock_game(&game_id).await.expect("the game exists");
+    assert_eq!(game.current_seat, 1, "the seat stays on turn");
+    assert_eq!(game.moves.len(), 1, "only the person's pass was recorded");
+    drop(game);
 
-    // The same turn, with an engine that works, is served.
-    let (state, game_id) = engine_to_move(false).await;
-    let app = engine_route(state);
-    let ok = call(
-        &app,
-        Method::GET,
-        &format!("/__engine/{game_id}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    // The same turn, with an engine that works, is played.
+    let (state, game_id, _) = engine_to_move(false).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let game = state.lock_game(&game_id).await.expect("the game exists");
+            if game.moves.iter().any(|record| record.seat_number == 1) {
+                break;
+            }
+            drop(game);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the working engine should play");
 }

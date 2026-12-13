@@ -1,5 +1,5 @@
 use super::*;
-use crate::game_state::{Applied, PlayerLookup};
+use crate::game_state::{Applied, PlayerLookup, Viewer};
 use game_wire::{GameId, GameUpdate};
 use tokio::sync::watch;
 
@@ -9,7 +9,7 @@ use tokio::sync::watch;
 /// service calls it once a change is in the database, and never for an answer
 /// that changed nothing or for a hide or a reminder, which no client is shown.
 ///
-/// This is the old transport, which the served ui reads until step 10 moves it
+/// This is the old transport, which the served ui reads until the ui moves
 /// onto [`updates_for`]; both are driven from the one place the Game service
 /// publishes. The event's type here is the old envelope's: `GameFinished`
 /// where the change ended the game (an abort too), `GameStarted` for the
@@ -44,13 +44,6 @@ pub(crate) enum Feed {
 }
 
 /// One published state of a game.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the in-process link (step 7) and the new routes (step 10)"
-    )
-)]
 pub(crate) struct Published {
     pub(crate) version: i64,
     /// The game after the change. Never a game with an unsaved change: it is
@@ -64,7 +57,7 @@ pub(crate) struct Published {
     pub(crate) because: Option<api::game::GameEventDto>,
 }
 
-type Feeds = std::sync::Mutex<HashMap<String, watch::Sender<Feed>>>;
+pub(crate) type Feeds = std::sync::Mutex<HashMap<String, watch::Sender<Feed>>>;
 
 fn lock_feeds(feeds: &Feeds) -> std::sync::MutexGuard<'_, HashMap<String, watch::Sender<Feed>>> {
     // The map is changed in one statement at a time, so a panic elsewhere
@@ -101,13 +94,6 @@ impl AppState {
 
     /// A receiver on the game's channel, which has already seen its current
     /// value; `None` for a game with no channel (none, or deleted).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the in-process link (step 7) and the new routes (step 10)"
-        )
-    )]
     pub(crate) fn subscribe_feed(&self, game_id: &str) -> Option<watch::Receiver<Feed>> {
         lock_feeds(&self.feeds)
             .get(game_id)
@@ -149,7 +135,7 @@ pub(crate) async fn publish_to_watchers(
 /// Accounts and the rating from Ratings. A name that cannot be read falls back
 /// to the one the game itself recorded, and an account the game has no name
 /// for is left out of the view's `players`.
-async fn lookup_players(state: &AppState, game: &GameSession) -> PlayerLookup {
+pub(crate) async fn lookup_players(state: &AppState, game: &GameSession) -> PlayerLookup {
     let mut lookup = PlayerLookup::default();
     for id in game.mentioned_players() {
         let recorded = || {
@@ -193,17 +179,11 @@ async fn lookup_players(state: &AppState, game: &GameSession) -> PlayerLookup {
 
 /// What one account is told of one game, from the channel (71-06). Read with
 /// [`GameUpdates::next`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the in-process link (step 7) and the new routes (step 10)"
-    )
-)]
 pub(crate) struct GameUpdates {
     feed: watch::Receiver<Feed>,
+    feeds: Arc<Feeds>,
     game_id: String,
-    viewer: PlayerId,
+    viewer: Viewer,
     /// The version last yielded: a state at or below it is never yielded, so a
     /// receiver sees versions only forward.
     last_version: i64,
@@ -226,18 +206,12 @@ pub(crate) struct GameUpdates {
 ///   it is in memory: it is reloaded first, and a reader whose reload failed is
 ///   told 503 until the stored row can be read. What is published was saved.
 /// - An account with no seat in the game and not its creator is refused.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the in-process link (step 7) and the new routes (step 10)"
-    )
-)]
 pub(crate) async fn updates_for(
     state: &AppState,
     game_id: &str,
-    viewer: &PlayerId,
+    viewer: impl Into<Viewer>,
 ) -> Result<GameUpdates, ApiProblem> {
+    let viewer: Viewer = viewer.into();
     let not_found = || ApiProblem::new(Reason::GameNotFound, "Game not found");
     let feed = state.subscribe_feed(game_id).ok_or_else(not_found)?;
     // `read_game` reloads a game a failed save left `unsaved`, so a reader
@@ -251,21 +225,22 @@ pub(crate) async fn updates_for(
             .ok_or_else(not_found)?;
         Arc::new(GameSession::clone(&guard))
     };
-    if resolve_viewer_access(&game, Some(&viewer.0)) == ViewerAccess::Rejected {
+    if viewer.access(&game) == ViewerAccess::Rejected {
         return Err(ApiProblem::new(
             Reason::NotInGame,
             "Only a player in this game can watch it live",
         ));
     }
     let players = lookup_players(state, &game).await;
-    let view = game.view_for(Some(viewer), &players).ok_or_else(|| {
+    let view = game.view_as(Some(&viewer), &players).ok_or_else(|| {
         tracing::error!(game_id, "a game's variant is unknown to this build");
         ApiProblem::internal()
     })?;
     Ok(GameUpdates {
         feed,
+        feeds: state.feeds.clone(),
         game_id: game_id.to_string(),
-        viewer: viewer.clone(),
+        viewer,
         last_version: view.version,
         opening: Some(GameUpdate::Game {
             view,
@@ -275,17 +250,32 @@ pub(crate) async fn updates_for(
     })
 }
 
+/// **The last subscriber to leave takes the published game with it** (71-06):
+/// the channel holds a full clone of the game, which nothing reads once nobody
+/// listens, so it is replaced with `Idle`. Done under the registry's lock,
+/// which a subscriber and a publisher also take, so a subscriber that joins
+/// after reads the game itself, and one that joined before is still counted.
+impl Drop for GameUpdates {
+    fn drop(&mut self) {
+        if let Some(sender) = lock_feeds(&self.feeds).get(&self.game_id) {
+            // This receiver is still counted: it is the last if it is alone.
+            if sender.receiver_count() <= 1 {
+                sender.send_if_modified(|feed| match feed {
+                    Feed::State(_) => {
+                        *feed = Feed::Idle;
+                        true
+                    }
+                    Feed::Idle | Feed::Removed => false,
+                });
+            }
+        }
+    }
+}
+
 impl GameUpdates {
     /// The next update, waiting for it; `None` once the stream has ended: the
     /// game was removed (after `GameRemoved`), the account no longer has a
     /// place in it, or the server is stopping.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the in-process link (step 7) and the new routes (step 10)"
-        )
-    )]
     pub(crate) async fn next(&mut self) -> Option<GameUpdate> {
         if let Some(opening) = self.opening.take() {
             return Some(opening);
@@ -307,15 +297,13 @@ impl GameUpdates {
                 Feed::State(_) => continue,
             };
             // Tier follows the account's seat as the game now stands.
-            if resolve_viewer_access(&published.game, Some(&self.viewer.0))
-                == ViewerAccess::Rejected
-            {
+            if self.viewer.access(&published.game) == ViewerAccess::Rejected {
                 self.ended = true;
                 return None;
             }
             let Some(view) = published
                 .game
-                .view_for(Some(&self.viewer), &published.players)
+                .view_as(Some(&self.viewer), &published.players)
             else {
                 tracing::error!(game_id = %published.game.id, "a game's variant is unknown to this build");
                 self.ended = true;
