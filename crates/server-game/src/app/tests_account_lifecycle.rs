@@ -725,7 +725,7 @@ async fn hiding_a_game_does_not_make_its_players_deletable() {
 
 // =================================== deleting when no game is in the way
 
-async fn count(state: &AppState, sql: &str, id: &str) -> i64 {
+async fn count(state: &AppState, sql: &'static str, id: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(sql)
         .bind(id)
         .fetch_one(&state.db)
