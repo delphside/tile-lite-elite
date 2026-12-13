@@ -107,8 +107,10 @@ start_web() {
     sleep 1
 
     echo "Starting web dev server..."
-    cd "$REPO_DIR/crates/ui"
-    nohup env RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 ~/.cargo/bin/dx serve --platform web --port 8080 >"$LOGDIR/web.log" 2>&1 &
+    # From the workspace root, naming the package: dx 0.7 resolves the
+    # workspace's default-members against the working directory.
+    cd "$REPO_DIR"
+    nohup env RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 ~/.cargo/bin/dx serve --package tile-lite-elite-ui --platform web --port 8080 >"$LOGDIR/web.log" 2>&1 &
     echo $! > "$PIDFILE_WEB"
     echo "✓ Web dev server started (PID $!)"
     sleep 3
@@ -220,8 +222,8 @@ dev() {
     sleep 2
     
     # Start web in background
-    cd "$REPO_DIR/crates/ui"
-    env RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 ~/.cargo/bin/dx serve --platform web --port 8080 &
+    cd "$REPO_DIR"
+    env RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 ~/.cargo/bin/dx serve --package tile-lite-elite-ui --platform web --port 8080 &
     WEB_PID=$!
     sleep 3
     
