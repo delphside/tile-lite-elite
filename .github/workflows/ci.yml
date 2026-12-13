@@ -266,9 +266,9 @@ jobs:
   # - A pull request asks whether its diff reaches the image (`touches`), and
   #   e2e does not run where it does not.
   # - A push to a branch whose run is the CI verdict (`[release.verdict]`'s
-  #   branches: `main`, `release/*`, `emergency-*`, but not an emergency's
-  #   `emergency-base-*`, which is production's commit, already released and
-  #   only a pull request's base: docs/4.3.6) asks whether e2e must run
+  #   branches: `main`, `release/*`, `emergency-*`; an emergency's base
+  #   branch is named `base-for-emergency-*` so that it is none of them:
+  #   docs/4.3.6) asks whether e2e must run
   #   the suite (`run_e2e`), by `scripts/deliver/e2e-needed.sh`
   #   (delphside/programme#348, D4 and D5): not where nothing the push brings
   #   ships and the previous tip's verdict passed, as the version bump after a
@@ -283,8 +283,7 @@ jobs:
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      (startsWith(github.ref, 'refs/heads/emergency-') &&
-      !startsWith(github.ref, 'refs/heads/emergency-base-'))))
+      startsWith(github.ref, 'refs/heads/emergency-')))
     permissions:
       contents: read
       actions: read
@@ -326,9 +325,9 @@ jobs:
     # release branch already runs e2e when it reaches the image, because
     # `pull_request` matches whatever the base is; what the push branch of the
     # condition covers is the **push** the merge itself makes, unconditionally
-    # — #344 R2's own reason: merge-to-release.sh reads that run with
-    # `--require e2e`, and a push that happened to carry only documents must
-    # still produce a real verdict rather than a correctly-skipped one.
+    # — #344 R2's own reason: merge-to-release.sh judges the tip by that run's
+    # verdict, so every such push must produce one. Where it ships nothing,
+    # the job still runs and concludes `success` (below), never `skipped`.
     #
     # `always()` because `touches-image` does not run for a manual dispatch and
     # is then skipped — without it, a job-level `if` treats a skipped need the
@@ -347,8 +346,7 @@ jobs:
         (github.event_name == 'push' && needs.touches-image.result == 'success' &&
         (github.ref == 'refs/heads/main' ||
         startsWith(github.ref, 'refs/heads/release/') ||
-        (startsWith(github.ref, 'refs/heads/emergency-') &&
-      !startsWith(github.ref, 'refs/heads/emergency-base-'))))
+        startsWith(github.ref, 'refs/heads/emergency-')))
       )
     # Whether the suite runs: always, except on a push `touches-image` answered
     # `run_e2e=false` for. Compared with 'false', so an empty answer runs the
