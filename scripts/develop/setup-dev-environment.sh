@@ -150,8 +150,8 @@ else
 fi
 rustup target add wasm32-unknown-unknown
 
-echo "==> dioxus-cli (must match crates/ui's dioxus/dioxus-web version)"
-DIOXUS_VERSION="0.6.3"
+echo "==> dioxus-cli (must exactly match the dioxus crate version in Cargo.lock)"
+DIOXUS_VERSION="$(grep -A1 'name = "dioxus"$' Cargo.lock | grep version | head -1 | sed -E 's/.*"(.*)"/\1/')"
 if ! command -v dx >/dev/null 2>&1 || [[ "$(dx --version 2>&1)" != *"$DIOXUS_VERSION"* ]]; then
     cargo install dioxus-cli --version "$DIOXUS_VERSION" --locked
 else
