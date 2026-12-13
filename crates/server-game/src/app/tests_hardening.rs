@@ -3,6 +3,7 @@
 //!
 //! Each test here was shown red before the check it covers existed.
 
+use super::tests_send::*;
 use super::*;
 use crate::app::tests::{
     create_claimed_game_and_second_player, create_test_state, read_json, register_player,
@@ -47,64 +48,33 @@ async fn nobody_may_act_for_an_engine_seat() {
     let app = build_router_for_test().await;
     let (alice, mallory, created) =
         create_claimed_game_and_second_player(app.clone(), SeatKind::Engine).await;
-    let started = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/games/{}/start", created.id),
-        Some(&alice.session_token),
-        &StartGameRequest::default(),
-    )
-    .await;
+    let started = send_start(app.clone(), &alice.session_token, &created.id).await;
     assert_eq!(started.status(), StatusCode::OK);
 
-    let resign_engine = GameActionRequest {
-        seat_number: 1,
-        action: PlayerActionDto::Resign,
-    };
-    let actions = format!("/games/{}/actions", created.id);
-
-    let anonymous = send_json_auth(app.clone(), Method::POST, &actions, None, &resign_engine).await;
+    let anonymous = send_message(
+        app.clone(),
+        None,
+        &created.id,
+        api::game::GameMessageDto::Resign { seat: 1 },
+    )
+    .await;
     assert_eq!(
         anonymous.status(),
         StatusCode::UNAUTHORIZED,
         "no session at all"
     );
 
-    let other = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &actions,
-        Some(&mallory.session_token),
-        &resign_engine,
-    )
-    .await;
+    let other = send_resign(app.clone(), &mallory.session_token, &created.id, 1).await;
     assert_eq!(
         other.status(),
         StatusCode::FORBIDDEN,
         "a player not in the game"
     );
 
-    let creator = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &actions,
-        Some(&alice.session_token),
-        &resign_engine,
-    )
-    .await;
+    let creator = send_resign(app.clone(), &alice.session_token, &created.id, 1).await;
     assert_eq!(creator.status(), StatusCode::FORBIDDEN, "even the creator");
 
-    let no_such_seat = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &actions,
-        Some(&alice.session_token),
-        &GameActionRequest {
-            seat_number: 9,
-            action: PlayerActionDto::Resign,
-        },
-    )
-    .await;
+    let no_such_seat = send_resign(app.clone(), &alice.session_token, &created.id, 9).await;
     assert_eq!(
         no_such_seat.status(),
         StatusCode::FORBIDDEN,
@@ -152,14 +122,7 @@ async fn a_malformed_move_is_refused_at_the_boundary() {
     let app = build_router_for_test().await;
     let (alice, _mallory, created) =
         create_claimed_game_and_second_player(app.clone(), SeatKind::Engine).await;
-    send_json_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/games/{}/start", created.id),
-        Some(&alice.session_token),
-        &StartGameRequest::default(),
-    )
-    .await;
+    send_start(app.clone(), &alice.session_token, &created.id).await;
 
     let cases: Vec<(&str, MoveCandidateDto)> = vec![
         ("a letter outside the alphabet", one_tile("Ñ", 7, 7, 0)),
@@ -223,17 +186,7 @@ async fn a_malformed_move_is_refused_at_the_boundary() {
             "preview of {why} should be refused as malformed"
         );
 
-        let action = send_json_auth(
-            app.clone(),
-            Method::POST,
-            &format!("/games/{}/actions", created.id),
-            Some(&alice.session_token),
-            &GameActionRequest {
-                seat_number: 0,
-                action: PlayerActionDto::Place { candidate },
-            },
-        )
-        .await;
+        let action = send_place(app.clone(), &alice.session_token, &created.id, 0, candidate).await;
         assert_eq!(
             action.status(),
             StatusCode::BAD_REQUEST,
@@ -241,19 +194,14 @@ async fn a_malformed_move_is_refused_at_the_boundary() {
         );
     }
 
-    let exchange = send_json_auth(
+    let exchange = send_exchange(
         app.clone(),
-        Method::POST,
-        &format!("/games/{}/actions", created.id),
-        Some(&alice.session_token),
-        &GameActionRequest {
-            seat_number: 0,
-            action: PlayerActionDto::Exchange {
-                tiles: vec![TileDto::Letter {
-                    letter: "Ñ".to_string(),
-                }],
-            },
-        },
+        &alice.session_token,
+        &created.id,
+        0,
+        vec![TileDto::Letter {
+            letter: "Ñ".to_string(),
+        }],
     )
     .await;
     assert_eq!(
@@ -343,16 +291,8 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
         emails(&open.participants)
     );
 
-    let accepted = send_empty_auth(
-        app.clone(),
-        Method::POST,
-        &format!(
-            "/invitations/{}/accept",
-            open.invitation_id.as_deref().expect("an open invitation")
-        ),
-        Some(&bob.session_token),
-    )
-    .await;
+    assert!(open.invitation_id.is_some(), "an open invitation");
+    let accepted = send_accept(app.clone(), &bob.session_token, &created.id, 1).await;
     assert_eq!(accepted.status(), StatusCode::OK);
 
     let bobs_view: GameStateDto = read_json(

@@ -84,7 +84,11 @@ mod tests_messages;
 #[cfg(test)]
 mod tests_metrics;
 #[cfg(test)]
+mod tests_old_routes;
+#[cfg(test)]
 mod tests_routes;
+#[cfg(test)]
+mod tests_send;
 mod throttle;
 
 use self::admin::*;

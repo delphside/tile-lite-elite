@@ -18,6 +18,7 @@ use super::tests::{
     create_test_state, create_two_human_game, loopback_peer, read_json, register_player,
     send_admin, send_empty_auth, send_json_auth, test_database_url,
 };
+use super::tests_send::*;
 use super::*;
 use api::{CreateSeatRequest, GameStateDto, SeatClaim, SeatKind};
 use axum::http::Method;
@@ -110,19 +111,7 @@ async fn game_rows(state: &AppState, game_id: &str) -> i64 {
 
 /// What a game that never existed answers, for the same request.
 async fn answer_for_no_such_game(app: Router, token: &str) -> (StatusCode, ApiError) {
-    reason_of(
-        send_json_auth(
-            app,
-            Method::POST,
-            "/games/no-such-game/chat",
-            Some(token),
-            &PostChatMessageRequest {
-                body: "hello".to_string(),
-            },
-        )
-        .await,
-    )
-    .await
+    reason_of(send_chat(app, token, "no-such-game", "hello").await).await
 }
 
 #[tokio::test]
@@ -150,19 +139,8 @@ async fn a_message_after_the_game_is_deleted_is_answered_as_for_a_game_that_does
     let chat = tokio::spawn({
         let app = app.clone();
         let token = started.alice.session_token.clone();
-        let uri = format!("/games/{game_id}/chat");
-        async move {
-            send_json_auth(
-                app,
-                Method::POST,
-                &uri,
-                Some(&token),
-                &PostChatMessageRequest {
-                    body: "too late".to_string(),
-                },
-            )
-            .await
-        }
+        let game_id = game_id.clone();
+        async move { send_chat(app, &token, &game_id, "too late").await }
     });
     until_waiting(&busy, 2).await;
 
@@ -219,20 +197,8 @@ async fn a_seat_swap_after_the_game_is_deleted_saves_nothing() {
     until_waiting(&busy, 1).await;
     let swap = tokio::spawn({
         let app = app.clone();
-        let uri = format!("/games/{}/reorder-seats", game.id);
-        async move {
-            send_json_auth(
-                app,
-                Method::POST,
-                &uri,
-                Some(&token),
-                &SwapSeatsRequest {
-                    seat_a: 0,
-                    seat_b: 1,
-                },
-            )
-            .await
-        }
+        let game_id = game.id.clone();
+        async move { send_swap(app, &token, &game_id, 0, 1).await }
     });
     until_waiting(&busy, 2).await;
     drop(busy);
@@ -328,15 +294,7 @@ async fn a_request_on_one_game_does_not_wait_for_another_games_lock() {
 
     let wrote = tokio::time::timeout(
         FINISHES,
-        send_json_auth(
-            app.clone(),
-            Method::POST,
-            &format!("/games/{}/chat", other.id),
-            Some(&other_token),
-            &PostChatMessageRequest {
-                body: "still here".to_string(),
-            },
-        ),
+        send_chat(app.clone(), &other_token, &other.id, "still here"),
     )
     .await
     .expect("a write to another game must not wait for this one");
@@ -416,19 +374,8 @@ async fn readers_share_a_game_and_a_writer_waits_for_them() {
     let chat = tokio::spawn({
         let app = app.clone();
         let token = one.alice.session_token.clone();
-        let uri = format!("{uri}/chat");
-        async move {
-            send_json_auth(
-                app,
-                Method::POST,
-                &uri,
-                Some(&token),
-                &PostChatMessageRequest {
-                    body: "after the reader".to_string(),
-                },
-            )
-            .await
-        }
+        let game_id = one.game.id.clone();
+        async move { send_chat(app, &token, &game_id, "after the reader").await }
     });
     tokio::time::sleep(STILL_WAITING).await;
     assert!(!chat.is_finished(), "a write waits for a reader");

@@ -9,10 +9,8 @@ use crate::app::tests::{
     create_test_state, create_two_human_game, create_two_human_game_waiting, register_player,
     send_admin, start_capturing_log_on_this_thread, test_database_url,
 };
-use api::{
-    CreateGameRequest, CreateSeatRequest, ErrorType, GameStateDto, InvitePlayerRequest,
-    PostChatMessageRequest, SeatClaim, SeatKind, SwapSeatsRequest,
-};
+use api::game::{GameMessageDto as M, NewSeatDto};
+use api::{CreateGameRequest, CreateSeatRequest, ErrorType, GameStateDto, SeatClaim, SeatKind};
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use serde_json::{Value, json};
@@ -210,6 +208,23 @@ fn game_request(seats: Vec<CreateSeatRequest>, limit: Option<u64>) -> Value {
     .unwrap()
 }
 
+/// A game message as the JSON body of `POST /games/{id}/messages`.
+fn message(message: M) -> Value {
+    serde_json::to_value(message).unwrap()
+}
+
+/// A message to a game, answered as `call` answers.
+async fn send_msg(app: &Router, token: Option<&str>, game_id: &str, message_: M) -> Reply {
+    call(
+        app,
+        Method::POST,
+        &format!("/games/{game_id}/messages"),
+        token,
+        Some(message(message_)),
+    )
+    .await
+}
+
 async fn register(app: &Router, name: &str) -> api::PlayerSessionDto {
     register_player(app.clone(), name).await
 }
@@ -282,22 +297,16 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
         ),
         (
             Method::POST,
-            format!("/games/{gid}/reorder-seats"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(
-                serde_json::to_value(SwapSeatsRequest {
-                    seat_a: 0,
-                    seat_b: 1,
-                })
-                .unwrap(),
-            ),
+            Some(message(M::SeatsSwapped { a: 0, b: 1 })),
             Reason::NotGameCreator,
         ),
         (
             Method::POST,
-            format!("/games/{gid}/seats/0/withdraw"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            None,
+            Some(message(M::SeatWithdrawn { seat: 0 })),
             Reason::NotYourSeat,
         ),
         (
@@ -309,16 +318,16 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
         ),
         (
             Method::POST,
-            format!("/games/{gid}/chat"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(serde_json::to_value(PostChatMessageRequest { body: "   ".into() }).unwrap()),
+            Some(message(M::ChatPosted { body: "   ".into() })),
             Reason::ChatEmpty,
         ),
         (
             Method::POST,
-            format!("/games/{gid}/chat"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(serde_json::to_value(PostChatMessageRequest { body: too_long }).unwrap()),
+            Some(message(M::ChatPosted { body: too_long })),
             Reason::ChatTooLong,
         ),
         (
@@ -360,9 +369,9 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
         ),
         (
             Method::POST,
-            format!("/games/{gid}/start"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(json!({})),
+            Some(message(M::Start)),
             Reason::NotGameCreator,
         ),
     ];
@@ -683,138 +692,64 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     let g = create_two_human_game_waiting(app.clone()).await;
     let (alice, bob, gid) = (&g.alice.session_token, &g.bob.session_token, &g.game.id);
 
-    let swap = serde_json::to_value(SwapSeatsRequest {
-        seat_a: 0,
-        seat_b: 1,
-    })
-    .unwrap();
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        Some(bob),
-        Some(swap.clone()),
-    )
-    .await;
+    let swap = || M::SeatsSwapped { a: 0, b: 1 };
+    let refused = send_msg(&app, Some(bob), gid, swap()).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        Some(alice),
-        Some(swap),
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, swap()).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let add = serde_json::to_value(seat(SeatKind::Human, "Zed", Some(SeatClaim::Open))).unwrap();
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats"),
-        Some(bob),
-        Some(add.clone()),
-    )
-    .await;
+    let add = || M::SeatAdded {
+        seat: NewSeatDto::Open,
+    };
+    let refused = send_msg(&app, Some(bob), gid, add()).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats"),
-        Some(alice),
-        Some(add),
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, add()).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/2/remove"),
-        Some(bob),
-        None,
-    )
-    .await;
+    // A seat is given up by the creator or its own player: Bob is neither of
+    // the new open seat's (the old removal said "the creator's"; the message
+    // says whose seat it is not).
+    let refused = send_msg(&app, Some(bob), gid, M::SeatWithdrawn { seat: 2 }).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
-    assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/2/remove"),
-        Some(alice),
-        None,
-    )
-    .await;
+    assert_problem(&refused, Reason::NotYourSeat);
+    let ok = send_msg(&app, Some(alice), gid, M::SeatWithdrawn { seat: 2 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    // After the swap Bob holds seat 0 and Alice seat 1.
-    let refused = call(
+    // Bob's seat has the id 1, whatever number the swap gave it: a third
+    // player may not give it up, and Bob may.
+    let carol = register(&app, "Carol").await;
+    let refused = send_msg(
         &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/0/withdraw"),
-        Some(alice),
-        None,
+        Some(&carol.session_token),
+        gid,
+        M::SeatWithdrawn { seat: 1 },
     )
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotYourSeat);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/0/withdraw"),
-        Some(bob),
-        None,
-    )
-    .await;
+    let ok = send_msg(&app, Some(bob), gid, M::SeatWithdrawn { seat: 1 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/abort"),
-        Some(bob),
-        None,
-    )
-    .await;
+    let refused = send_msg(&app, Some(bob), gid, M::Abort).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/abort"),
-        Some(alice),
-        None,
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, M::Abort).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
     // Force-resign, on an active game.
     let (app, _state) = fresh_app().await;
     let g = create_two_human_game(app.clone()).await;
     let (alice, bob, gid) = (&g.alice.session_token, &g.bob.session_token, &g.game.id);
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/0/force-resign"),
-        Some(bob),
-        None,
-    )
-    .await;
+    let refused = send_msg(&app, Some(bob), gid, M::ForceResign { seat: 0 }).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/1/force-resign"),
-        Some(alice),
-        None,
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, M::ForceResign { seat: 1 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    // Invitations: inviting to another's game, and accepting another's invitation.
+    // Invitations: adding a seat to another's game, and accepting another's
+    // invitation.
     let (app, _state) = fresh_app().await;
     let alice = register(&app, "Alice").await;
     let bob = register(&app, "Bob").await;
@@ -837,40 +772,28 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
         .text,
     )
     .unwrap();
-    // A seat added to a waiting game is invited with it: Bob's.
-    let added = call(
+    // A seat added to a waiting game is invited with it: Bob's, the third.
+    let added = send_msg(
         &app,
-        Method::POST,
-        &format!("/games/{}/seats", created.id),
         Some(&alice.session_token),
-        Some(
-            serde_json::to_value(seat(
-                SeatKind::Human,
-                "Bob",
-                Some(SeatClaim::Named {
-                    display_name: "Bob".to_string(),
-                }),
-            ))
-            .unwrap(),
-        ),
+        &created.id,
+        M::SeatAdded {
+            seat: NewSeatDto::ByName {
+                display_name: "Bob".to_string(),
+            },
+        },
     )
     .await;
     assert_eq!(added.status, StatusCode::OK, "{}", added.text);
-    let invite = |name: &str, seat_number: u8| {
-        serde_json::to_value(InvitePlayerRequest {
-            invited_display_name: Some(name.to_string()),
-            invited_email: None,
-            seat_number,
-        })
-        .unwrap()
-    };
-    let uri = format!("/games/{}/invite", created.id);
-    let refused = call(
+    let refused = send_msg(
         &app,
-        Method::POST,
-        &uri,
         Some(&bob.session_token),
-        Some(invite("Carol", 2)),
+        &created.id,
+        M::SeatAdded {
+            seat: NewSeatDto::ByName {
+                display_name: "Carol".to_string(),
+            },
+        },
     )
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
@@ -881,23 +804,23 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
             .text,
     )
     .unwrap();
-    let invitation_id = listed
-        .iter()
-        .find(|summary| summary.id == created.id)
-        .and_then(|summary| summary.invitation_id.clone())
-        .expect("Bob's list carries the invitation sent with the seat");
-    let accept = format!("/invitations/{invitation_id}/accept");
-    let refused = call(
+    assert!(
+        listed
+            .iter()
+            .any(|summary| summary.id == created.id && summary.invitation_id.is_some()),
+        "Bob's list carries the invitation sent with the seat"
+    );
+    let accept = M::InvitationAccepted { seat: 2 };
+    let refused = send_msg(
         &app,
-        Method::POST,
-        &accept,
         Some(&carol.session_token),
-        None,
+        &created.id,
+        accept.clone(),
     )
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotYourInvitation);
-    let ok = call(&app, Method::POST, &accept, Some(&bob.session_token), None).await;
+    let ok = send_msg(&app, Some(&bob.session_token), &created.id, accept).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 }
 
@@ -908,48 +831,16 @@ async fn start_and_reorder_without_a_session_are_401_and_succeed_with_one() {
     let (app, _state) = fresh_app().await;
     let g = create_two_human_game_waiting(app.clone()).await;
     let (alice, gid) = (&g.alice.session_token, &g.game.id);
-    let swap = serde_json::to_value(SwapSeatsRequest {
-        seat_a: 0,
-        seat_b: 1,
-    })
-    .unwrap();
+    let swap = || M::SeatsSwapped { a: 0, b: 1 };
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        None,
-        Some(swap.clone()),
-    )
-    .await;
+    let refused = send_msg(&app, None, gid, swap()).await;
     assert_problem(&refused, Reason::SignInRequired);
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        Some("dead"),
-        Some(swap),
-    )
-    .await;
+    let refused = send_msg(&app, Some("dead"), gid, swap()).await;
     assert_problem(&refused, Reason::SessionExpired);
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/start"),
-        None,
-        Some(json!({})),
-    )
-    .await;
+    let refused = send_msg(&app, None, gid, M::Start).await;
     assert_problem(&refused, Reason::SignInRequired);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/start"),
-        Some(alice),
-        Some(json!({})),
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, M::Start).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 }
 
@@ -1729,14 +1620,7 @@ async fn engine_to_move(panicking: bool) -> (AppState, String, StatusCode) {
     )
     .await;
     let game_id = created.json()["id"].as_str().unwrap().to_string();
-    call(
-        &app,
-        Method::POST,
-        &format!("/games/{game_id}/start"),
-        Some(&ann),
-        Some(json!({})),
-    )
-    .await;
+    send_msg(&app, Some(&ann), &game_id, M::Start).await;
     let current = {
         let game = state
             .lock_game(&game_id)
@@ -1746,14 +1630,7 @@ async fn engine_to_move(panicking: bool) -> (AppState, String, StatusCode) {
         game.current_seat
     };
     assert_eq!(current, 0, "the human moves first");
-    let answer = call(
-        &app,
-        Method::POST,
-        &format!("/games/{game_id}/actions"),
-        Some(&ann),
-        Some(json!({"seat_number": 0, "action": {"type": "pass"}})),
-    )
-    .await;
+    let answer = send_msg(&app, Some(&ann), &game_id, M::Pass { seat: 0 }).await;
     (state, game_id, answer.status)
 }
 

@@ -31,10 +31,10 @@ use super::tests::{
     create_two_human_game_waiting, loopback_peer, read_json, register_player, send_admin,
     send_empty_auth, send_json_auth, test_database_url,
 };
+use super::tests_send::*;
 use super::*;
-use api::{
-    CreateSeatRequest, GameActionRequest, GameStateDto, PlayerActionDto, SeatClaim, SeatKind,
-};
+use api::game::NewSeatDto;
+use api::{CreateSeatRequest, GameStateDto, SeatClaim, SeatKind};
 use axum::body::Body;
 use axum::http::Method;
 
@@ -287,28 +287,9 @@ async fn alice_having_asked_bob(app: Router) -> (PlayerSessionDto, PlayerSession
     (alice, bob, game)
 }
 
-/// The pending invitation on a seat, as the invitee sees it in their own
-/// games list — the path a real client uses to find one.
-async fn invitation_for(app: Router, game_id: &str, token: &str) -> String {
-    let games: Vec<api::GameSummaryDto> =
-        read_json(send_empty_auth(app, Method::GET, "/games", Some(token)).await).await;
-    games
-        .iter()
-        .find(|summary| summary.id == game_id)
-        .expect("an invited player should see the game")
-        .invitation_id
-        .clone()
-        .expect("an invited entry should carry an invitation id")
-}
-
-async fn decline(app: Router, invitation_id: &str, token: &str) {
-    let response = send_empty_auth(
-        app,
-        Method::POST,
-        &format!("/invitations/{invitation_id}/reject"),
-        Some(token),
-    )
-    .await;
+/// Bob's seat in `alice_having_asked_bob`'s game, declined by him.
+async fn decline(app: Router, game_id: &str, token: &str) {
+    let response = send_decline(app, token, game_id, 1).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -317,14 +298,7 @@ async fn decline(app: Router, invitation_id: &str, token: &str) {
 }
 
 async fn abort(app: Router, game_id: &str, token: &str) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/abort"),
-        Some(token),
-        &serde_json::json!({}),
-    )
-    .await;
+    let response = send_abort(app, token, game_id).await;
     let status = response.status();
     if status != StatusCode::OK {
         let body: serde_json::Value = read_json(response).await;
@@ -333,17 +307,7 @@ async fn abort(app: Router, game_id: &str, token: &str) {
 }
 
 async fn resign(app: Router, game_id: &str, token: &str, seat: u8) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/actions"),
-        Some(token),
-        &GameActionRequest {
-            seat_number: seat,
-            action: PlayerActionDto::Resign,
-        },
-    )
-    .await;
+    let response = send_resign(app, token, game_id, seat).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -352,29 +316,12 @@ async fn resign(app: Router, game_id: &str, token: &str, seat: u8) {
 }
 
 async fn pass_turn(app: Router, game_id: &str, token: &str, seat: u8) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/actions"),
-        Some(token),
-        &GameActionRequest {
-            seat_number: seat,
-            action: PlayerActionDto::Pass,
-        },
-    )
-    .await;
+    let response = send_pass(app, token, game_id, seat).await;
     assert_eq!(response.status(), StatusCode::OK, "passing should succeed");
 }
 
-async fn hide_from_my_list(app: Router, game_id: &str, token: &str) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/remove"),
-        Some(token),
-        &serde_json::json!({}),
-    )
-    .await;
+async fn hide_from_my_list(app: Router, game_id: &str, token: &str, seat: u32) {
+    let response = send_hide(app, token, game_id, Some(seat)).await;
     assert_eq!(response.status(), StatusCode::OK, "removing should succeed");
 }
 
@@ -418,8 +365,7 @@ async fn cannot_delete_a_creator_after_an_invitation_is_declined() {
     let app = build_router(state.clone());
 
     let (alice, bob, game) = alice_having_asked_bob(app.clone()).await;
-    let invitation = invitation_for(app.clone(), &game.id, &bob.session_token).await;
-    decline(app.clone(), &invitation, &bob.session_token).await;
+    decline(app.clone(), &game.id, &bob.session_token).await;
 
     // Declining releases Bob (DEL-3) but does nothing for Alice, who still
     // created the game.
@@ -637,12 +583,11 @@ async fn adding_a_seat_leaves_an_earlier_invitation_holding_its_invitee() {
 
     let (alice, bob, game) = alice_having_asked_bob(app.clone()).await;
 
-    let added = send_json_auth(
+    let added = send_add_seat(
         app.clone(),
-        Method::POST,
-        &format!("/games/{}/seats", game.id),
-        Some(&alice.session_token),
-        &human("Third seat", Some(SeatClaim::Open)),
+        &alice.session_token,
+        &game.id,
+        NewSeatDto::Open,
     )
     .await;
     assert_eq!(added.status(), StatusCode::OK, "adding a seat should work");
@@ -687,8 +632,14 @@ async fn hiding_a_game_does_not_make_its_players_deletable() {
     )
     .await;
 
-    hide_from_my_list(app.clone(), &playing.game.id, &playing.alice.session_token).await;
-    hide_from_my_list(app.clone(), &playing.game.id, &playing.bob.session_token).await;
+    hide_from_my_list(
+        app.clone(),
+        &playing.game.id,
+        &playing.alice.session_token,
+        0,
+    )
+    .await;
+    hide_from_my_list(app.clone(), &playing.game.id, &playing.bob.session_token, 1).await;
 
     // DEL-5. Both lists are empty, so from the outside the accounts look
     // unattached — and neither can be deleted.
@@ -840,8 +791,7 @@ async fn declining_an_invitation_does_not_release_the_account() {
     let app = build_router(state.clone());
 
     let (alice, bob, game) = alice_having_asked_bob(app.clone()).await;
-    let invitation = invitation_for(app.clone(), &game.id, &bob.session_token).await;
-    decline(app.clone(), &invitation, &bob.session_token).await;
+    decline(app.clone(), &game.id, &bob.session_token).await;
 
     assert_refused(app.clone(), &bob.player_id, &[&game.id]).await;
 
@@ -1132,14 +1082,7 @@ async fn the_refusal_says_who_is_in_each_game_and_where_it_has_got_to() {
 // ====================================== a game can always record what happens
 
 async fn force_resign(app: Router, game_id: &str, seat: u8, token: &str) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/seats/{seat}/force-resign"),
-        Some(token),
-        &serde_json::json!({}),
-    )
-    .await;
+    let response = send_force_resign(app, token, game_id, seat).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,

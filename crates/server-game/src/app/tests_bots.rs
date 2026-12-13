@@ -4,10 +4,10 @@
 //! able to move for its own seat alone. The permit and the time are tested in
 //! `tests_engine_limit.rs`.
 
-use super::tests::{create_test_state, send_json_auth, test_database_url, wait_for_game};
+use super::tests::{create_test_state, test_database_url, wait_for_game};
 use super::tests_game_lock::another_game;
+use super::tests_send::*;
 use super::*;
-use axum::http::Method;
 use game_wire::{GameLink, GameUpdate, SeatRack, SubmitError};
 
 /// A game of a person (seat 0) and Greedy (seat 1), as the route makes it,
@@ -26,14 +26,7 @@ async fn waiting_with_greedy(state: &AppState, creator: &str) -> (String, SeatId
 }
 
 async fn start(state: &AppState, game_id: &str, token: &str) {
-    let response = send_json_auth(
-        build_router(state.clone()),
-        Method::POST,
-        &format!("/games/{game_id}/start"),
-        Some(token),
-        &StartGameRequest::default(),
-    )
-    .await;
+    let response = send_start(build_router(state.clone()), token, game_id).await;
     assert_eq!(response.status(), StatusCode::OK);
 }
 

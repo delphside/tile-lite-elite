@@ -12,42 +12,19 @@ use super::tests::{
     send_json_auth, test_database_url,
 };
 use super::tests_game_service::{broken, fail_next_saves};
+use super::tests_send::*;
 use super::*;
 use api::game::{
-    AcceptedDto, GameMessageDto as M, InfoReason, InvitationDto, InvitationPreviewDto as Preview,
-    NewSeatDto, OpenSeatDto, SeatDto, SeatRackDto, SeatStateDto,
+    GameMessageDto as M, InfoReason, InvitationDto, InvitationPreviewDto as Preview, NewSeatDto,
+    OpenSeatDto, SeatDto, SeatRackDto, SeatStateDto,
 };
 use api::{CreateGameRequest, CreateSeatRequest, SeatClaim, SeatKind, TileDto};
-use axum::body::Body;
 use axum::http::Method;
 use rules_shared::{Letter, MoveGenerator, Rack, RulesEngine};
 use sqlx::Row;
 
-type Response = axum::http::Response<Body>;
-
-async fn send(state: &AppState, token: &str, game_id: &str, message: M) -> Response {
-    send_json_auth(
-        build_router(state.clone()),
-        Method::POST,
-        &format!("/games/{game_id}/messages"),
-        Some(token),
-        &message,
-    )
-    .await
-}
-
-/// The 200 and its body.
-async fn accepted(response: Response) -> AcceptedDto {
-    assert_eq!(response.status(), StatusCode::OK);
-    read_json(response).await
-}
-
-/// The refusal a client reads: its status and its reason.
-async fn refused(response: Response, status: u16, reason: Reason) -> api::ApiError {
-    assert_eq!(response.status().as_u16(), status);
-    let error: api::ApiError = read_json(response).await;
-    assert_eq!(error.reason, Some(reason), "{}", error.sentence());
-    error
+async fn send(state: &AppState, token: &str, game_id: &str, message: M) -> Answer {
+    send_message(build_router(state.clone()), Some(token), game_id, message).await
 }
 
 fn seat(game: &api::game::GameStateDto, id: u32) -> &SeatDto {
@@ -139,7 +116,7 @@ async fn invitation_of(state: &AppState, game_id: &str, seat: u32) -> String {
         .id
 }
 
-async fn claim(state: &AppState, token: Option<&str>, invitation: &str) -> Response {
+async fn claim(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::POST,
@@ -149,7 +126,7 @@ async fn claim(state: &AppState, token: Option<&str>, invitation: &str) -> Respo
     .await
 }
 
-async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Response {
+async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::GET,
@@ -159,7 +136,7 @@ async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Res
     .await
 }
 
-async fn open_seats(state: &AppState, token: Option<&str>) -> Response {
+async fn open_seats(state: &AppState, token: Option<&str>) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::GET,
@@ -1223,7 +1200,7 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
     let carol = register_player(build_router(state.clone()), "Carol").await;
     let dave = register_player(build_router(state.clone()), "Dave").await;
     let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
-    let read = |response: Response| async move {
+    let read = |response: Answer| async move {
         assert_eq!(response.status(), StatusCode::OK);
         read_json::<Preview>(response).await
     };

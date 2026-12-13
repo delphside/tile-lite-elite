@@ -546,8 +546,10 @@ mod database_failures {
     #[tokio::test]
     async fn a_body_that_fails_to_serialise_answers_the_fixed_fallback() {
         let failure = serde_json::from_str::<u8>("not a number").unwrap_err();
-        let response =
-            ApiProblem::new(Reason::GameNotFound, "Game not found").render(|_| Err(failure));
+        let response = within_request(async {
+            ApiProblem::new(Reason::GameNotFound, "Game not found").render(|_| Err(failure))
+        })
+        .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
             response.headers().get("content-type").unwrap(),
