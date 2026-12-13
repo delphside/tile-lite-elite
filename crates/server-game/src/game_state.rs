@@ -84,11 +84,13 @@ mod apply;
 mod invitation_changes;
 mod seat;
 mod seat_changes;
+mod view;
 pub use apply::{
     Applied, ApplyError, Finish, GameCommand, GameEnd, GameEvent, Resolved, SeatChange,
     SystemMessage,
 };
 pub use seat::{Invitation, InvitationId, Seat, SeatState, unsent_invitation_id};
+pub use view::PlayerLookup;
 
 /// The fewest seats a game may have. Below this the finish rule — one seat or
 /// fewer still playing means the last one standing has won — is true before

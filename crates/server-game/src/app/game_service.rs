@@ -10,7 +10,9 @@
 //! 5. saves the game and appends the change to the game log, in one
 //!    transaction ([`persistence::save_game_logged`]);
 //! 6. releases the lock; and
-//! 7. publishes ([`publish`]), unless the answer changed nothing.
+//! 7. publishes ([`publish`]: the old broadcast the served ui reads, and
+//!    [`publish_to_watchers`]: the game's watch channel), unless the answer
+//!    changed nothing.
 //!
 //! **A change has happened only once it is in the database** (D69, 71-03's
 //! footnote). The session's `unsaved` flag is set before step 4 and cleared
@@ -152,7 +154,7 @@ fn game_not_found() -> ApiProblem {
 
 /// The 503 a game answers while a change could not be saved, and while the
 /// game is unreadable after one.
-fn unavailable() -> ApiProblem {
+pub(crate) fn unavailable() -> ApiProblem {
     ApiProblem::new(Reason::ServiceBusy, BUSY_MESSAGE)
         .with_retry_after(SAVE_FAILED_RETRY_AFTER_SECONDS)
 }
@@ -261,21 +263,32 @@ async fn run(
         None => game.set_unsaved(false),
     }
 
+    // The watch channel is sent what the change left, cloned under the lock
+    // and only where somebody is watching: a subscriber joins the channel
+    // before it reads the game, so one who joins later reads this change.
+    let watched =
+        (moved && state.game_is_watched(&game.id)).then(|| Arc::new(GameSession::clone(&game)));
     let mut dto = (wants_state || moved).then(|| game.to_dto());
     let access = resolve_viewer_access(&game, viewer.as_deref());
     drop(game);
 
     if let Some(dto) = dto.as_mut() {
-        stats::attach_current_ratings(&state.db, dto)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
+        // The change has happened and is saved, so a ratings read that fails
+        // does not undo it or keep it from being told: the state goes out
+        // without the ratings, and the failure is logged.
+        if let Err(error) = stats::attach_current_ratings(&state.db, dto).await {
+            tracing::error!(game_id = %dto.id, %error, "ratings could not be read for a saved change; it is told without them");
+        }
         // A no-op unless the change finished the game, whose save settled the
         // ratings these read.
-        stats::attach_rating_deltas(&state.db, dto)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
+        if let Err(error) = stats::attach_rating_deltas(&state.db, dto).await {
+            tracing::error!(game_id = %dto.id, %error, "rating changes could not be read for a saved change; it is told without them");
+        }
         if moved {
             publish(state, &applied, dto);
+            if let Some(game) = watched {
+                publish_to_watchers(state, &applied, game).await;
+            }
         }
     }
     Ok(Run::Accepted(Box::new(Accepted {
@@ -368,6 +381,47 @@ async fn save_once(
         return Err(error);
     }
     persistence::save_game_logged(&state.db, game, row).await
+}
+
+/// A game's read lock, for a reader that must not see a change that did not
+/// happen (71-03, *One version, moved in one place*; D69): `Ok(None)` for a
+/// game that was deleted, the game as it is stored otherwise. A game a failed
+/// save left `unsaved` is reloaded under its write lock first; where the reload
+/// fails too, **the reader is told 503**, and never given the in-memory game.
+/// A list of games skips the one it is told of ([`read_saved_or_skip`]).
+pub(crate) async fn read_saved(
+    state: &AppState,
+    handle: GameHandle,
+) -> Result<Option<GameReadGuard>, ApiProblem> {
+    let Some(guard) = read_handle(handle.clone()).await else {
+        return Ok(None);
+    };
+    if !guard.is_unsaved() {
+        return Ok(Some(guard));
+    }
+    drop(guard);
+    if let Some(mut writer) = lock_handle(handle.clone()).await
+        && writer.is_unsaved()
+        && let Err(error) = reload(state, &mut writer).await
+    {
+        tracing::error!(game_id = %writer.id, %error, "an unsaved game could not be reloaded for a reader");
+    }
+    let Some(guard) = read_handle(handle).await else {
+        return Ok(None);
+    };
+    if guard.is_unsaved() {
+        return Err(unavailable());
+    }
+    Ok(Some(guard))
+}
+
+/// `read_saved` for a pass over every game: a game that is stuck is left out of
+/// this pass, and the next reads it again.
+pub(crate) async fn read_saved_or_skip(
+    state: &AppState,
+    handle: GameHandle,
+) -> Option<GameReadGuard> {
+    read_saved(state, handle).await.ok().flatten()
 }
 
 /// Replaces the game with its stored row, which has no `unsaved` flag.

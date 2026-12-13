@@ -36,6 +36,14 @@ pub(crate) fn current_request_id() -> Option<String> {
     REQUEST_ID.try_with(Clone::clone).ok()
 }
 
+/// Runs `work` as if inside a request, for a test that renders an error by
+/// hand: the refusal's log line carries the request's ID (docs/4.4.7), and a
+/// line written outside a request has none.
+#[cfg(test)]
+pub(crate) async fn within_request<T>(work: impl std::future::Future<Output = T>) -> T {
+    REQUEST_ID.scope(new_request_id(), work).await
+}
+
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// 12 Crockford base32 characters from 60 random bits: short enough to read

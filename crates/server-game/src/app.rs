@@ -67,6 +67,8 @@ mod tests_engine_limit;
 #[cfg(test)]
 mod tests_errors;
 #[cfg(test)]
+mod tests_event_stream;
+#[cfg(test)]
 mod tests_game_lock;
 #[cfg(test)]
 mod tests_game_service;
@@ -121,6 +123,12 @@ pub struct AppState {
     /// games' locks at once.
     pub games: Arc<RwLock<HashMap<String, GameHandle>>>,
     pub events: broadcast::Sender<GameEventDto>,
+    /// Each game's `watch` channel (71-06, *How the Event stream uses
+    /// watch*), by game ID: made with the game ([`AppState::insert_game`], and
+    /// at start-up for the games loaded), closed with a `Removed` value when
+    /// the game is deleted ([`delete_game`]). Held under a plain mutex, never
+    /// across an `.await`, so it sits outside the map-then-game lock order.
+    pub(crate) feeds: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<Feed>>>>,
     /// The id of each game deleted, by the admin or the sweep, so a WebSocket
     /// open on it can close with 4404 rather than sit silent for a game that
     /// no longer exists.
@@ -209,6 +217,11 @@ impl AppState {
             }
         }
 
+        let feeds = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        for id in games.keys() {
+            events::open_feed(&feeds, id);
+        }
+
         let (events, _) = broadcast::channel(64);
         let (deleted_games, _) = broadcast::channel(16);
         let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -230,6 +243,7 @@ impl AppState {
             db,
             games: Arc::new(RwLock::new(games)),
             events,
+            feeds,
             deleted_games,
             shutdown,
             engines,
@@ -265,32 +279,35 @@ impl AppState {
         lock_handle(self.game_handle(game_id).await?).await
     }
 
-    /// Locks the game for reading, with the same answer as `lock_game` for a
-    /// game that is not there. For a path that changes nothing.
-    ///
-    /// A game a failed save left `unsaved` is reloaded first, under its write
-    /// lock (71-03, D69): a reader sees the stored game, never a change that
-    /// did not happen. If the reload fails too, the reader gets the game as it
-    /// is, and the game's next message answers 503 until a reload succeeds.
+    /// Locks the game for reading, as it is stored: `Ok(None)` where there is
+    /// no such game (see `lock_game`), and **503 where the game is stuck**
+    /// (71-03, D69). A game a failed save left `unsaved` is reloaded first,
+    /// under its write lock, so a reader never sees a change that did not
+    /// happen; if the reload fails too the reader is told to try again, and
+    /// never given the in-memory game, which is ahead of the database. For a
+    /// path that changes nothing; every reader of a game comes through here or
+    /// [`game_service::read_saved`].
+    pub(crate) async fn read_saved_game(
+        &self,
+        game_id: &str,
+    ) -> Result<Option<GameReadGuard>, ApiProblem> {
+        match self.game_handle(game_id).await {
+            Some(handle) => game_service::read_saved(self, handle).await,
+            None => Ok(None),
+        }
+    }
+
+    /// `read_saved_game` for a test that expects the game to be there and
+    /// readable.
+    #[cfg(test)]
     pub(crate) async fn read_game(&self, game_id: &str) -> Option<GameReadGuard> {
-        let handle = self.game_handle(game_id).await?;
-        let guard = read_handle(handle.clone()).await?;
-        if !guard.is_unsaved() {
-            return Some(guard);
-        }
-        drop(guard);
-        if let Some(mut writer) = lock_handle(handle.clone()).await
-            && writer.is_unsaved()
-            && let Err(error) = game_service::reload(self, &mut writer).await
-        {
-            tracing::error!(game_id, %error, "an unsaved game could not be reloaded for a reader");
-        }
-        read_handle(handle).await
+        self.read_saved_game(game_id).await.ok().flatten()
     }
 
     /// Puts a new game in the map.
     pub(crate) async fn insert_game(&self, game: GameSession) {
         let id = game.id.clone();
+        events::open_feed(&self.feeds, &id);
         self.games
             .write()
             .await
@@ -359,6 +376,7 @@ pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool,
         retire_game(state, guard).await;
     }
     if deleted {
+        events::close_feed(&state.feeds, game_id);
         let _ = state.deleted_games.send(game_id.to_string());
     }
     Ok(deleted)

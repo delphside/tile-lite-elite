@@ -482,6 +482,22 @@ pub async fn attach_rating_deltas(
     Ok(())
 }
 
+/// A player's rating right now: 1500 for one never rated, as
+/// [`attach_current_ratings`] has it. What a game's view shows of each account
+/// it mentions (`GameView::players`).
+pub async fn current_player_rating(
+    pool: &Pool<Sqlite>,
+    player_id: &str,
+) -> Result<f64, sqlx::Error> {
+    let row = sqlx::query(
+        "select rating from player_ratings where subject_kind = 'player' and subject_id = ?1",
+    )
+    .bind(player_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| r.get::<f64, _>(0)).unwrap_or(DEFAULT_RATING))
+}
+
 /// Fills in `current_rating` on every participant of a game's DTO with a
 /// resolvable subject (a `player_id` or an `engine_id`) — regardless of
 /// the game's own status, unlike `attach_rating_deltas`, since "what's

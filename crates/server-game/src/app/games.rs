@@ -33,7 +33,7 @@ pub(crate) async fn list_games(
     // One game's lock at a time, released before the next. A read guard: the
     // listing changes nothing, and waits only for a writer on that game.
     for handle in state.game_handles().await {
-        let Some(game) = read_handle(handle).await else {
+        let Some(game) = read_saved_or_skip(&state, handle).await else {
             continue;
         };
         let game = &*game;
@@ -346,8 +346,8 @@ pub(crate) async fn get_game(
 
     // A read guard: this route changes nothing.
     let game = state
-        .read_game(&game_id)
-        .await
+        .read_saved_game(&game_id)
+        .await?
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
     let access = resolve_viewer_access(&game, caller_player_id.as_deref());
     if access == ViewerAccess::Rejected {
@@ -436,8 +436,8 @@ async fn current_state_for(
     // A read guard: this changes nothing.
     let (mut dto, access) = {
         let game = state
-            .read_game(game_id)
-            .await
+            .read_saved_game(game_id)
+            .await?
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
         let access = resolve_viewer_access(&game, Some(caller_player_id));
         (game.to_dto(), access)
@@ -653,8 +653,8 @@ pub(crate) async fn preview_move(
     expire_overdue_turn(&state, &game_id).await;
     // A read guard: a preview changes nothing.
     let game = state
-        .read_game(&game_id)
-        .await
+        .read_saved_game(&game_id)
+        .await?
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
     // Previewing a seat you don't own would otherwise let a caller probe
@@ -766,7 +766,7 @@ pub(crate) async fn run_engine_turn(
     engine_timeout: Duration,
 ) -> Result<Option<Accepted>, ApiProblem> {
     let job = {
-        let Some(game) = state.read_game(game_id).await else {
+        let Some(game) = state.read_saved_game(game_id).await? else {
             // Game vanished from under us (e.g. deleted concurrently).
             return Ok(None);
         };
@@ -824,9 +824,9 @@ pub(crate) async fn run_engine_turns(state: &AppState, game_id: &str) -> Result<
             // may be an engine too: read again and go on. Where no engine is
             // on turn, or the game is gone, the loop is over.
             let engine_on_turn = state
-                .read_game(game_id)
+                .read_saved_game(game_id)
                 .await
-                .is_some_and(|game| game.engine_on_turn().is_some());
+                .is_ok_and(|game| game.is_some_and(|game| game.engine_on_turn().is_some()));
             if engine_on_turn {
                 continue;
             }

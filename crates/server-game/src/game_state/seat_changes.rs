@@ -184,6 +184,13 @@ impl GameSession {
                 seat.state,
                 SeatState::Playing { .. } | SeatState::Departed { .. }
             ) {
+                // DEL-2 refuses an account's deletion while any game has a seat
+                // it holds or held, so a seat in play or departed never names
+                // an account being deleted; nothing here writes an id back.
+                debug_assert!(
+                    seat.player.as_ref().is_none_or(|p| p.0 != player_id),
+                    "an account was deleted while it held a seat in play (DEL-2)"
+                );
                 continue;
             }
             let names_them = seat.player.as_ref().is_some_and(|p| p.0 == player_id);
@@ -1017,10 +1024,13 @@ mod tests {
         assert_eq!((again.event, game.version()), (None, before + 1));
     }
 
-    /// 71-04: every state from `Claimed` on names a player. The account may go;
-    /// the seat keeps who it was played under.
+    /// DEL-2 refuses an account's deletion while it holds or held a seat, so an
+    /// account that goes never names a seat in play or departed, and the game
+    /// asserts it: reaching this is a defect in the deletion's check, and the
+    /// seat is left as it is (71-04: it keeps who it was played under).
     #[test]
-    fn a_seat_in_play_or_departed_keeps_its_player_when_the_account_goes() {
+    #[should_panic(expected = "DEL-2")]
+    fn an_account_that_holds_a_seat_in_play_or_departed_cannot_be_released() {
         let mut game = creators_game();
         add_named(&mut game, "bob");
         add_named(&mut game, "carol");
@@ -1050,22 +1060,13 @@ mod tests {
             game.seat(carols).unwrap().state,
             SeatState::Departed { .. }
         ));
-        let before = game.seats().to_vec();
 
-        for who in ["bob", "carol"] {
-            let applied = game
-                .apply(
-                    GameCommand::System(SystemMessage::AccountDeleted {
-                        player: PlayerId(who.into()),
-                    }),
-                    NOW,
-                )
-                .unwrap();
-            assert_eq!(applied.event, None, "{who}: nothing about the seat changes");
-        }
-
-        assert_eq!(game.seats(), before);
-        assert_eq!(game.seats()[1].holder(), Some("bob"));
-        assert_eq!(game.seats()[2].player, Some(PlayerId("carol".into())));
+        // Carol's seat is departed: the assertion fires.
+        let _ = game.apply(
+            GameCommand::System(SystemMessage::AccountDeleted {
+                player: PlayerId("carol".into()),
+            }),
+            NOW,
+        );
     }
 }

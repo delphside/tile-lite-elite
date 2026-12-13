@@ -20,23 +20,23 @@ use axum::http::Method;
 use axum::response::IntoResponse;
 use rules_shared::VariantRules;
 
-const ALICE: &str = "alice";
-const BOB: &str = "bob";
+pub(super) const ALICE: &str = "alice";
+pub(super) const BOB: &str = "bob";
 
-fn from(sender: &str, message: GameMessage) -> Submission {
+pub(super) fn from(sender: &str, message: GameMessage) -> Submission {
     Submission::new(GameCommand::sent_by(
         Some(PlayerId(sender.to_string())),
         message,
     ))
 }
 
-fn system(message: SystemMessage) -> Submission {
+pub(super) fn system(message: SystemMessage) -> Submission {
     Submission::new(GameCommand::System(message))
 }
 
 /// A game of Alice (its creator) and Bob, created through the Game service,
 /// waiting to start, and in the map.
-async fn waiting_game(state: &AppState) -> String {
+pub(super) async fn waiting_game(state: &AppState) -> String {
     let seats = [ALICE, BOB]
         .iter()
         .map(|name| {
@@ -64,7 +64,7 @@ async fn waiting_game(state: &AppState) -> String {
     id
 }
 
-async fn started_game(state: &AppState) -> String {
+pub(super) async fn started_game(state: &AppState) -> String {
     let id = waiting_game(state).await;
     submit(state, &id, from(ALICE, GameMessage::Start))
         .await
@@ -82,7 +82,16 @@ fn kinds(log: &[LoggedEvent]) -> Vec<&str> {
     log.iter().map(|row| row.kind.as_str()).collect()
 }
 
-async fn version_of(state: &AppState, game_id: &str) -> i64 {
+/// The game exactly as memory holds it, which `read_game` does not give: it
+/// reloads a game that is unsaved. For a test that asks whether memory is
+/// ahead of the database.
+pub(super) async fn in_memory(state: &AppState, game_id: &str) -> GameReadGuard {
+    read_handle(state.game_handle(game_id).await.expect("the game exists"))
+        .await
+        .expect("the game is not deleted")
+}
+
+pub(super) async fn version_of(state: &AppState, game_id: &str) -> i64 {
     state
         .read_game(game_id)
         .await
@@ -94,15 +103,15 @@ fn published(events: &mut broadcast::Receiver<GameEventDto>) -> Vec<GameEventDto
     std::iter::from_fn(|| events.try_recv().ok()).collect()
 }
 
-fn fail_next_saves(state: &AppState, errors: impl IntoIterator<Item = sqlx::Error>) {
+pub(super) fn fail_next_saves(state: &AppState, errors: impl IntoIterator<Item = sqlx::Error>) {
     state.save_failures.lock().unwrap().extend(errors);
 }
 
-fn busy() -> sqlx::Error {
+pub(super) fn busy() -> sqlx::Error {
     sqlx::Error::PoolTimedOut
 }
 
-fn broken() -> sqlx::Error {
+pub(super) fn broken() -> sqlx::Error {
     sqlx::Error::Protocol("the disk is on fire".to_string())
 }
 
@@ -431,8 +440,8 @@ async fn a_save_that_fails_for_good_is_not_retried_and_answers_503_with_the_game
     };
     assert_eq!(problem.status_for_test(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(
-        problem
-            .into_response()
+        error::within_request(async { problem.into_response() })
+            .await
             .headers()
             .contains_key("retry-after"),
         "the player is told when to try again"
@@ -443,7 +452,9 @@ async fn a_save_that_fails_for_good_is_not_retried_and_answers_503_with_the_game
         "a failure that is not transient is tried once"
     );
     // The change did not happen: the game is as it was stored, flag clear.
-    let game = state.read_game(&id).await.unwrap();
+    // Read as memory holds it: the reload after a failed save is the Game
+    // service's, and a reader that reloads for itself would hide its absence.
+    let game = in_memory(&state, &id).await;
     assert_eq!(game.version(), version);
     assert_eq!(game.current_seat, 0, "the pass was not applied");
     assert!(!game.is_unsaved());
@@ -535,7 +546,7 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(
-        state.read_game(&id).await.unwrap().is_unsaved(),
+        in_memory(&state, &id).await.is_unsaved(),
         "memory is ahead of the database and says so"
     );
 
@@ -571,27 +582,26 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
 /// the handlers' source, which is unusual and deliberate: a second path would
 /// work, and be missing from the log. The one writer of the game is
 /// `apply_measured`, called from `game_service` alone; a save is
-/// `save_game_logged`, called from there too.
+/// `save_game_logged`, called from there too; the one place a game is locked
+/// for writing or read without the reload D69 owes is the service's
+/// (`lock_handle`, `read_handle`). **The files are every one in `src/app`,
+/// listed when the test runs**, so a new handler is scanned without being added
+/// here; the service's own file and the old transport's, which is the one place
+/// the broadcast is sent from, are the exceptions.
 #[test]
 fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() {
-    let sources: &[(&str, &str)] = &[
-        ("admin.rs", include_str!("admin.rs")),
-        ("auth.rs", include_str!("auth.rs")),
-        ("catalog.rs", include_str!("catalog.rs")),
-        ("common.rs", include_str!("common.rs")),
-        ("games.rs", include_str!("games.rs")),
-        ("invitations.rs", include_str!("invitations.rs")),
-        ("metrics.rs", include_str!("metrics.rs")),
-        ("ratings.rs", include_str!("ratings.rs")),
-        ("roster.rs", include_str!("roster.rs")),
-        ("routes.rs", include_str!("routes.rs")),
-        ("scheduler.rs", include_str!("scheduler.rs")),
-        ("scheduler_jobs.rs", include_str!("scheduler_jobs.rs")),
-        ("support_mail.rs", include_str!("support_mail.rs")),
-        ("sweeps_capacity.rs", include_str!("sweeps_capacity.rs")),
-        ("sweeps_game.rs", include_str!("sweeps_game.rs")),
-    ];
-    for (name, source) in sources {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
+    let mut scanned = 0;
+    for entry in std::fs::read_dir(&dir).expect("src/app is readable") {
+        let path = entry.expect("an entry").path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.extension().is_none_or(|ext| ext != "rs")
+            || name.starts_with("tests")
+            || name == "game_service.rs"
+        {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("a source file is readable");
         // Code, with the tests of the file and its comments left out, and
         // spaces too, so a call split over lines is found.
         let code: String = source
@@ -608,14 +618,22 @@ fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() 
             ".apply_engine_outcome(",
             "save_game(",
             "save_game_logged(",
+            "lock_handle(",
+            "read_handle(",
             ".events.send(",
         ] {
+            // The old transport sends the broadcast the service tells it to.
+            if forbidden == ".events.send(" && name == "events.rs" {
+                continue;
+            }
             assert!(
                 !code.contains(forbidden),
-                "{name} calls `{forbidden}`: a change to a game goes through `game_service::submit`"
+                "{name} calls `{forbidden}`: a change to a game goes through `game_service::submit`, and a read through `read_saved_game`"
             );
         }
+        scanned += 1;
     }
+    assert!(scanned >= 15, "the handlers' files were found ({scanned})");
 }
 
 /// Each route that changes a game, driven over HTTP, leaves its row in the log
@@ -1070,4 +1088,154 @@ async fn a_row_the_seat_is_not_waiting_on_takes_no_seat() {
 
 async fn game_seat_one(state: &AppState, id: &str) -> u32 {
     state.read_game(id).await.unwrap().seats()[1].id.0
+}
+
+// ---- a reader never sees a change that was not saved ---------------------------
+
+/// A game of two people over HTTP, stuck: a save failed and the stored row
+/// cannot be read back, so memory holds a change the database does not (D69).
+/// Returns the app, the game and the row to put back.
+async fn stuck_game(state: &AppState) -> (Router, super::tests::TwoHumanGame, String) {
+    let app = build_router(state.clone());
+    let game = super::tests::create_two_human_game(app.clone()).await;
+    let id = game.game.id.clone();
+    let stored: String = sqlx::query_scalar("select snapshot_json from games where id = ?1")
+        .bind(&id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    fail_next_saves(state, [broken()]);
+    sqlx::query("update games set snapshot_json = 'not a game' where id = ?1")
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (on_turn, seat) = if game.game.current_seat == 0 {
+        (&game.alice, 0)
+    } else {
+        (&game.bob, 1)
+    };
+    submit(
+        state,
+        &id,
+        from(&on_turn.player_id, GameMessage::Pass { seat }),
+    )
+    .await
+    .err()
+    .expect("the save fails");
+    assert!(in_memory(state, &id).await.is_unsaved());
+    (app, game, stored)
+}
+
+#[tokio::test]
+async fn every_reader_of_a_game_that_is_stuck_unsaved_gets_503_or_leaves_it_out_never_the_unsaved_game()
+ {
+    let state = create_test_state(&test_database_url()).await;
+    let (app, game, stored) = stuck_game(&state).await;
+    let (id, alice) = (game.game.id.clone(), &game.alice);
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+
+    // A single game: 503, by every door.
+    let one = send_empty_auth(
+        app.clone(),
+        Method::GET,
+        &format!("/games/{id}"),
+        Some(&alice.session_token),
+    )
+    .await;
+    assert_eq!(one.status(), unavailable);
+    assert_eq!(
+        state
+            .read_saved_game(&id)
+            .await
+            .err()
+            .unwrap()
+            .status_for_test(),
+        unavailable
+    );
+    assert_eq!(
+        updates_for(&state, &id, &PlayerId(alice.player_id.clone()))
+            .await
+            .err()
+            .unwrap()
+            .status_for_test(),
+        unavailable
+    );
+
+    // Lists leave it out, for the player and for the administrator.
+    let listed: Vec<api::GameSummaryDto> = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            "/games",
+            Some(&alice.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert!(listed.iter().all(|summary| summary.id != id));
+    let admin_list = send_admin::<()>(
+        app.clone(),
+        Method::GET,
+        "/admin/games",
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(admin_list.status(), StatusCode::OK);
+    let admin_listed: Vec<api::AdminGameSummaryDto> = read_json(admin_list).await;
+    assert!(admin_listed.iter().all(|summary| summary.id != id));
+
+    // The account check does not skip it: the account may be in it.
+    let deleted = send_admin::<()>(
+        app.clone(),
+        Method::DELETE,
+        &format!("/admin/users/{}", alice.player_id),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status(), unavailable);
+
+    // Once the row can be read, every reader is served the stored game, which
+    // never had the failed change.
+    sqlx::query("update games set snapshot_json = ?2 where id = ?1")
+        .bind(&id)
+        .bind(&stored)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let again: api::GameStateDto = read_json(
+        send_empty_auth(
+            app,
+            Method::GET,
+            &format!("/games/{id}"),
+            Some(&alice.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(again.version, game.game.version);
+    assert!(!in_memory(&state, &id).await.is_unsaved());
+}
+
+/// The reload after a failed save is the service's own: it is there before any
+/// reader asks, so the next reader needs none. (Removing it leaves a game that
+/// is `unsaved` for whoever reads next.)
+#[tokio::test]
+async fn the_service_reloads_the_game_itself_after_a_save_that_fails_for_good() {
+    let state = create_test_state(&test_database_url()).await;
+    let id = started_game(&state).await;
+    let version = version_of(&state, &id).await;
+    fail_next_saves(&state, [broken()]);
+
+    submit(&state, &id, from(ALICE, GameMessage::Pass { seat: 0 }))
+        .await
+        .err()
+        .expect("the save fails");
+
+    let game = in_memory(&state, &id).await;
+    assert!(!game.is_unsaved(), "the flag is cleared by the reload");
+    assert_eq!(game.version(), version, "and the game is the stored one");
+    assert_eq!(game.current_seat, 0, "without the failed pass");
 }

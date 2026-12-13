@@ -6,11 +6,26 @@ use super::*;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::borrow::Cow;
 
-async fn pool_at(version: i64) -> Pool<Sqlite> {
+/// A database file in the temp directory, removed with its journal files when
+/// the test is over, pass or fail.
+struct TempDatabase(std::path::PathBuf);
+
+impl Drop for TempDatabase {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut name = self.0.clone().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+    }
+}
+
+async fn pool_at(version: i64) -> (Pool<Sqlite>, TempDatabase) {
     let path = std::env::temp_dir().join(format!(
         "tile-lite-elite-migration-{}.sqlite3",
         uuid::Uuid::new_v4()
     ));
+    let file = TempDatabase(path.clone());
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true);
@@ -30,7 +45,7 @@ async fn pool_at(version: i64) -> Pool<Sqlite> {
             .collect(),
     );
     older.run(&pool).await.expect("the older migrations run");
-    pool
+    (pool, file)
 }
 
 async fn insert_old_game(pool: &Pool<Sqlite>, id: &str) {
@@ -61,7 +76,7 @@ async fn event(pool: &Pool<Sqlite>, game: &str, seq: i64, version: i64, kind: &s
 
 #[tokio::test]
 async fn the_migration_adds_the_log_to_a_database_that_holds_games_and_keeps_them() {
-    let pool = pool_at(7).await;
+    let (pool, _file) = pool_at(7).await;
     insert_old_game(&pool, "old-1").await;
     insert_old_game(&pool, "old-2").await;
     let before: Option<String> =
@@ -97,7 +112,7 @@ async fn the_migration_adds_the_log_to_a_database_that_holds_games_and_keeps_the
 
 #[tokio::test]
 async fn a_version_is_logged_once_and_a_hide_and_a_reminder_log_beside_it() {
-    let pool = pool_at(8).await;
+    let (pool, _file) = pool_at(8).await;
     assert!(event(&pool, "g", 1, 1, "created").await);
     assert!(event(&pool, "g", 2, 2, "passed").await);
     assert!(
@@ -119,7 +134,7 @@ async fn a_version_is_logged_once_and_a_hide_and_a_reminder_log_beside_it() {
 
 #[tokio::test]
 async fn delete_game_deletes_its_log_rows_and_no_other_games() {
-    let pool = pool_at(8).await;
+    let (pool, _file) = pool_at(8).await;
     insert_old_game(&pool, "a").await;
     insert_old_game(&pool, "b").await;
     for game in ["a", "b"] {
@@ -134,4 +149,68 @@ async fn delete_game_deletes_its_log_rows_and_no_other_games() {
         .await
         .unwrap();
     assert_eq!(left, ["b"]);
+}
+
+/// A game saved by a server before 0008 has no log. Loaded after the migration,
+/// its first change is logged at the version after the one it holds, as the
+/// log's first row: there is no `created` row for a game that was created
+/// before the log, and no gap is made up.
+#[tokio::test]
+async fn the_first_change_to_a_game_from_before_the_log_is_logged_at_the_next_version() {
+    use crate::game_state::{GameCommand, Seat};
+    use game_wire::{GameMessage, PlayerId};
+
+    let (pool, _file) = pool_at(7).await;
+    let seats = ["alice", "bob"]
+        .iter()
+        .map(|name| {
+            Seat::claimed(
+                Some(PlayerId(name.to_string())),
+                name.to_string(),
+                api::SeatKind::Human,
+                None,
+            )
+        })
+        .collect();
+    let game = GameSession::new(
+        "old-game".to_string(),
+        seats,
+        Some("alice".to_string()),
+        7,
+        rules_shared::VariantRules::official(),
+        3600,
+    );
+    // Saved as the older server did: no log, so no `game_events` to write.
+    let held = game.version();
+    save_game_logged(&pool, &game, None).await.expect("saved");
+    migrate(&pool).await.expect("0008 applies");
+
+    let mut loaded = load_game(&pool, "old-game")
+        .await
+        .expect("loads")
+        .expect("it is there");
+    assert_eq!(loaded.version(), held);
+    let applied = loaded
+        .apply(
+            GameCommand::sent_by(Some(PlayerId("alice".to_string())), GameMessage::Start),
+            1000,
+        )
+        .expect("the game starts");
+    let event = applied.event.expect("a start changes the game");
+    let row = GameLogRow {
+        version: applied.version,
+        kind: event.kind().to_string(),
+        actor_id: Some("alice".to_string()),
+        payload_json: "{}".to_string(),
+    };
+    save_game_logged(&pool, &loaded, Some(&row))
+        .await
+        .expect("the first change is saved with its row");
+
+    let rows = list_game_events(&pool, "old-game").await.unwrap();
+    assert_eq!(rows.len(), 1, "no `created` row is made up");
+    assert_eq!(
+        (rows[0].seq, rows[0].version, rows[0].kind.as_str()),
+        (1, held + 1, "started")
+    );
 }

@@ -210,8 +210,8 @@ pub(crate) fn format_duration_days_hours(total_seconds: u64) -> String {
 /// turn is overdue. The guard is dropped and the game locked again, which
 /// finds `deleted` anew, and `apply` checks the clock again.
 pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
-    match state.read_game(game_id).await {
-        Some(game) if game.seconds_remaining_on_turn() == Some(0) => {}
+    match state.read_saved_game(game_id).await {
+        Ok(Some(game)) if game.seconds_remaining_on_turn() == Some(0) => {}
         _ => return,
     }
     let result = submit_if(state, game_id, |game| {

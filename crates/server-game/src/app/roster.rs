@@ -154,8 +154,8 @@ pub(crate) async fn add_seat_to_game(
     // go: the email talks to an external service.
     let added = match accepted.applied.event {
         Some(GameEvent::SeatAdded { seat }) => state
-            .read_game(&game_id)
-            .await
+            .read_saved_game(&game_id)
+            .await?
             .and_then(|game| game.seat(seat).cloned()),
         _ => None,
     };

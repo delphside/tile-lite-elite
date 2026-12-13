@@ -116,7 +116,9 @@ pub(crate) async fn admin_delete_user(
         // listing their own game twice would read as two problems.
         let mut mentioned: Vec<(api::GameStatus, api::GameStateDto)> = Vec::new();
         for handle in state.game_handles().await {
-            let Some(game) = read_handle(handle).await else {
+            // A stuck game is not skipped: the account might be in it, and the
+            // refusal below is what keeps its seat from being orphaned.
+            let Some(game) = read_saved(&state, handle).await? else {
                 continue;
             };
             let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
@@ -336,7 +338,7 @@ pub(crate) async fn admin_list_games(
     // One game's lock at a time, released before the next, each for reading.
     let mut summaries: Vec<AdminGameSummaryDto> = Vec::new();
     for handle in state.game_handles().await {
-        let Some(game) = read_handle(handle).await else {
+        let Some(game) = read_saved_or_skip(&state, handle).await else {
             continue;
         };
         if status_filter

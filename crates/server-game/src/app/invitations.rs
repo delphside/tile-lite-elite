@@ -198,8 +198,8 @@ pub(crate) async fn invite_player_to_game(
     // The seat's own invitation, as it now stands. A game that has gone since
     // is answered as one that does not exist.
     let seat = state
-        .read_game(&game_id)
-        .await
+        .read_saved_game(&game_id)
+        .await?
         .and_then(|game| game.seat(seat_id).cloned())
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
     if let Some(invitation) = seat.pending_invitation()
@@ -296,9 +296,9 @@ async fn invitations_for_player(
             // The row names the seat by its id; the list shows the number it
             // has now. A game that is gone leaves the id, which was the number
             // the seat had when no seat had been renumbered.
-            let seat_number = match state.read_game(&inv.game_id).await {
-                Some(game) => game.seat(inv.seat_id).map(|seat| seat.number),
-                None => None,
+            let seat_number = match state.read_saved_game(&inv.game_id).await {
+                Ok(Some(game)) => game.seat(inv.seat_id).map(|seat| seat.number),
+                _ => None,
             }
             .unwrap_or(inv.seat_id.0 as u8);
             result.push(GameInvitationDto {
@@ -353,9 +353,9 @@ pub(crate) async fn preview_invitation(
 /// Accepts an invitation: an adapter onto `apply`, which decides who wins the
 /// seat under the game's lock (71-04, principle 8). The row records the answer.
 ///
-/// An emailed link nobody has claimed is claimed first and then accepted, in
-/// one request under one lock, as this route has always taken the seat of
-/// whoever follows the link and says yes (INV-2, INV-4).
+/// An emailed link nobody has claimed is claimed first and then accepted: two
+/// changes, each under the game's lock in its turn, as this route has always
+/// taken the seat of whoever follows the link and says yes (INV-2, INV-4).
 pub(crate) async fn accept_invitation(
     Path(invitation_id): Path<String>,
     State(state): State<AppState>,
@@ -408,17 +408,20 @@ pub(crate) async fn accept_invitation(
     // whoever follows the link and says yes. Each is decided under the game's
     // lock, so there is one winner of the seat (INV-2, INV-4).
     let caller = PlayerId(caller_player_id.clone());
-    let unclaimed_link = state.read_game(&record.game_id).await.is_some_and(|game| {
-        game.seat(record.seat_id).is_some_and(|seat| {
-            matches!(
-                seat.state,
-                SeatState::Invited {
-                    addressee: None,
-                    ..
-                }
-            ) && matches!(seat.invitation, Some(Invitation::ByEmail { .. }))
-        })
-    });
+    let unclaimed_link = state
+        .read_saved_game(&record.game_id)
+        .await?
+        .is_some_and(|game| {
+            game.seat(record.seat_id).is_some_and(|seat| {
+                matches!(
+                    seat.state,
+                    SeatState::Invited {
+                        addressee: None,
+                        ..
+                    }
+                ) && matches!(seat.invitation, Some(Invitation::ByEmail { .. }))
+            })
+        });
     if unclaimed_link {
         submit_with(&state, &record.game_id, |game| {
             live(game)?;
