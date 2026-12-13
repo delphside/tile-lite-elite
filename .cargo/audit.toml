@@ -18,11 +18,6 @@
 
 [advisories]
 ignore = [
-  # `rsa`, reached only through `sqlx-mysql`. That feature is not enabled, and
-  # `cargo tree -i rsa` finds it at no feature combination — it is a lockfile
-  # entry rather than a dependency.
-  "RUSTSEC-2023-0071",
-
   # `rand` 0.7.3 and 0.8.5, and `fxhash`. In the lockfile, in no build graph:
   # `cargo tree -i rand --all-features` returns nothing.
   "RUSTSEC-2026-0097",
