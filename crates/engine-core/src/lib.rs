@@ -76,10 +76,61 @@ fn move_is_avoided_by(
             .any(|cross| avoid(&cross.word))
 }
 
+/// How hard an engine plays: 1 is the weakest, the engine's `max_level` the
+/// strongest. An engine whose `max_level` is 1 has one level (71-06b,
+/// *What the engine gains: levels*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Level(pub u8);
+
+/// Why an engine refused to start at a level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LevelError {
+    OutOfRange { asked: Level, max: Level },
+}
+
+impl std::fmt::Display for LevelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfRange { asked, max } => {
+                write!(f, "level {} is outside 1 to {}", asked.0, max.0)
+            }
+        }
+    }
+}
+
+impl std::error::Error for LevelError {}
+
+/// The check every engine's `start` makes: a level from 1 to `max`.
+pub fn check_level(level: Level, max: Level) -> Result<Level, LevelError> {
+    if level.0 >= 1 && level <= max {
+        Ok(level)
+    } else {
+        Err(LevelError::OutOfRange { asked: level, max })
+    }
+}
+
 pub trait GameEngine: Send + Sync {
     fn metadata(&self) -> &EngineMetadata;
 
+    /// The as-is call, which the server makes in-process. It goes when the
+    /// server's bots play through `start` and `EnginePlayer` (#268).
     fn choose_action(&self, request: EngineRequest<'_>) -> EngineResponse;
+
+    /// The strongest level; 1 means the engine has one level.
+    fn max_level(&self) -> Level;
+
+    /// The level a bot plays at when its listing names none.
+    fn default_level(&self) -> Level;
+
+    /// Called once, when a bot object is made for a seat. Refuses a level
+    /// outside 1 to `max_level`. The player it returns may keep what it
+    /// learns about its game between turns.
+    fn start(&self, level: Level) -> Result<Box<dyn EnginePlayer>, LevelError>;
+}
+
+/// One engine playing one seat at one level.
+pub trait EnginePlayer: Send {
+    fn choose_action(&mut self, request: EngineRequest<'_>) -> EngineResponse;
 }
 
 #[derive(Debug, Clone)]
@@ -193,8 +244,36 @@ impl GameEngine for GreedyEngine {
         &self.metadata
     }
 
+    fn max_level(&self) -> Level {
+        Level(1)
+    }
+
+    fn default_level(&self) -> Level {
+        Level(1)
+    }
+
+    fn start(&self, level: Level) -> Result<Box<dyn EnginePlayer>, LevelError> {
+        check_level(level, self.max_level())?;
+        Ok(Box::new(GreedyPlayer))
+    }
+
     fn choose_action(&self, request: EngineRequest<'_>) -> EngineResponse {
-        let (best, candidate_count) = Self::best_move(&request, &|word| {
+        greedy_choice(request)
+    }
+}
+
+/// The greedy engine in one seat. It remembers nothing between turns.
+struct GreedyPlayer;
+
+impl EnginePlayer for GreedyPlayer {
+    fn choose_action(&mut self, request: EngineRequest<'_>) -> EngineResponse {
+        greedy_choice(request)
+    }
+}
+
+fn greedy_choice(request: EngineRequest<'_>) -> EngineResponse {
+    {
+        let (best, candidate_count) = GreedyEngine::best_move(&request, &|word| {
             rules_shared::wordlists::is_avoided_by_engines(word)
         });
 

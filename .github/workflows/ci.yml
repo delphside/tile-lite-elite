@@ -112,7 +112,7 @@ jobs:
       - name: Format check
         run: >
           cargo fmt
-          -p api -p engine-core -p rules-shared
+          -p api -p engine-core -p rules-shared -p game-wire
           -p server-game -p admin-cli -p tile-lite-elite-ui
           --check
 

@@ -1,0 +1,26 @@
+[package]
+name = "game-wire"
+description = "The game's interface layer: the objects every client and the server share, and their conversion to and from the wire (#71)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# `Bot<L>`, `take_turn` and the engine traits, which need the engine, the
+# bundled dictionaries and a timer, none of which build for wasm32. The
+# server and the test client turn it on; the browser client builds no bot.
+bot = ["dep:engine-core", "dep:tokio"]
+
+[dependencies]
+api = { path = "../api" }
+engine-core = { path = "../engine-core", optional = true }
+rules-shared = { path = "../rules-shared" }
+tokio = { version = "1", features = ["time"], optional = true }
+
+[dev-dependencies]
+# Itself with `bot`, so `cargo test --workspace` runs the bot's tests too.
+game-wire = { path = ".", features = ["bot"] }
+proptest = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
