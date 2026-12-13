@@ -27,8 +27,9 @@
 #     #485). Not the live programme checkout: a cloud session has that already,
 #     cloned beside this repository, which is where the scripts look for it
 #   - for the session: RUSTC_WRAPPER emptied, because .cargo/config.toml names
-#     one machine's sccache; NO_DOWNLOADS, so dx takes its tools from PATH; and the preinstalled Chromium for Playwright,
-#     because the cloud network refuses Playwright's own browser download
+#     one machine's sccache; NO_DOWNLOADS, so dx takes its tools from PATH;
+#     and the preinstalled Chromium for Playwright, because the cloud network
+#     refuses Playwright's own browser download
 #
 # Not here: dioxus-desktop's system libraries. Desktop builds are rare and the
 # libraries add ~25s to every start, so they belong in the environment's
@@ -160,7 +161,7 @@ fi
 if ((${#missing[@]})); then
   printf 'cloud-setup: ready except: %s. See .claude/cloud-setup.sh.\n' "$(IFS=,; echo "${missing[*]}")"
 else
-  echo "cloud-setup: dx $DX_VERSION, wasm-bindgen $WB_VERSION, the pinned toolchain, bats, sqlite3 and e2e dependencies are installed, and the git hooks (.githooks, the shim in front of the programme's) are on. Playwright uses the preinstalled Chromium (PLAYWRIGHT_CHROMIUM_EXECUTABLE); start dev with ./scripts/develop/services.sh start."
+  echo "cloud-setup: dx $DX_VERSION, wasm-bindgen $WB_VERSION, esbuild $ESBUILD_VERSION, wasm-opt $BINARYEN_VERSION (dx takes them from PATH: NO_DOWNLOADS), the pinned toolchain, bats, sqlite3 and e2e dependencies are installed, and the git hooks (.githooks, the shim in front of the programme's) are on. Playwright uses the preinstalled Chromium (PLAYWRIGHT_CHROMIUM_EXECUTABLE); start dev with ./scripts/develop/services.sh start."
 fi
 [[ -n "$PROGRAMME_NOTE" ]] && echo "$PROGRAMME_NOTE"
 exit 0
