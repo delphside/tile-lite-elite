@@ -57,7 +57,7 @@ commit_file() {   # <path> <message>
 @test "a push that ships nothing over a passed verdict does not run the suite" {
   commit_file docs/b.md "docs only"
   run "$SCRIPT" "$BASE_SHA" "$(git -C "$REPO_DIR" rev-parse HEAD)"
-  assert_equal "$status" 1
+  assert_equal "$status" 10
   run cat "$BATS_TEST_TMPDIR/ASKED"
   assert_output "checks $BASE_SHA --require check e2e"
 }

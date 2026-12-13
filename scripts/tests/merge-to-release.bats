@@ -41,6 +41,7 @@ STUB
   cat > "$BIN/board-release.py" <<'STUB'
 #!/usr/bin/env bash
 echo "verdict $*" >> "$STUB_DIR/ASKED"
+echo "${TURPIN_GH_REPO:-unset}" > "$STUB_DIR/VERDICT_REPO"
 case "${TIP:-green}" in
   green)   echo '{"passed":true,"checks":{"check":"success","e2e":"success"},"failures":[]}'; exit 0 ;;
   red)     echo '{"passed":false,"checks":{"check":"success","e2e":"failure"},"failures":["check e2e is failure"]}'; exit 1 ;;
@@ -84,6 +85,9 @@ merged() { [ -f "$STUB_DIR/MERGED" ]; }
   assert_success
   run grep -qx "verdict checks bbbbbbbbbbbb --require check e2e" "$STUB_DIR/ASKED"
   assert_success
+  # The verdict is read from the repository gh is asked about.
+  run cat "$STUB_DIR/VERDICT_REPO"
+  assert_output "delphside/tile-lite-elite"
 }
 
 @test "a red pull request is refused, and nothing is merged" {
