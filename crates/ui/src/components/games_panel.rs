@@ -479,9 +479,13 @@ pub fn GamesPanel(
                     }
                 }
             };
+            // Seat rows key on their index, so this one needs a key that cannot
+            // collide with one. dioxus 0.7 rejects a literal key, so it is a
+            // binding.
+            let you_row_key = "you";
             match row {
                 DraftRow::You => rsx! {
-                    tr { key: "you",
+                    tr { key: "{you_row_key}",
                         td { {reorder} "{my_display_name.clone().unwrap_or_default()} (you)" }
                         td { "Human" }
                         td {
@@ -1433,10 +1437,10 @@ fn add_seat_row(
     rsx! {
         form {
             class: "game-builder-add-row",
-            // Do NOT call `event.prevent_default()` — dioxus-web already
-            // suppresses a form's native submit, and preventing it
-            // counterintuitively re-enables the page reload. See auth_panel.
-            onsubmit: move |_| {
+            // Stops the native submit's page reload: dioxus 0.7 prevents
+            // the default only when the handler asks. See auth_panel.
+            onsubmit: move |event: FormEvent| {
+                event.prevent_default();
                 if can_submit {
                     add_seat();
                 }
