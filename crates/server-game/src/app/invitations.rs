@@ -76,16 +76,21 @@ pub(crate) async fn invite_player_to_game(
     }
 
     let seat = game
-        .participants()
+        .seats()
         .iter()
-        .find(|p| p.seat_number == request.seat_number)
+        .find(|p| p.number == request.seat_number)
         .ok_or_else(|| ApiProblem::new(Reason::UnknownSeat, "No such seat"))?;
-    if seat.kind != api::SeatKind::Human || seat.player_id.is_some() {
+    // Only a seat still `Invited` can be invited: one that is held, or spent,
+    // is not open to be.
+    if seat.kind != api::SeatKind::Human || !seat.is_pending() {
         return Err(ApiProblem::new(
             Reason::SeatNotInvitable,
             "That seat is not open to be invited to",
         ));
     }
+    // The first invitation sent for a seat carries the ID the seat was added
+    // with; step 4b makes it the only one.
+    let seat_invitation_id = seat.pending_invitation().map(|id| id.0.clone());
     if persistence::get_pending_invitation_for_seat(&state.db, &game_id, request.seat_number)
         .await
         .map_err(ApiProblem::from_sqlx)?
@@ -136,7 +141,13 @@ pub(crate) async fn invite_player_to_game(
             ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired")
         })?;
 
-    let invitation_id = Uuid::new_v4().to_string();
+    let sent_before = persistence::get_invitations_for_game(&state.db, &game_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?;
+    let invitation_id = match seat_invitation_id {
+        Some(id) if !sent_before.iter().any(|row| row.id == id) => id,
+        _ => Uuid::new_v4().to_string(),
+    };
     let record = persistence::create_invitation(
         &state.db,
         &invitation_id,

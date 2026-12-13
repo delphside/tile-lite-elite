@@ -1,10 +1,5 @@
 use super::*;
 
-/// The fewest seats a game may have. Below this the finish rule — one seat or
-/// fewer still unresigned means the last one standing has won — is true before
-/// anybody has left.
-const MINIMUM_SEATS: usize = 2;
-
 pub(crate) async fn list_games(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -57,21 +52,22 @@ pub(crate) async fn list_games(
         };
 
         let is_participant = game
-            .participants()
+            .seats()
             .iter()
-            .any(|p| p.player_id.as_deref() == Some(caller_player_id.as_str()));
+            .any(|p| p.holder() == Some(caller_player_id.as_str()));
         if is_participant {
-            let removed_by_caller = game.participants().iter().any(|p| {
-                p.player_id.as_deref() == Some(caller_player_id.as_str()) && p.removed_by_player
-            });
+            let removed_by_caller = game
+                .seats()
+                .iter()
+                .any(|p| p.holder() == Some(caller_player_id.as_str()) && p.hidden_by_player);
             if removed_by_caller {
                 continue;
             }
             let relationship = if game.status == api::GameStatus::Active
                 && game
-                    .participants()
+                    .seats()
                     .get(game.current_seat as usize)
-                    .and_then(|p| p.player_id.as_deref())
+                    .and_then(|p| p.holder())
                     == Some(caller_player_id.as_str())
             {
                 api::GameRelationship::YourTurn
@@ -117,7 +113,7 @@ pub(crate) async fn list_games(
         // removed it (the unseated-creator counterpart to the seated
         // `removed_by_caller` check above).
         if game.creator_player_id.as_deref() == Some(caller_player_id.as_str())
-            && !game.removed_by_creator
+            && !game.removed_by_creator()
         {
             let mut summary = summary_for_caller(game);
             summary.relationship = api::GameRelationship::Creator;
@@ -202,47 +198,48 @@ pub(crate) async fn create_game(
             format!("Unknown game variant '{variant_name}'"),
         )
     })?;
-    let participants = request
+    let seats = request
         .seats
         .into_iter()
         .enumerate()
         .map(|(seat_number, seat)| {
-            let player_id = match &seat.claim {
-                Some(api::SeatClaim::Creator) => Some(creator_player_id.clone()),
-                _ => None,
-            };
-            let invited_email = match &seat.claim {
-                Some(api::SeatClaim::Email { email }) => Some(email.clone()),
-                _ => None,
-            };
+            // The invitee's name as *they* registered it, not as the inviter
+            // typed it. Names match case-insensitively, so inviting "steve"
+            // finds Steve — and without this the seat would carry "steve" for
+            // the life of the game, which is somebody else's name for them.
+            // Adding a seat to an existing game already resolves this way;
+            // creating a game did not.
+            let named = named_invitees.get(&(seat_number as u8));
+            let display_name = named
+                .map(|player| player.display_name.clone())
+                .unwrap_or(seat.display_name);
             // Only an engine seat has an engine; a human seat is rated by its
-            // player_id, and a seat with both is not rated at all.
-            let engine_id = match seat.kind {
-                api::SeatKind::Engine => seat.engine_id,
-                api::SeatKind::Human => None,
-            };
-            ParticipantState {
-                seat_number: seat_number as u8,
-                kind: seat.kind,
-                // The invitee's name as *they* registered it, not as the
-                // inviter typed it. Names match case-insensitively, so
-                // inviting "steve" finds Steve — and without this the seat
-                // would carry "steve" for the life of the game, which is
-                // somebody else's name for them. Adding a seat to an existing
-                // game already resolves this way (invitations.rs); creating a
-                // game did not.
-                display_name: named_invitees
-                    .get(&(seat_number as u8))
-                    .map(|player| player.display_name.clone())
-                    .unwrap_or(seat.display_name),
-                player_id,
-                engine_id,
-                score: 0,
-                rack: rules_shared::Rack::default(),
-                resigned: false,
-                removed_by_player: false,
-                invited_email,
-                reminder_sent_turn: None,
+            // player, and a seat with both is not rated at all.
+            match (seat.kind, seat.claim) {
+                (api::SeatKind::Engine, _) => {
+                    Seat::claimed(None, display_name, api::SeatKind::Engine, seat.engine_id)
+                }
+                (api::SeatKind::Human, Some(api::SeatClaim::Creator)) => Seat::claimed(
+                    Some(PlayerId(creator_player_id.clone())),
+                    display_name,
+                    api::SeatKind::Human,
+                    None,
+                ),
+                (api::SeatKind::Human, Some(api::SeatClaim::Email { email })) => {
+                    Seat::invited(Invitation::ByEmail { email }, display_name)
+                }
+                (api::SeatKind::Human, Some(api::SeatClaim::Named { .. })) => Seat::invited(
+                    Invitation::ByName {
+                        player: PlayerId(
+                            named
+                                .expect("every named seat was resolved above")
+                                .id
+                                .clone(),
+                        ),
+                    },
+                    display_name,
+                ),
+                (api::SeatKind::Human, _) => Seat::invited(Invitation::Open, display_name),
             }
         })
         .collect::<Vec<_>>();
@@ -284,7 +281,7 @@ pub(crate) async fn create_game(
     };
     let game = GameSession::new(
         Uuid::new_v4().to_string(),
-        participants,
+        seats,
         Some(creator_player_id.clone()),
         seed,
         rules,
@@ -299,11 +296,8 @@ pub(crate) async fn create_game(
     // Only fetched if there's at least one named or email invitee to notify
     // — the common case (no invitees, or open-only invitations) shouldn't
     // pay for a lookup nothing will use.
-    let has_notifiable_invitee = !named_invitees.is_empty()
-        || game
-            .participants()
-            .iter()
-            .any(|p| p.invited_email.is_some());
+    let has_notifiable_invitee =
+        !named_invitees.is_empty() || game.seats().iter().any(|p| p.invited_email().is_some());
     let creator_display_name = if has_notifiable_invitee {
         persistence::get_player_by_id(&state.db, &creator_player_id)
             .await
@@ -317,19 +311,20 @@ pub(crate) async fn create_game(
     // named, email, or open. Named and email invitations have a specific
     // address to notify — matches invite_player_to_game's identical
     // reasoning for the same cases.
-    for participant in game.participants() {
-        if participant.kind != api::SeatKind::Human || participant.player_id.is_some() {
+    for participant in game.seats() {
+        // The invitation goes out under the ID the seat was added with.
+        let Some(invitation_id) = participant.pending_invitation() else {
             continue;
-        }
-        let invited_player = named_invitees.get(&participant.seat_number);
-        let invited_email = participant.invited_email.as_deref();
+        };
+        let invited_player = named_invitees.get(&participant.number);
+        let invited_email = participant.invited_email();
         let record = persistence::create_invitation(
             &state.db,
-            &Uuid::new_v4().to_string(),
+            &invitation_id.0,
             &game.id,
             invited_player.map(|player| player.id.as_str()),
             &creator_player_id,
-            participant.seat_number,
+            participant.number,
             invited_email,
         )
         .await
@@ -364,7 +359,7 @@ pub(crate) async fn create_game(
     tracing::info!(
         game_id = %game.id,
         creator_player_id = %creator_player_id,
-        seats = game.participants().len(),
+        seats = game.seats().len(),
         move_time_limit_seconds,
         "game created"
     );
@@ -431,7 +426,10 @@ pub(crate) async fn start_game(
 ) -> Result<Json<api::GameStateDto>, ApiProblem> {
     let caller_player_id = require_session(&state, &headers, "Sign in to start a game").await?;
 
-    {
+    // Whether this request started the game. A second start, or one for an
+    // aborted game, changes nothing, so it saves and publishes nothing
+    // (71-03; design authority ruling 4).
+    let started_now = {
         let mut game = state
             .lock_game(&game_id)
             .await
@@ -444,39 +442,18 @@ pub(crate) async fn start_game(
             ));
         }
 
-        // Checked again here, not only at creation: seats can be removed
-        // afterwards, and a roster taken down to one would otherwise reach
-        // the board and end on its first turn.
-        if game.participants().len() < MINIMUM_SEATS {
-            return Err(ApiProblem::new(
-                Reason::TooFewSeats,
-                "A game needs at least two seats",
-            ));
-        }
-
-        // Every human seat needs a real occupant (creator or an accepted
-        // invitation) before play can start — an unclaimed human seat means
-        // an invitation is still outstanding, not "open to anyone".
-        if game
-            .participants()
-            .iter()
-            .any(|p| p.kind == api::SeatKind::Human && p.player_id.is_none())
-        {
-            return Err(ApiProblem::new(
-                Reason::SeatsNotFilled,
-                "Every seat must be filled before the game can start",
-            ));
-        }
-
-        // A game that has started already is answered with the game as it
-        // stands, as it always has been: `apply` answers a second start with
-        // a success that changes nothing, and an aborted game's refusal
-        // leaves nothing to undo.
+        // `apply` checks the roster as the start drops the spent seats
+        // (GAME-3: at least two seats left, none still pending). A game that
+        // has started already is answered with the game as it stands, as it
+        // always has been: `apply` answers a second start with a success that
+        // changes nothing, and an aborted game's refusal leaves nothing to
+        // undo.
         match game.apply(GameCommand::player(GameMessage::Start), now_unix_seconds()) {
-            Ok(_) | Err(ApplyError::GameNotWaiting) => {}
+            Ok(applied) => applied.event.is_some(),
+            Err(ApplyError::GameNotWaiting) => false,
             Err(error) => return Err(ApiProblem::from(Refusal::from(error))),
         }
-    }
+    };
 
     // Deliberately released before this — see `run_engine_turns`'s own doc
     // comment for why holding the lock across the whole multi-turn loop
@@ -490,9 +467,11 @@ pub(crate) async fn start_game(
             .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
         let dto = game.to_dto();
-        persistence::save_game(&state.db, &game)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
+        if started_now {
+            persistence::save_game(&state.db, &game)
+                .await
+                .map_err(ApiProblem::from_sqlx)?;
+        }
         // For an all-engine game, `caller_player_id` may belong to nobody
         // tied to this game at all (any signed-in user may start it, per
         // the check above) — `resolve_viewer_access` correctly resolves
@@ -527,7 +506,7 @@ pub(crate) async fn start_game(
     // announces itself through those instead.
     // (Sent after the guard is released, so a delete may land in between; that
     // race is #408's.)
-    if !engine_turns.announced {
+    if started_now && !engine_turns.announced {
         let _ = state
             .events
             .send(GameEventDto::GameStarted { game: dto.clone() });
@@ -558,10 +537,10 @@ fn require_own_seat(
 ) -> Result<(), ApiProblem> {
     let caller_player_id =
         caller_player_id.ok_or_else(|| no_session(headers, "Sign in to play this game"))?;
-    let holds_seat = game.participants().iter().any(|participant| {
-        participant.seat_number == seat_number
-            && participant.kind == api::SeatKind::Human
-            && participant.player_id.as_deref() == Some(caller_player_id)
+    let holds_seat = game.seats().iter().any(|seat| {
+        seat.number == seat_number
+            && seat.kind == api::SeatKind::Human
+            && seat.holder() == Some(caller_player_id)
     });
     if holds_seat {
         Ok(())
@@ -723,7 +702,7 @@ pub(crate) async fn post_chat_message(
 }
 
 /// Hides a finished game from the caller's own games list — see
-/// `GameSession::remove_for_player`. Not broadcast over the WebSocket: this
+/// `GameMessage::Hide`. Not broadcast over the WebSocket: this
 /// is purely a per-viewer concern, so nobody else's view of the game (or
 /// even this same player's other logged-in devices, until they next reload
 /// their own list) needs to change in response.
@@ -751,8 +730,28 @@ pub(crate) async fn remove_game_for_player(
         ));
     }
 
-    game.remove_for_player(&caller_player_id)
-        .map_err(ApiProblem::from)?;
+    // The caller's own seat carries the hide, checked first as
+    // `resolve_viewer_access` prefers a seat to the creator; only a creator
+    // who holds none hides on the game.
+    let seat = game
+        .seats()
+        .iter()
+        .find(|seat| seat.holder() == Some(caller_player_id.as_str()))
+        .map(|seat| seat.id);
+    if seat.is_none() && game.creator_player_id.as_deref() != Some(caller_player_id.as_str()) {
+        return Err(ApiProblem::new(
+            Reason::NotParticipant,
+            "You are not a participant in this game",
+        ));
+    }
+    game.apply(
+        GameCommand::sent_by(
+            Some(PlayerId(caller_player_id.clone())),
+            GameMessage::Hide { seat },
+        ),
+        now_unix_seconds(),
+    )
+    .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
 
     persistence::save_game(&state.db, &game)
         .await
@@ -795,9 +794,9 @@ pub(crate) async fn preview_move(
     }
 
     let rack = game
-        .participants()
+        .seats()
         .get(request.seat_number as usize)
-        .map(|p| p.rack)
+        .map(|seat| seat.rack())
         .unwrap_or_default();
 
     let candidate =

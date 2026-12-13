@@ -101,12 +101,12 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
 
     if session.status != api::GameStatus::Finished {
         return session
-            .participants()
+            .seats()
             .iter()
             .map(|p| ParticipantOutcome {
-                seat_number: p.seat_number,
+                seat_number: p.number,
                 outcome: None,
-                bingo_count: bingo_count_for(p.seat_number),
+                bingo_count: bingo_count_for(p.number),
             })
             .collect();
     }
@@ -117,18 +117,18 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
     // just one — win/loss/tie is decided purely among the seats that were
     // still active when the game ended.
     let max_score = session
-        .participants()
+        .seats()
         .iter()
-        .filter(|p| !p.resigned)
-        .map(|p| p.score)
+        .filter(|p| !p.has_left())
+        .map(|p| p.score())
         .max();
 
     session
-        .participants()
+        .seats()
         .iter()
         .map(|p| {
-            let outcome = if p.resigned {
-                match seat_exit(session, p.seat_number) {
+            let outcome = if p.has_left() {
+                match seat_exit(session, p.number) {
                     Some(SeatExit::TimedOut) => Outcome::Timeout,
                     // A force-resignation and a voluntary resignation are
                     // the same stats bucket — only their ranking/rating
@@ -139,11 +139,11 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
                 }
             } else {
                 match max_score {
-                    Some(max) if p.score == max => {
+                    Some(max) if p.score() == max => {
                         let sharers = session
-                            .participants()
+                            .seats()
                             .iter()
-                            .filter(|q| !q.resigned && q.score == max)
+                            .filter(|q| !q.has_left() && q.score() == max)
                             .count();
                         if sharers > 1 {
                             Outcome::Tie
@@ -155,9 +155,9 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
                 }
             };
             ParticipantOutcome {
-                seat_number: p.seat_number,
+                seat_number: p.number,
                 outcome: Some(outcome),
-                bingo_count: bingo_count_for(p.seat_number),
+                bingo_count: bingo_count_for(p.number),
             }
         })
         .collect()
@@ -224,14 +224,14 @@ pub async fn settle_ratings(
     // `player_id` nor an `engine_id`, is skipped entirely: not ranked, not
     // in the pairwise comparison at all.
     let mut seats: Vec<(&'static str, String, (u8, i64))> = Vec::new();
-    for p in session.participants() {
-        let subject = match (&p.player_id, &p.engine_id) {
-            (Some(id), None) => ("player", id.clone()),
+    for p in session.seats() {
+        let subject = match (p.holder(), &p.engine_id) {
+            (Some(id), None) => ("player", id.to_string()),
             (None, Some(id)) => ("engine", id.clone()),
             _ => continue,
         };
-        let rank_key = if p.resigned {
-            match seat_exit(session, p.seat_number) {
+        let rank_key = if p.has_left() {
+            match seat_exit(session, p.number) {
                 Some(SeatExit::Resigned { move_number }) => (0u8, move_number),
                 // Excluded from ranking entirely, per the user's rule.
                 Some(SeatExit::ForceResigned) | Some(SeatExit::TimedOut) => continue,
@@ -241,7 +241,7 @@ pub async fn settle_ratings(
                 None => continue,
             }
         } else {
-            (1u8, p.score as i64)
+            (1u8, p.score() as i64)
         };
         seats.push((subject.0, subject.1, rank_key));
     }

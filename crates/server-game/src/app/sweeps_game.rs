@@ -109,7 +109,7 @@ pub(crate) const REMINDER_MIN_TIME_LIMIT_SECONDS: u64 = 24 * 60 * 60;
 /// exceeds a day, and emails the seat on turn once its remaining time
 /// drops to a third of that limit (e.g. 24h remaining on the default 72h
 /// limit). Fires at most once per turn, tracked via
-/// `ParticipantState::reminder_sent_turn`, and only for claimed human
+/// `Seat::reminder_sent_turn`, and only for claimed human
 /// seats — engines never run out the clock in a way anyone needs telling
 /// about, and an unclaimed seat has no one to email. Returns how many
 /// persists or lookups failed on this pass, for R5's health numbers; a
@@ -146,7 +146,7 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
         }
         let seat = game.current_seat;
         let turn_number = game.turn();
-        let Some(participant) = game.participants().get(seat as usize) else {
+        let Some(participant) = game.seats().get(seat as usize) else {
             continue;
         };
         if participant.kind != api::SeatKind::Human
@@ -154,7 +154,7 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
         {
             continue;
         }
-        let Some(player_id) = participant.player_id.clone() else {
+        let Some(player_id) = participant.holder().map(str::to_string) else {
             continue;
         };
         let display_name = participant.display_name.clone();

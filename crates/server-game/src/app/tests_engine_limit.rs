@@ -102,9 +102,9 @@ async fn state_with(probe: &Arc<ProbeEngine>, permits: usize) -> AppState {
 async fn game_with_probe_on_turn(state: &AppState, creator: &str) -> String {
     let (created, _) = another_game(build_router(state.clone()), creator).await;
     let mut game = state.lock_game(&created.id).await.expect("the game exists");
-    game.status = GameStatus::Active;
+    game.put_in_play();
     game.current_seat = 1;
-    game.participants_mut()[1].engine_id = Some("probe".to_string());
+    game.seats_mut()[1].engine_id = Some("probe".to_string());
     created.id
 }
 
@@ -360,6 +360,48 @@ async fn an_answer_for_a_position_that_moved_on_is_dropped() {
     assert_eq!(game.version(), version, "the version did not move");
 }
 
+/// R8-1. The re-check compares the turn as well as the seat: the same engine
+/// seat on turn again, at a later turn, is a new position, so the old answer
+/// is dropped.
+#[tokio::test]
+async fn an_answer_for_an_earlier_turn_of_the_same_engine_seat_is_dropped() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1).await;
+    let id = game_with_probe_on_turn(&state, "Quin").await;
+
+    let searching = tokio::spawn({
+        let (state, id) = (state.clone(), id.clone());
+        async move { search(&state, &id, FINISHES).await }
+    });
+    tokio::time::timeout(FINISHES, async {
+        while probe.inside.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the engine should be searching");
+
+    // Meanwhile two turns pass and the same engine seat is on turn again.
+    let (moves, version) = {
+        let mut game = state.lock_game(&id).await.expect("the game exists");
+        game.advance_turns_for_test(2);
+        assert_eq!(game.engine_on_turn(), Some((1, game.turn())));
+        (game.moves.len(), game.version())
+    };
+
+    probe.held.store(false, Ordering::SeqCst);
+    let applied = tokio::time::timeout(FINISHES, searching)
+        .await
+        .expect("the search should return")
+        .expect("the task should not panic");
+    assert!(!applied, "the answer for the earlier turn is dropped");
+
+    let game = state.read_game(&id).await.expect("the game exists");
+    assert_eq!(game.moves.len(), moves, "no move was recorded");
+    assert_eq!(game.version(), version, "the version did not move");
+}
+
 /// R7-4. A stale answer does not end the engine loop: the turn passed to
 /// another engine, which is triggered.
 #[tokio::test]
@@ -371,7 +413,7 @@ async fn a_stale_answer_does_not_end_the_engine_loop() {
     {
         // Seat 0 is an engine too, so the turn can pass to it.
         let mut game = state.lock_game(&id).await.expect("the game exists");
-        let seat = &mut game.participants_mut()[0];
+        let seat = &mut game.seats_mut()[0];
         seat.kind = api::SeatKind::Engine;
         seat.engine_id = Some("greedy-v1".to_string());
     }

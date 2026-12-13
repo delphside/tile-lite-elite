@@ -121,9 +121,9 @@ pub(crate) async fn admin_delete_user(
             };
             let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
                 || game
-                    .participants()
+                    .seats()
                     .iter()
-                    .any(|seat| seat.player_id.as_deref() == Some(player_id.as_str()));
+                    .any(|seat| seat.holder() == Some(player_id.as_str()));
             if is_attached {
                 attached.push((game.status, game.to_dto()));
             } else if mentioned_by.contains(&game.id) {
@@ -371,25 +371,8 @@ pub(crate) async fn admin_list_games(
             status: game.status,
             created_at: created_at.get(&game.id).copied().unwrap_or(0),
             last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),
-            participants: game
-                .participants()
-                .iter()
-                .map(|participant| api::ParticipantDto {
-                    seat_number: participant.seat_number,
-                    kind: participant.kind.clone(),
-                    display_name: participant.display_name.clone(),
-                    player_id: participant.player_id.clone(),
-                    engine_id: participant.engine_id.clone(),
-                    score: participant.score,
-                    // Filled in below, per game.
-                    invitation_status: None,
-                    invited_email: participant.invited_email.clone(),
-                    rating_before: None,
-                    rating_after: None,
-                    current_rating: None,
-                    resigned: participant.resigned,
-                })
-                .collect(),
+            // Each seat's invitation status is filled in below, per game.
+            participants: game.to_summary_dto(0).participants,
         });
     }
     // Each seat's invitation status lives in its own table, so it has to be

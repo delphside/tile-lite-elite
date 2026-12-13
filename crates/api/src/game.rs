@@ -117,8 +117,8 @@ pub struct AcceptedDto {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
 pub enum InfoReason {
-    /// A keep sent after the start: the game had already started, so the
-    /// keep did nothing.
+    /// A keep or a second start sent after the start: the game had already
+    /// started, so the message did nothing.
     GameAlreadyStarted,
     /// A reason a newer server sends, which this build does not know. The
     /// server never sends it.

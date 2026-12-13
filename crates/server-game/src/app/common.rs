@@ -12,9 +12,9 @@ pub(crate) fn caller_may_manage_game(game: &GameSession, caller_player_id: Optio
         Some(creator_id) => caller_player_id == Some(creator_id),
         None => {
             let claimed_owners: Vec<&str> = game
-                .participants()
+                .seats()
                 .iter()
-                .filter_map(|participant| participant.player_id.as_deref())
+                .filter_map(|seat| seat.holder())
                 .collect();
             claimed_owners.is_empty()
                 || caller_player_id.is_some_and(|id| claimed_owners.contains(&id))

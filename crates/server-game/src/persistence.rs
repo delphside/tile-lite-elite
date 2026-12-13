@@ -7,10 +7,14 @@ use sqlx::{
 use std::str::FromStr;
 
 use crate::game_state::{
-    ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, ParticipantState, board_from_dto,
-    now_unix_seconds,
+    ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, board_from_dto, now_unix_seconds,
 };
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
+
+mod snapshot_seats;
+use snapshot_seats::{
+    LegacyGame, LegacyParticipant, PersistedSeat, SCHEMA_VERSION, seats_from_legacy,
+};
 
 /// Mirrors `rules_shared::VariantRules` field-for-field, but as its own type
 /// rather than deriving `Serialize`/`Deserialize` directly on the internal
@@ -109,6 +113,10 @@ fn default_persisted_variant_rules() -> PersistedVariantRules {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedGame {
+    /// Which shape this snapshot is in; absent from a snapshot written before
+    /// it existed, which reads as 0. See [`snapshot_seats`].
+    #[serde(default)]
+    schema_version: u32,
     id: String,
     status: GameStatus,
     variant: String,
@@ -132,7 +140,12 @@ struct PersistedGame {
     random_seed: u64,
     board: Vec<BoardCellDto>,
     bag: Vec<Tile>,
-    participants: Vec<ParticipantState>,
+    /// The seats of a snapshot with no `schema_version`; empty in a newer one.
+    #[serde(default, skip_serializing)]
+    participants: Vec<LegacyParticipant>,
+    /// The seats of `schema_version` 1.
+    #[serde(default)]
+    seats: Vec<PersistedSeat>,
     moves: Vec<MoveRecord>,
     // Missing on any game persisted before chat existed — `Vec::new()` for
     // those, same pattern as `creator_player_id`.
@@ -218,6 +231,40 @@ pub async fn applied_schema_version(pool: &Pool<Sqlite>) -> Result<Option<i64>, 
     Ok(row.get(0))
 }
 
+/// A game as `games.snapshot_json` stores it: the newest `schema_version`.
+pub(crate) fn snapshot_json(session: &GameSession) -> String {
+    serde_json::to_string(&PersistedGame {
+        schema_version: SCHEMA_VERSION,
+        id: session.id.clone(),
+        status: session.status,
+        variant: session.variant.clone(),
+        language: session.language.clone(),
+        board_layout: session.board_layout.clone(),
+        rules: PersistedVariantRules::from(&session.rules),
+        turn_number: session.turn(),
+        current_seat: session.current_seat,
+        winner_seat: session.winner_seat,
+        final_bonus_seat: session.final_bonus_seat,
+        final_bonus_points: session.final_bonus_points,
+        creator_player_id: session.creator_player_id.clone(),
+        removed_by_creator: session.removed_by_creator(),
+        random_seed: session.random_seed,
+        board: session.to_dto().board,
+        bag: session.bag().to_vec(),
+        participants: Vec::new(),
+        seats: session.seats().iter().map(PersistedSeat::from).collect(),
+        moves: session.moves.clone(),
+        messages: session.messages.clone(),
+        consecutive_scoreless_turns: session.consecutive_scoreless_turns,
+        move_time_limit_seconds: session.move_time_limit_seconds,
+        turn_started_at: session.turn_started_at,
+        started_at: session.started_at,
+        ended_at: session.ended_at,
+        version: session.version(),
+    })
+    .expect("game session should serialize")
+}
+
 pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(), sqlx::Error> {
     let now = now_unix_seconds();
     let mut tx = pool.begin().await?;
@@ -235,34 +282,7 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
     let prior_status: Option<String> = prior.as_ref().map(|row| row.get(0));
     let prior_stats_settled_at: Option<i64> = prior.as_ref().and_then(|row| row.get(1));
 
-    let snapshot_json = serde_json::to_string(&PersistedGame {
-        id: session.id.clone(),
-        status: session.status,
-        variant: session.variant.clone(),
-        language: session.language.clone(),
-        board_layout: session.board_layout.clone(),
-        rules: PersistedVariantRules::from(&session.rules),
-        turn_number: session.turn(),
-        current_seat: session.current_seat,
-        winner_seat: session.winner_seat,
-        final_bonus_seat: session.final_bonus_seat,
-        final_bonus_points: session.final_bonus_points,
-        creator_player_id: session.creator_player_id.clone(),
-        removed_by_creator: session.removed_by_creator,
-        random_seed: session.random_seed,
-        board: session.to_dto().board,
-        bag: session.bag().to_vec(),
-        participants: session.participants().to_vec(),
-        moves: session.moves.clone(),
-        messages: session.messages.clone(),
-        consecutive_scoreless_turns: session.consecutive_scoreless_turns,
-        move_time_limit_seconds: session.move_time_limit_seconds,
-        turn_started_at: session.turn_started_at,
-        started_at: session.started_at,
-        ended_at: session.ended_at,
-        version: session.version(),
-    })
-    .expect("game session should serialize");
+    let snapshot_json = snapshot_json(session);
 
     sqlx::query(
         "insert into games (
@@ -312,24 +332,28 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
     // values (harmless on a re-save, e.g. `remove_for_player`). `None`
     // outcome/0 bingo_count for a game still in progress.
     let outcomes = crate::stats::compute_participant_outcomes(session);
-    for participant in session.participants() {
+    for participant in session.seats() {
         let outcome = outcomes
             .iter()
-            .find(|o| o.seat_number == participant.seat_number)
+            .find(|o| o.seat_number == participant.number)
             .expect("compute_participant_outcomes covers every participant");
         sqlx::query(
             "insert into game_participants (
                 id, game_id, seat_number, kind, display_name, player_id, engine_id, score, joined_at, outcome, bingo_count
             ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
-        .bind(format!("{}-seat-{}", session.id, participant.seat_number))
+        // Keyed by the seat's id, which the start never changes, where the
+        // number a spent seat's drop shifts would have the row's key move.
+        .bind(format!("{}-seat-{}", session.id, participant.id.0))
         .bind(&session.id)
-        .bind(participant.seat_number as i64)
+        .bind(participant.number as i64)
         .bind(kind_name(&participant.kind))
         .bind(&participant.display_name)
-        .bind(&participant.player_id)
+        // Who holds the seat: a seat that is invited, declined or withdrawn
+        // names nobody here, as an unclaimed seat always did.
+        .bind(participant.holder())
         .bind(&participant.engine_id)
-        .bind(participant.score)
+        .bind(participant.score())
         .bind(now)
         .bind(outcome.outcome.map(crate::stats::Outcome::as_db_str))
         .bind(outcome.bingo_count)
@@ -408,43 +432,75 @@ pub async fn load_game(pool: &Pool<Sqlite>, id: &str) -> Result<Option<GameSessi
         .fetch_optional(pool)
         .await?;
 
-    Ok(row.map(|row| row.get::<String, _>(0)).map(|json| {
-        let persisted =
-            serde_json::from_str::<PersistedGame>(&json).expect("persisted game should parse");
-        let rules = VariantRules::try_from(persisted.rules)
-            .expect("persisted variant rules should be valid");
-        let board = board_from_dto(&persisted.board, &rules.alphabet)
-            .expect("persisted board should be valid");
-        let dictionary = rules_shared::dictionary_by_name(&rules.language)
-            .expect("persisted rules should reference a known dictionary");
-        let state = GameState::from_board(board, &rules, dictionary);
-        GameSession::from_snapshot(GameSnapshot {
-            id: persisted.id,
-            status: persisted.status,
-            variant: persisted.variant,
-            language: persisted.language,
-            board_layout: persisted.board_layout,
-            turn: persisted.turn_number,
-            current_seat: persisted.current_seat,
-            winner_seat: persisted.winner_seat,
-            final_bonus_seat: persisted.final_bonus_seat,
-            final_bonus_points: persisted.final_bonus_points,
-            creator_player_id: persisted.creator_player_id,
-            removed_by_creator: persisted.removed_by_creator,
-            random_seed: persisted.random_seed,
-            rules,
-            state,
-            bag: persisted.bag,
-            participants: persisted.participants,
-            moves: persisted.moves,
-            messages: persisted.messages,
-            consecutive_scoreless_turns: persisted.consecutive_scoreless_turns,
-            move_time_limit_seconds: persisted.move_time_limit_seconds,
-            turn_started_at: persisted.turn_started_at,
-            started_at: persisted.started_at,
-            ended_at: persisted.ended_at,
-            version: persisted.version,
-        })
+    row.map(|row| session_from_snapshot_json(&row.get::<String, _>(0)))
+        .transpose()
+}
+
+/// Reads a game's `snapshot_json` in whichever shape it was written, by its
+/// `schema_version` (see [`snapshot_seats`]). A version this code does not know
+/// is an error naming it, not a missing field.
+pub(crate) fn session_from_snapshot_json(json: &str) -> Result<GameSession, sqlx::Error> {
+    #[derive(Deserialize)]
+    struct Versioned {
+        #[serde(default)]
+        schema_version: u32,
+    }
+    let Versioned { schema_version } =
+        serde_json::from_str(json).expect("persisted game should parse");
+    if schema_version > SCHEMA_VERSION {
+        return Err(sqlx::Error::Decode(
+            format!("a game snapshot has schema_version {schema_version}, which this server does not know")
+                .into(),
+        ));
+    }
+
+    let persisted =
+        serde_json::from_str::<PersistedGame>(json).expect("persisted game should parse");
+    let seats = match schema_version {
+        0 => seats_from_legacy(
+            &LegacyGame {
+                game_id: &persisted.id,
+                status: persisted.status,
+                turn: persisted.turn_number,
+                moves: &persisted.moves,
+            },
+            persisted.participants,
+        ),
+        _ => persisted.seats.into_iter().map(Into::into).collect(),
+    };
+    let rules =
+        VariantRules::try_from(persisted.rules).expect("persisted variant rules should be valid");
+    let board =
+        board_from_dto(&persisted.board, &rules.alphabet).expect("persisted board should be valid");
+    let dictionary = rules_shared::dictionary_by_name(&rules.language)
+        .expect("persisted rules should reference a known dictionary");
+    let state = GameState::from_board(board, &rules, dictionary);
+    Ok(GameSession::from_snapshot(GameSnapshot {
+        id: persisted.id,
+        status: persisted.status,
+        variant: persisted.variant,
+        language: persisted.language,
+        board_layout: persisted.board_layout,
+        turn: persisted.turn_number,
+        current_seat: persisted.current_seat,
+        winner_seat: persisted.winner_seat,
+        final_bonus_seat: persisted.final_bonus_seat,
+        final_bonus_points: persisted.final_bonus_points,
+        creator_player_id: persisted.creator_player_id,
+        removed_by_creator: persisted.removed_by_creator,
+        random_seed: persisted.random_seed,
+        rules,
+        state,
+        bag: persisted.bag,
+        seats,
+        moves: persisted.moves,
+        messages: persisted.messages,
+        consecutive_scoreless_turns: persisted.consecutive_scoreless_turns,
+        move_time_limit_seconds: persisted.move_time_limit_seconds,
+        turn_started_at: persisted.turn_started_at,
+        started_at: persisted.started_at,
+        ended_at: persisted.ended_at,
+        version: persisted.version,
     }))
 }
 
@@ -1676,6 +1732,3 @@ fn kind_name(kind: &SeatKind) -> &'static str {
         SeatKind::Engine => "engine",
     }
 }
-
-#[allow(dead_code)]
-fn _keep_types(_: &ParticipantState, _: &MoveRecord) {}

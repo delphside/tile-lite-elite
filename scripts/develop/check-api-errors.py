@@ -113,8 +113,6 @@ KNOWN = {"new", "from", "from_sqlx", "from_sqlx_or_duplicate", "internal"}
 # reworded, moved or removed, and an exclusion left behind would quietly hide
 # whatever next takes those words.
 UNREACHABLE = {
-    ("game_state.rs", "That seat isn't claimed", "SeatNotClaimed"):
-        "`withdraw_from_seat` answers `NotYourSeat` for a caller who does not hold the seat first",
     ("game_state/apply.rs", "Rack no longer matches move", "MoveRefused"):
         "`validate_rack_usage` refuses a tile outside the rack first, as `Incorrect tile placement.`",
     ("game_state.rs", "Expected {} board cells, got {}", "MoveRefused"):

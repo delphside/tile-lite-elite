@@ -994,7 +994,7 @@ async fn a_game_in_play_ends_itself_when_the_clock_runs_out() {
             .await
             .expect("still loaded");
         assert!(
-            game.participants()[0].resigned,
+            game.seats()[0].has_left(),
             "the seat that ran out of time should be retired"
         );
         assert!(
@@ -1037,7 +1037,7 @@ async fn a_timed_out_seat_leaves_the_others_playing() {
             .await
             .expect("still loaded");
         assert!(
-            game.participants()[0].resigned,
+            game.seats()[0].has_left(),
             "the seat on turn should be retired"
         );
         assert_eq!(

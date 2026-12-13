@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use api::{GameStatus, SeatKind};
 use game_wire::GameMessage;
 use rules_shared::MoveGenerator as _;
-use rules_shared::{Rack, VariantRules};
-use server_game::game_state::{EngineRegistry, GameCommand, GameSession, ParticipantState};
+use rules_shared::VariantRules;
+use server_game::game_state::{EngineRegistry, GameCommand, GameSession, Seat};
 
 const RESULTS_CSV_HEADER: &str = "timestamp_unix_seconds,git_commit,host,edition,num_games,games_completed,samples,min_ms,q1_ms,median_ms,mean_ms,q3_ms,p95_ms,p99_ms,max_ms,first_move_median_ms,first_move_mean_ms,first_move_max_ms,cpu_median_ms,cpu_mean_ms,cpu_p99_ms,run_wall_s,steal_ms,steal_pct_of_capacity,cpu_model,cores,slow_moves,slow_cpu_starved\n";
 
@@ -251,20 +251,13 @@ const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 // case a future rules bug ever made a game fail to terminate.
 const MAX_TURNS_PER_GAME: usize = 500;
 
-fn engine_participant(seat_number: u8, display_name: &str) -> ParticipantState {
-    ParticipantState {
-        seat_number,
-        kind: SeatKind::Engine,
-        display_name: display_name.to_string(),
-        player_id: None,
-        engine_id: Some(ENGINE_ID.to_string()),
-        score: 0,
-        rack: Rack::default(),
-        resigned: false,
-        removed_by_player: false,
-        invited_email: None,
-        reminder_sent_turn: None,
-    }
+fn engine_participant(_seat_number: u8, display_name: &str) -> Seat {
+    Seat::claimed(
+        None,
+        display_name.to_string(),
+        SeatKind::Engine,
+        Some(ENGINE_ID.to_string()),
+    )
 }
 
 fn percentile(sorted_ms: &[f64], p: f64) -> f64 {
@@ -340,9 +333,9 @@ async fn main() {
         for turn in 0..MAX_TURNS_PER_GAME {
             let seat = game.current_seat as usize;
             let (blanks, rack_tiles) = game
-                .participants()
+                .seats()
                 .get(seat)
-                .map(|p| (p.rack.blanks, p.rack.count()))
+                .map(|p| (p.rack().blanks, p.rack().count()))
                 .unwrap_or((0, 0));
             // N, the number of candidates the engine will iterate: the variable
             // that explains what a move costs. Counted outside the timed region
@@ -361,7 +354,7 @@ async fn main() {
                     dictionary: rules_shared::dictionary_by_name(&game.rules.language)
                         .expect("known dictionary"),
                 };
-                let r = game.participants()[seat].rack;
+                let r = game.seats()[seat].rack();
                 re.enumerate_legal_moves(game.state(), &r).count()
             };
             let cpu_before = process_cpu_ms();

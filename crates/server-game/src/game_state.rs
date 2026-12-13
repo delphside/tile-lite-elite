@@ -16,7 +16,7 @@ use rules_shared::{
 };
 use serde::{Deserialize, Serialize};
 
-use game_wire::{GameMessage, PlayerId};
+use game_wire::{Departure, GameMessage, PlayerId, SeatId};
 
 use crate::persistence::InvitationRecord;
 
@@ -83,7 +83,18 @@ macro_rules! refusal {
 }
 
 mod apply;
-pub use apply::{Applied, ApplyError, Finish, GameCommand, GameEnd, GameEvent, SystemMessage};
+mod seat;
+mod seat_changes;
+pub use apply::{
+    Applied, ApplyError, Finish, GameCommand, GameEnd, GameEvent, Resolved, SeatChange,
+    SystemMessage,
+};
+pub use seat::{Invitation, InvitationId, Seat, SeatState};
+
+/// The fewest seats a game may have. Below this the finish rule — one seat or
+/// fewer still playing means the last one standing has won — is true before
+/// anybody has left (GAME-3).
+pub const MINIMUM_SEATS: usize = 2;
 
 #[derive(Clone)]
 pub struct EngineRegistry {
@@ -183,13 +194,13 @@ pub fn resolve_viewer_access(session: &GameSession, player_id: Option<&str>) -> 
     // Participant checked first: a creator who also claimed a seat (e.g.
     // the "vs Engine"/"Play Friend" presets) must resolve to the strictly
     // more-permissive `Participant` tier, not `Creator`.
-    if let Some(participant) = session
-        .participants
+    if let Some(seat) = session
+        .seats
         .iter()
-        .find(|participant| participant.player_id.as_deref() == Some(player_id))
+        .find(|seat| seat.holder() == Some(player_id))
     {
         return ViewerAccess::Participant {
-            seat_number: participant.seat_number,
+            seat_number: seat.number,
         };
     }
     if session.creator_player_id.as_deref() == Some(player_id) {
@@ -265,7 +276,12 @@ pub fn attach_invitation_status(
     invitations: &[InvitationRecord],
 ) {
     for participant in participants.iter_mut() {
-        if participant.kind != SeatKind::Human || participant.player_id.is_some() {
+        // A spent seat already says so (`GameSession::to_dto`), and a held
+        // seat has nothing outstanding.
+        if participant.kind != SeatKind::Human
+            || participant.player_id.is_some()
+            || participant.invitation_status.is_some()
+        {
             continue;
         }
         // A seat can accumulate more than one invitation over time (sent,
@@ -288,40 +304,6 @@ pub fn attach_invitation_status(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParticipantState {
-    pub seat_number: u8,
-    pub kind: SeatKind,
-    pub display_name: String,
-    pub player_id: Option<String>,
-    pub engine_id: Option<String>,
-    pub score: i32,
-    pub rack: Rack,
-    pub resigned: bool,
-    /// This seat's player has hidden the (finished) game from their own
-    /// games list — see `GameSession::remove_for_player`. Purely a
-    /// per-viewer display concern: the game itself, and every other
-    /// participant's view of it, is completely unaffected. Missing on any
-    /// game persisted before this field existed, same as `resigned` would
-    /// be if it were added today.
-    #[serde(default)]
-    pub removed_by_player: bool,
-    /// Set only for a seat created with `api::SeatClaim::Email`, and only
-    /// until claimed — see `api::ParticipantDto.invited_email`'s doc
-    /// comment. Missing on any game persisted before this field existed,
-    /// same as `removed_by_player`.
-    #[serde(default)]
-    pub invited_email: Option<String>,
-    /// The `turn_number` a "your time is running low" reminder email was
-    /// last sent for on this seat, if any — compared against the live
-    /// `turn_number` to tell whether one is still owed this turn. Never
-    /// needs resetting: a new turn always has a `turn_number` that doesn't
-    /// match whatever was stored here. Missing on any game persisted
-    /// before this field existed, same as `removed_by_player`.
-    #[serde(default)]
-    pub reminder_sent_turn: Option<i64>,
-}
-
 /// A game as persistence stores it, every field of [`GameSession`]: what
 /// `GameSession::from_snapshot` builds a session from.
 #[derive(Debug, Clone)]
@@ -342,7 +324,7 @@ pub struct GameSnapshot {
     pub rules: VariantRules,
     pub state: GameState,
     pub bag: Vec<Tile>,
-    pub participants: Vec<ParticipantState>,
+    pub seats: Vec<Seat>,
     pub moves: Vec<MoveRecord>,
     pub messages: Vec<ChatMessageRecord>,
     pub consecutive_scoreless_turns: u8,
@@ -379,21 +361,20 @@ pub struct GameSession {
     /// transfer, so these stay `None` for those.
     pub final_bonus_seat: Option<u8>,
     pub final_bonus_points: Option<i32>,
-    /// Who created this game — distinct from `participants`, since a
+    /// Who created this game — distinct from `seats`, since a
     /// creator isn't necessarily seated in it (e.g. Engine vs Engine).
     /// Lets `list_games` show a game to the person who set it up even when
     /// they hold no seat at all. `None` only for games persisted before
     /// this field existed.
     pub creator_player_id: Option<String>,
     /// The creator has hidden this (finished) game from their own games
-    /// list — the `creator_player_id` counterpart to
-    /// `ParticipantState::removed_by_player`. Belongs to the game itself
-    /// rather than to any seat because an unseated creator (e.g. an Engine
-    /// vs Engine game set up to watch) has no seat to carry the flag —
-    /// `remove_for_player` only ever sets this when the caller isn't seated
-    /// at all; a seated creator's removal goes on their own seat instead,
-    /// same as any other participant.
-    pub removed_by_creator: bool,
+    /// list — the `creator_player_id` counterpart to `Seat::hidden_by_player`.
+    /// Belongs to the game itself rather than to any seat because an unseated
+    /// creator (e.g. an Engine vs Engine game set up to watch) has no seat to
+    /// carry the flag; a seated creator's hide goes on their own seat instead,
+    /// same as any other participant. Private: only `apply` sets it (a `Hide`
+    /// with no seat); read through [`GameSession::removed_by_creator`].
+    removed_by_creator: bool,
     pub random_seed: u64,
     pub rules: VariantRules,
     /// The board and its rules state. Private: only `apply` changes a game's
@@ -402,9 +383,9 @@ pub struct GameSession {
     /// The tiles left to draw. Private for the same reason; read through
     /// [`GameSession::bag`].
     bag: Vec<Tile>,
-    /// The seats, in turn order. Private for the same reason; read through
-    /// [`GameSession::participants`]. (Step 4a renames it `seats`.)
-    participants: Vec<ParticipantState>,
+    /// The seats, in turn order, spent ones included until the start drops
+    /// them. Private for the same reason; read through [`GameSession::seats`].
+    seats: Vec<Seat>,
     pub moves: Vec<MoveRecord>,
     pub messages: Vec<ChatMessageRecord>,
     pub consecutive_scoreless_turns: u8,
@@ -440,7 +421,7 @@ pub struct GameSession {
 impl GameSession {
     pub fn new(
         id: String,
-        participants: Vec<ParticipantState>,
+        seats: Vec<Seat>,
         creator_player_id: Option<String>,
         random_seed: u64,
         rules: VariantRules,
@@ -472,7 +453,7 @@ impl GameSession {
             rules,
             state,
             bag,
-            participants,
+            seats: number_seats(seats),
             moves: Vec::new(),
             messages: Vec::new(),
             consecutive_scoreless_turns: 0,
@@ -507,7 +488,7 @@ impl GameSession {
             rules,
             state,
             bag,
-            participants,
+            seats,
             moves,
             messages,
             consecutive_scoreless_turns,
@@ -534,7 +515,7 @@ impl GameSession {
             rules,
             state,
             bag,
-            participants,
+            seats,
             moves,
             messages,
             consecutive_scoreless_turns,
@@ -553,14 +534,26 @@ impl GameSession {
         self.version
     }
 
+    /// Whether the creator, holding no seat, has hidden the game from their
+    /// list.
+    pub fn removed_by_creator(&self) -> bool {
+        self.removed_by_creator
+    }
+
     /// The turn counter: turns taken since the start.
     pub fn turn(&self) -> i64 {
         self.turn
     }
 
-    /// The seats, in turn order.
-    pub fn participants(&self) -> &[ParticipantState] {
-        &self.participants
+    /// The seats, in turn order. Before the start they include the spent
+    /// ones.
+    pub fn seats(&self) -> &[Seat] {
+        &self.seats
+    }
+
+    /// The seat with this id, while the game has it.
+    pub fn seat(&self, id: game_wire::SeatId) -> Option<&Seat> {
+        self.seats.iter().find(|seat| seat.id == id)
     }
 
     /// The board and its rules state.
@@ -577,8 +570,30 @@ impl GameSession {
     /// compiled into the server: a test builds the rest of a game through
     /// `new` and `apply`.
     #[cfg(test)]
-    pub(crate) fn participants_mut(&mut self) -> &mut Vec<ParticipantState> {
-        &mut self.participants
+    pub(crate) fn seats_mut(&mut self) -> &mut Vec<Seat> {
+        &mut self.seats
+    }
+
+    /// Moves the turn counter on, as turns passing would.
+    #[cfg(test)]
+    pub(crate) fn advance_turns_for_test(&mut self, by: i64) {
+        self.turn += by;
+    }
+
+    /// A waiting game put in play where it stands, with every seat dealt a
+    /// rack and none dropped: for a fixture that sets the position by hand
+    /// rather than starting through `apply`.
+    #[cfg(test)]
+    pub(crate) fn put_in_play(&mut self) {
+        for seat in &mut self.seats {
+            if matches!(seat.state, SeatState::Claimed) {
+                let mut rack = Rack::default();
+                refill_rack(&mut rack, &mut self.bag, self.rules.rack_size);
+                seat.state = SeatState::Playing { rack, score: 0 };
+            }
+        }
+        self.status = GameStatus::Active;
+        self.turn = 1;
     }
 
     #[cfg(test)]
@@ -607,35 +622,36 @@ impl GameSession {
         self.mark_changed();
     }
 
-    /// Moves the version for the seat writers below, which step 4a and 4b
-    /// fold into `apply`. Everything that plays the game goes through
-    /// `apply`, which moves the version itself, once per accepted command.
+    /// Moves the version for the two writers below that step 4b folds into
+    /// `apply`. Everything that plays the game, and every change to its seats
+    /// but a claim, goes through `apply`, which moves the version itself, once
+    /// per accepted command.
     fn mark_changed(&mut self) {
         self.version += 1;
     }
 
     /// Attach a player to a seat — the second half of accepting an invitation,
-    /// once `claim_invitation` has decided who won the race for it.
+    /// once `claim_invitation` has decided who won the race for it. **Still
+    /// outside `apply`, until step 4b** moves the invitations in: the
+    /// invitation's row is decided in the database, which `apply` cannot reach.
     ///
     /// A method rather than a handler-side mutation, and that is the whole
     /// point. Every mutation must bump `version`, because the client applies
     /// an incoming state only on a strictly greater one
-    /// (`should_apply_update`). Accepting an invitation used to be written
-    /// inline in the handler, so the version never moved: the broadcast
-    /// arrived carrying a version the client already had and was discarded,
-    /// and so was the response to an explicit Refresh, since the same guard
-    /// applies to every incoming DTO. Only a full page reload recovered.
+    /// (`should_apply_update`).
     ///
-    /// Returns `false` if there is no such seat, leaving the game untouched.
+    /// Returns `false` if there is no such seat, or it is not `Invited`,
+    /// leaving the game untouched.
     pub fn claim_seat(&mut self, seat_number: u8, player_id: String, display_name: String) -> bool {
         let claimed = match self
-            .participants
+            .seats
             .iter_mut()
-            .find(|participant| participant.seat_number == seat_number)
+            .find(|seat| seat.number == seat_number && seat.is_pending())
         {
-            Some(participant) => {
-                participant.player_id = Some(player_id);
-                participant.display_name = display_name;
+            Some(seat) => {
+                seat.player = Some(PlayerId(player_id));
+                seat.state = SeatState::Claimed;
+                seat.display_name = display_name;
                 true
             }
             None => false,
@@ -647,7 +663,15 @@ impl GameSession {
     }
 
     /// Detach a deleted account from this game: unclaim any seats it held,
-    /// and clear `creator_player_id` if it created the game.
+    /// and clear `creator_player_id` if it created the game. **Still outside
+    /// `apply`**: 71-03 gives an account's deletion no message, because the
+    /// deletion itself is refused while the account holds a game (DEL-2) once
+    /// WP A's migration lands.
+    ///
+    /// A seat that was held or was waiting on the account becomes `Withdrawn`
+    /// and names nobody, which is what "unclaimed" means now that a seat is
+    /// never put back; a seat already spent or in play keeps its state and
+    /// loses the name.
     ///
     /// **Clearing the creator matters.** `caller_may_manage_game` matches
     /// `caller_player_id == Some(creator_id)`, so a creator id pointing at a
@@ -664,11 +688,20 @@ impl GameSession {
     /// broadcasts the games that actually did.
     pub fn release_player(&mut self, player_id: &str) -> bool {
         let mut changed = false;
-        for participant in &mut self.participants {
-            if participant.player_id.as_deref() == Some(player_id) {
-                participant.player_id = None;
-                changed = true;
+        for seat in &mut self.seats {
+            let names_them = seat.player.as_ref().is_some_and(|p| p.0 == player_id);
+            let addressed = matches!(
+                &seat.state,
+                SeatState::Invited { addressee: Some(a), .. } if a.0 == player_id
+            );
+            if !names_them && !addressed {
+                continue;
             }
+            seat.player = None;
+            if matches!(seat.state, SeatState::Claimed | SeatState::Invited { .. }) {
+                seat.state = SeatState::Withdrawn;
+            }
+            changed = true;
         }
         if self.creator_player_id.as_deref() == Some(player_id) {
             self.creator_player_id = None;
@@ -686,146 +719,26 @@ impl GameSession {
     /// seat — and everyone else waits too.
     pub fn has_active_seat_for(&self, player_id: &str) -> bool {
         self.status == GameStatus::Active
-            && self.participants.iter().any(|participant| {
-                participant.player_id.as_deref() == Some(player_id) && !participant.resigned
-            })
+            && self
+                .seats
+                .iter()
+                .any(|seat| seat.holder() == Some(player_id) && seat.is_playing())
     }
 
-    /// Swaps two seats' positions — and with them, turn order, since
-    /// `current_seat`/rack refill/every other turn-taking mechanism walks
-    /// `participants` by index (see `begin`, `place_move`, etc.), not
-    /// by any separately-tracked ordering. Only meaningful before the game
-    /// starts (turn order is fixed the moment play begins) and only once
-    /// every seat is actually filled — this sidesteps the game's pending
-    /// `game_invitations` rows (keyed by `seat_number`) ever going stale,
-    /// since a pending invitation only exists for an unclaimed seat, and
-    /// none can exist once every seat has a real occupant.
-    pub fn swap_seats(&mut self, seat_a: u8, seat_b: u8) -> Result<(), Refusal> {
-        if self.status != GameStatus::Waiting {
-            return Err(Refusal::new(
-                Reason::GameNotWaiting,
-                "Seats can only be reordered before the game starts",
-            ));
-        }
-        if self.participants.iter().any(|participant| {
-            participant.kind == SeatKind::Human && participant.player_id.is_none()
-        }) {
-            return Err(Refusal::new(
-                Reason::SeatsNotFilled,
-                "Every seat must be filled before seats can be reordered",
-            ));
-        }
-        let a = seat_a as usize;
-        let b = seat_b as usize;
-        if a >= self.participants.len() || b >= self.participants.len() {
-            return Err(Refusal::new(Reason::UnknownSeat, "Unknown seat"));
-        }
-        if a != b {
-            self.participants.swap(a, b);
-            self.participants[a].seat_number = a as u8;
-            self.participants[b].seat_number = b as u8;
-        }
-        self.mark_changed();
-        Ok(())
-    }
-
-    /// Adds a new seat to the roster — appended at the end regardless of
-    /// whatever `seat.seat_number` the caller set, since `GameSession`
-    /// alone owns seat numbering (see `swap_seats`'s doc comment on why
-    /// every other seat-touching method treats it as authoritative). A
-    /// fresh Human seat starts unclaimed with no invitation of its own —
-    /// sending one is a separate, explicit follow-up call (see
-    /// `invite_player_to_game` in app.rs), not part of adding the seat.
-    pub fn add_seat(&mut self, mut seat: ParticipantState) -> Result<(), Refusal> {
-        if self.status != GameStatus::Waiting {
-            return Err(Refusal::new(
-                Reason::GameNotWaiting,
-                "Seats can only be added before the game starts",
-            ));
-        }
-        seat.seat_number = self.participants.len() as u8;
-        self.participants.push(seat);
-        self.mark_changed();
-        Ok(())
-    }
-
-    /// Removes a seat entirely — never the creator's own, and only before
-    /// the game starts (once `Active`, `force_resign` is the equivalent
-    /// action for an unresponsive seat; removing one mid-game would break
-    /// move history/scoring that already depends on it existing). Works
-    /// regardless of claim status — this is also how the creator kicks a
-    /// confirmed participant, not just cancels an outstanding invite.
-    /// Renumbers every subsequent seat to keep `participants[i].seat_number
-    /// == i`, an invariant relied on throughout (`place_move`,
-    /// `resign_seat`, etc. all index straight into `participants` by seat
-    /// number). The caller is responsible for keeping any `game_invitations`
-    /// rows for those renumbered seats in sync — `GameSession` has no
-    /// notion of invitations at all, that's a persistence-layer concern.
-    pub fn remove_seat(&mut self, seat_number: u8) -> Result<(), Refusal> {
-        if self.status != GameStatus::Waiting {
-            return Err(Refusal::new(
-                Reason::GameNotWaiting,
-                "Seats can only be removed before the game starts",
-            ));
-        }
-        let index = seat_number as usize;
-        let participant = self
-            .participants
-            .get(index)
-            .ok_or_else(|| Refusal::new(Reason::UnknownSeat, "Unknown seat"))?;
-        if participant.player_id.is_some() && participant.player_id == self.creator_player_id {
-            return Err(Refusal::new(
-                Reason::CreatorSeatProtected,
-                "The creator's own seat can't be removed",
-            ));
-        }
-        self.participants.remove(index);
-        for (new_index, participant) in self.participants.iter_mut().enumerate() {
-            participant.seat_number = new_index as u8;
-        }
-        self.mark_changed();
-        Ok(())
-    }
-
-    /// Lets whoever holds a claimed non-creator seat give it back up before
-    /// the game starts — the seat stays in the roster (same `seat_number`,
-    /// still `Human`), just unclaimed again, unlike `remove_seat` which
-    /// deletes it outright. The caller is responsible for flipping that
-    /// seat's invitation back to `"rejected"`, same
-    /// persistence-is-a-separate-concern reasoning as `remove_seat`.
-    pub fn withdraw_seat(&mut self, seat_number: u8) -> Result<(), Refusal> {
-        if self.status != GameStatus::Waiting {
-            return Err(Refusal::new(
-                Reason::GameNotWaiting,
-                "A seat can only be withdrawn before the game starts",
-            ));
-        }
-        let participant = self
-            .participants
-            .get_mut(seat_number as usize)
-            .ok_or_else(|| Refusal::new(Reason::UnknownSeat, "Unknown seat"))?;
-        if participant.player_id.is_none() {
-            return Err(Refusal::new(
-                Reason::SeatNotClaimed,
-                "That seat isn't claimed",
-            ));
-        }
-        if participant.player_id == self.creator_player_id {
-            return Err(Refusal::new(
-                Reason::CreatorSeatProtected,
-                "The creator's own seat can't be withdrawn",
-            ));
-        }
-        participant.player_id = None;
-        self.mark_changed();
-        Ok(())
-    }
-
-    /// Deals the racks and begins play. `apply` has checked the game is
-    /// `Waiting`.
+    /// Drops the spent seats, renumbers the rest, deals the racks and begins
+    /// play, in one step. `apply` has checked the game is `Waiting` and can
+    /// start ([`GameSession::check_can_start`]).
+    ///
+    /// **The start is the last moment renumbering is free** (71-04, *Spent
+    /// seats, and the start*): the numbers are the turn order, and from here
+    /// the events of play name seats by them.
     fn begin(&mut self, now: i64) {
-        for participant in &mut self.participants {
-            refill_rack(&mut participant.rack, &mut self.bag, self.rules.rack_size);
+        self.seats.retain(|seat| !seat.is_spent());
+        for (index, seat) in self.seats.iter_mut().enumerate() {
+            seat.number = index as u8;
+            let mut rack = Rack::default();
+            refill_rack(&mut rack, &mut self.bag, self.rules.rack_size);
+            seat.state = SeatState::Playing { rack, score: 0 };
         }
 
         self.status = GameStatus::Active;
@@ -889,17 +802,10 @@ impl GameSession {
     /// scheduler and `expire_overdue_turn` find the overdue turns and send
     /// `SystemMessage::TimeOut`.
     fn time_out(&mut self, seat: u8, now: i64) -> Result<Option<GameEnd>, ApplyError> {
-        let participant = self
-            .participants
-            .get_mut(seat as usize)
-            .ok_or(ApplyError::UnknownSeat { seat })?;
-        participant.resigned = true;
-        let display_name = participant.display_name.clone();
-        // The timeout path sets `resigned` itself rather than going through
-        // `finish_via_resignation`, so it needs this call too. Two places
-        // retire a seat; both must return its tiles, or a timeout strands a
-        // rack exactly as a resignation used to.
-        self.return_rack_to_bag(seat);
+        // The timeout path retires the seat itself rather than going through
+        // `finish_via_resignation`. Two places retire a seat; both return its
+        // tiles, or a timeout strands a rack exactly as a resignation used to.
+        let display_name = self.depart(seat, Departure::TimedOut)?;
         let next_move_number = self.next_move_number();
         self.moves.push(MoveRecord {
             move_number: next_move_number,
@@ -937,23 +843,11 @@ impl GameSession {
             variant: self.variant.clone(),
             current_seat: self.current_seat,
             participants: self
-                .participants
+                .seats
                 .iter()
-                .map(|participant| ParticipantDto {
-                    seat_number: participant.seat_number,
-                    kind: participant.kind.clone(),
-                    display_name: participant.display_name.clone(),
-                    player_id: participant.player_id.clone(),
-                    engine_id: participant.engine_id.clone(),
-                    score: participant.score,
-                    // Not meaningful in a list-view summary.
-                    invitation_status: None,
-                    invited_email: participant.invited_email.clone(),
-                    rating_before: None,
-                    rating_after: None,
-                    current_rating: None,
-                    resigned: participant.resigned,
-                })
+                // The status of an invitation is not in a list-view summary, but
+                // a spent seat says so.
+                .map(|seat| self.participant_dto(seat))
                 .collect(),
             last_activity_at,
             move_time_limit_seconds: self.move_time_limit_seconds,
@@ -967,6 +861,37 @@ impl GameSession {
             // asking, not on the game itself.
             relationship: api::GameRelationship::Participant,
             invitation_id: None,
+        }
+    }
+
+    /// One seat as the old DTO shows it. The old DTO is a flat record, so a
+    /// seat's state is flattened into it, and it goes at step 10.
+    ///
+    /// - `player_id` is the seat's holder: a seat invited, declined or
+    ///   withdrawn shows nobody, as an unclaimed seat always did.
+    /// - A spent seat's `invitation_status` is `Rejected`; any other seat's is
+    ///   filled in afterward by [`attach_invitation_status`], only by handlers
+    ///   where it is meaningful.
+    /// - `resigned` is a seat that left, and every seat of an aborted game,
+    ///   which the old abort marked and the seat no longer says.
+    /// - `rating_before`, `rating_after` and `current_rating` are filled in
+    ///   afterward by `stats::attach_current_ratings` (always) and
+    ///   `stats::attach_rating_deltas` (only for a `Finished` game whose ending
+    ///   moved rating).
+    fn participant_dto(&self, seat: &Seat) -> ParticipantDto {
+        ParticipantDto {
+            seat_number: seat.number,
+            kind: seat.kind.clone(),
+            display_name: seat.display_name.clone(),
+            player_id: seat.holder().map(str::to_string),
+            engine_id: seat.engine_id.clone(),
+            score: seat.score(),
+            invitation_status: seat.is_spent().then_some(SeatInvitationStatus::Rejected),
+            invited_email: seat.invited_email().map(str::to_string),
+            rating_before: None,
+            rating_after: None,
+            current_rating: None,
+            resigned: seat.has_left() || self.status == GameStatus::Aborted,
         }
     }
 
@@ -988,37 +913,20 @@ impl GameSession {
             move_time_limit_seconds: self.move_time_limit_seconds,
             turn_started_at: self.turn_started_at,
             participants: self
-                .participants
+                .seats
                 .iter()
-                .map(|participant| ParticipantDto {
-                    seat_number: participant.seat_number,
-                    kind: participant.kind.clone(),
-                    display_name: participant.display_name.clone(),
-                    player_id: participant.player_id.clone(),
-                    engine_id: participant.engine_id.clone(),
-                    score: participant.score,
-                    // Populated afterward, only by handlers where it's
-                    // meaningful — see `attach_invitation_status` in app.rs
-                    // and `ParticipantDto::invitation_status`'s doc comment.
-                    invitation_status: None,
-                    invited_email: participant.invited_email.clone(),
-                    // Filled in afterward — see `stats::attach_current_ratings`
-                    // (always, any status) and `stats::attach_rating_deltas`
-                    // (only for a Finished game whose ending actually moved
-                    // rating).
-                    rating_before: None,
-                    rating_after: None,
-                    current_rating: None,
-                    resigned: participant.resigned,
-                })
+                .map(|seat| self.participant_dto(seat))
                 .collect(),
             board: board_to_dto(&self.state.board, &self.rules.alphabet),
             racks: self
-                .participants
+                .seats
                 .iter()
-                .map(|participant| RackDto {
-                    counts: participant.rack.counts.to_vec(),
-                    blanks: participant.rack.blanks,
+                .map(|seat| {
+                    let rack = seat.rack();
+                    RackDto {
+                        counts: rack.counts.to_vec(),
+                        blanks: rack.blanks,
+                    }
                 })
                 .collect(),
             moves: self
@@ -1063,10 +971,10 @@ impl GameSession {
             return Err(ApplyError::NotSeated);
         }
         let display_name = self
-            .participants
+            .seats
             .iter()
-            .find(|participant| participant.player_id.as_deref() == Some(player_id))
-            .map(|participant| participant.display_name.clone())
+            .find(|seat| seat.holder() == Some(player_id))
+            .map(|seat| seat.display_name.clone())
             .ok_or(ApplyError::NotSeated)?;
         let body = body.trim().to_string();
         if body.is_empty() {
@@ -1104,16 +1012,23 @@ impl GameSession {
                 .expect("game rules should reference a known dictionary"),
         };
         let next_move_number = self.next_move_number();
-        let participant = self
-            .participants
+        let seat = self
+            .seats
             .get_mut(seat_number as usize)
             .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
+        let SeatState::Playing {
+            rack: held,
+            score: held_score,
+        } = &mut seat.state
+        else {
+            return Err(ApplyError::SeatNotPlaying { seat: seat_number });
+        };
         let validated = rules_engine
-            .validate_game_move(&self.state, Some(&participant.rack), &candidate)
+            .validate_game_move(&self.state, Some(&*held), &candidate)
             .map_err(ApplyError::IllegalMove)?;
 
         // Taken from a copy, so a rack that no longer matches changes nothing.
-        let mut rack = participant.rack;
+        let mut rack = *held;
         for placement in &candidate.tiles {
             if !rack.consume_tile(placement.tile) {
                 return Err(ApplyError::RackMismatch);
@@ -1124,11 +1039,11 @@ impl GameSession {
         rules_engine
             .apply_move_to_game(&mut self.state, &validated)
             .map_err(|error| ApplyError::Unknown(format!("{error:?}")))?;
-        participant.rack = rack;
+        *held = rack;
 
-        participant.score += validated.score.total as i32;
-        refill_rack(&mut participant.rack, &mut self.bag, self.rules.rack_size);
-        let went_out = participant.rack.is_empty();
+        *held_score += validated.score.total as i32;
+        refill_rack(held, &mut self.bag, self.rules.rack_size);
+        let went_out = held.is_empty();
         let positions = candidate
             .tiles
             .iter()
@@ -1152,7 +1067,7 @@ impl GameSession {
             positions,
             description: format!(
                 "{} played {} for {}",
-                participant.display_name, validated.preview.main_word, validated.score.total
+                seat.display_name, validated.preview.main_word, validated.score.total
             ),
             elapsed_us: Some(move_elapsed_us),
         });
@@ -1179,8 +1094,8 @@ impl GameSession {
         self.ensure_active_turn(seat_number)?;
         let move_elapsed_us = elapsed_us.unwrap_or_else(|| self.turn_elapsed_us(now));
         let next_move_number = self.next_move_number();
-        let participant = self
-            .participants
+        let seat = self
+            .seats
             .get(seat_number as usize)
             .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
         self.moves.push(MoveRecord {
@@ -1190,7 +1105,7 @@ impl GameSession {
             main_word: None,
             score_delta: 0,
             positions: Vec::new(),
-            description: format!("{} passed", participant.display_name),
+            description: format!("{} passed", seat.display_name),
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns += 1;
@@ -1224,23 +1139,26 @@ impl GameSession {
             return Err(ApplyError::BagTooSmall);
         }
         let next_move_number = self.next_move_number();
-        let participant = self
-            .participants
+        let seat = self
+            .seats
             .get_mut(seat_number as usize)
             .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
+        let SeatState::Playing { rack: held, .. } = &mut seat.state else {
+            return Err(ApplyError::SeatNotPlaying { seat: seat_number });
+        };
 
         // Taken from a copy, so a refused exchange leaves the rack as it was.
-        let mut rack = participant.rack;
+        let mut rack = *held;
         for tile in &tiles {
             if !rack.consume_tile(*tile) {
                 return Err(ApplyError::TilesNotInRack);
             }
         }
-        participant.rack = rack;
+        *held = rack;
 
         self.bag.extend(tiles.iter().copied().map(reset_blank_tile));
         shuffle_bag(&mut self.bag, self.random_seed ^ self.turn as u64);
-        refill_rack(&mut participant.rack, &mut self.bag, self.rules.rack_size);
+        refill_rack(held, &mut self.bag, self.rules.rack_size);
 
         self.moves.push(MoveRecord {
             move_number: next_move_number,
@@ -1249,11 +1167,7 @@ impl GameSession {
             main_word: None,
             score_delta: 0,
             positions: Vec::new(),
-            description: format!(
-                "{} exchanged {} tiles",
-                participant.display_name,
-                tiles.len()
-            ),
+            description: format!("{} exchanged {} tiles", seat.display_name, tiles.len()),
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns += 1;
@@ -1281,14 +1195,21 @@ impl GameSession {
         if self.status != GameStatus::Active {
             return Err(ApplyError::GameNotActiveToResign);
         }
-        let participant = self
-            .participants
+        let seat = self
+            .seats
             .get(seat_number as usize)
             .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
-        if participant.resigned {
+        if !seat.is_playing() {
             return Err(ApplyError::SeatNotPlaying { seat: seat_number });
         }
-        self.finish_via_resignation(seat_number, "resign", "resigned", now, elapsed_us)?;
+        self.finish_via_resignation(
+            seat_number,
+            Departure::Resigned,
+            "resign",
+            "resigned",
+            now,
+            elapsed_us,
+        )?;
         Ok(GameEvent::Resigned { seat: seat_number })
     }
 
@@ -1302,20 +1223,19 @@ impl GameSession {
         if self.status != GameStatus::Active {
             return Err(ApplyError::GameNotActiveToForceResign);
         }
-        let participant = self
-            .participants
+        let seat = self
+            .seats
             .get(seat_number as usize)
             .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
-        if participant.player_id.as_deref() == self.creator_player_id.as_deref()
-            && participant.player_id.is_some()
-        {
+        if seat.holder().is_some() && seat.holder() == self.creator_player_id.as_deref() {
             return Err(ApplyError::CreatorSeatProtected);
         }
-        if participant.resigned {
+        if !seat.is_playing() {
             return Err(ApplyError::SeatNotPlaying { seat: seat_number });
         }
         self.finish_via_resignation(
             seat_number,
+            Departure::ForceResigned,
             "force_resign",
             "resigned (by the game creator)",
             now,
@@ -1324,18 +1244,9 @@ impl GameSession {
         Ok(GameEvent::ForceResigned { seat: seat_number })
     }
 
-    /// `move_type` is `"resign"` for a voluntary self-resignation or
-    /// `"force_resign"` for the creator's override — distinct values so
-    /// downstream code (rating: a win by force-resignation doesn't move
-    /// rating, unlike a win by voluntary resignation) can tell them apart
-    /// without parsing `reason`/`description` text.
-    ///
-    /// Removes just this one seat — the game only ends outright once
-    /// `handle_seat_exit` finds at most one active seat left; with more
-    /// than that still playing, this seat simply drops out and everyone
-    /// else continues, matching a real multi-player table where one
-    /// player quitting shouldn't end the game for the rest.
-    /// Return a departing seat's tiles to the bag.
+    /// A seat in play leaves it: `Playing` becomes `Departed`, keeping its
+    /// score, and its tiles go back to the bag. Returns the seat's name for
+    /// the move record.
     ///
     /// A seat that leaves mid-game — resigned, force-resigned, or retired for
     /// exceeding the move time limit — used to keep its rack, taking those
@@ -1343,23 +1254,22 @@ impl GameSession {
     /// nobody notices; with three or more, the survivors play on against a bag
     /// quietly missing up to a full rack, possibly including a blank or the Q.
     /// That distorts every subsequent draw and brings the endgame forward.
-    ///
-    /// It also fixes a second bug without touching it. `finish_game` loops
-    /// over *all* participants, resigned included, so a stranded rack was
-    /// deducted from the resigner's score and added to the going-out player's
-    /// bonus — for a seat that had left the game. An empty rack scores zero,
-    /// so that loop becomes harmless rather than needing a `!resigned` filter.
-    /// The invariant to rely on: **a seat that has left holds no tiles.**
+    /// `Departed` carries no rack at all, so **a seat that has left holds no
+    /// tiles** by construction.
     ///
     /// Shuffled after returning, like `exchange` does. Appending without
     /// shuffling would make the returned tiles the last ones drawn, which is
     /// predictable in a way the rest of the bag is not.
-    fn return_rack_to_bag(&mut self, seat_number: u8) {
-        let Some(participant) = self.participants.get_mut(seat_number as usize) else {
-            return;
+    fn depart(&mut self, seat_number: u8, how: Departure) -> Result<String, ApplyError> {
+        let seat = self
+            .seats
+            .get_mut(seat_number as usize)
+            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
+        let SeatState::Playing { rack, score } = seat.state else {
+            return Err(ApplyError::SeatNotPlaying { seat: seat_number });
         };
-        let rack = participant.rack;
-        participant.rack = Rack::default();
+        seat.state = SeatState::Departed { score, how };
+        let display_name = seat.display_name.clone();
 
         for (index, count) in rack.counts.iter().enumerate() {
             for _ in 0..*count {
@@ -1374,24 +1284,32 @@ impl GameSession {
         }
 
         shuffle_bag(&mut self.bag, self.random_seed ^ self.turn as u64);
+        Ok(display_name)
     }
 
+    /// `move_type` is `"resign"` for a voluntary self-resignation or
+    /// `"force_resign"` for the creator's override — distinct values so
+    /// downstream code (rating: a win by force-resignation doesn't move
+    /// rating, unlike a win by voluntary resignation) can tell them apart
+    /// without parsing `reason`/`description` text.
+    ///
+    /// Removes just this one seat — the game only ends outright once
+    /// `handle_seat_exit` finds at most one active seat left; with more
+    /// than that still playing, this seat simply drops out and everyone
+    /// else continues, matching a real multi-player table where one
+    /// player quitting shouldn't end the game for the rest.
     fn finish_via_resignation(
         &mut self,
         seat_number: u8,
+        how: Departure,
         move_type: &str,
         reason: &str,
         now: i64,
         elapsed_us: Option<u64>,
     ) -> Result<Option<GameEnd>, ApplyError> {
         let next_move_number = self.next_move_number();
-        let participant = self
-            .participants
-            .get_mut(seat_number as usize)
-            .ok_or(ApplyError::UnknownSeat { seat: seat_number })?;
-        participant.resigned = true;
-        let description = format!("{} {reason}", participant.display_name);
-        self.return_rack_to_bag(seat_number);
+        let display_name = self.depart(seat_number, how)?;
+        let description = format!("{display_name} {reason}");
         self.moves.push(MoveRecord {
             move_number: next_move_number,
             seat_number,
@@ -1421,7 +1339,14 @@ impl GameSession {
     /// `admin_force_end` record onto a game that needed no intervention.
     /// The guard is what makes the command idempotent-by-refusal rather
     /// than destructive on a mistyped id.
+    ///
+    /// **A game not started is aborted, not finished** (GAME-11): it has no
+    /// result to freeze. The force-end of a game in play is a `Finished` game
+    /// with the seats as they stand.
     fn admin_force_finish(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
+        if self.status == GameStatus::Waiting {
+            return self.abort_game(now, "Game aborted by an administrator");
+        }
         if self.status == GameStatus::Finished || self.status == GameStatus::Aborted {
             return Err(ApplyError::GameOver);
         }
@@ -1447,12 +1372,14 @@ impl GameSession {
     /// `Aborted` state, distinct from a played-out `Finished`. Allowed from
     /// `Waiting` (cancel before it starts) or `Active`; a game that's already
     /// terminal is rejected so an abort can't overwrite a real result.
-    fn abort_game(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
+    ///
+    /// **Every seat stays as it stands** (GAME-1): `Invited` and `Claimed`
+    /// seats of a game not started, `Playing` and `Departed` ones of a game in
+    /// play. The old `resigned` flag every seat took is the DTO's now (see
+    /// [`GameSession::to_dto`]).
+    fn abort_game(&mut self, now: i64, description: &str) -> Result<GameEvent, ApplyError> {
         if self.status == GameStatus::Finished || self.status == GameStatus::Aborted {
             return Err(ApplyError::GameOver);
-        }
-        for participant in &mut self.participants {
-            participant.resigned = true;
         }
         let next_move_number = self.next_move_number();
         self.moves.push(MoveRecord {
@@ -1462,57 +1389,11 @@ impl GameSession {
             main_word: None,
             score_delta: 0,
             positions: Vec::new(),
-            description: "Game aborted by the creator".to_string(),
+            description: description.to_string(),
             elapsed_us: None,
         });
         self.end_game(GameStatus::Aborted, now);
         Ok(GameEvent::Aborted)
-    }
-
-    /// Hides a finished game from one seat's player — a purely per-viewer
-    /// display concern (see `ParticipantState::removed_by_player`), not a
-    /// deletion: the game keeps playing for/existing to everyone else, and
-    /// still expires normally via the existing 7-day auto-delete regardless
-    /// of who's removed it. Only offered for games that are over, matching
-    /// the UI's "Remove" button.
-    ///
-    /// "Over" means `Finished` **or** `Aborted`. This used to accept only
-    /// `Finished`, while the games panel offered the button for both — so
-    /// Remove on an aborted game failed with a message contradicting the
-    /// button that had just been clicked. An aborted game is exactly the
-    /// kind you most want out of your list: it has no result and will never
-    /// gain one.
-    pub fn remove_for_player(&mut self, player_id: &str) -> Result<(), Refusal> {
-        if !matches!(self.status, GameStatus::Finished | GameStatus::Aborted) {
-            return Err(Refusal::new(
-                Reason::GameNotOver,
-                "Only games that are over can be removed",
-            ));
-        }
-        // A seated caller (including a creator who also claimed a seat,
-        // e.g. the "vs Engine"/"Play Friend" presets) has their own seat to
-        // carry the flag, checked first same as `resolve_viewer_access`
-        // preferring `Participant` over `Creator`. Only an unseated
-        // creator (e.g. watching an Engine vs Engine game) falls through to
-        // the game-level flag, since they have no seat of their own.
-        if let Some(participant) = self
-            .participants
-            .iter_mut()
-            .find(|participant| participant.player_id.as_deref() == Some(player_id))
-        {
-            participant.removed_by_player = true;
-            self.mark_changed();
-            return Ok(());
-        }
-        if self.creator_player_id.as_deref() == Some(player_id) {
-            self.removed_by_creator = true;
-            self.mark_changed();
-            return Ok(());
-        }
-        Err(Refusal::new(
-            Reason::NotParticipant,
-            "You are not a participant in this game",
-        ))
     }
 
     /// The seat on turn and the turn it is, where the game is under way and
@@ -1522,7 +1403,7 @@ impl GameSession {
         if self.status != GameStatus::Active {
             return None;
         }
-        let current = self.participants.get(self.current_seat as usize)?;
+        let current = self.seats.get(self.current_seat as usize)?;
         (current.kind == SeatKind::Engine).then_some((self.current_seat, self.turn))
     }
 
@@ -1532,12 +1413,9 @@ impl GameSession {
         if self.engine_on_turn().is_none() {
             return Ok(None);
         }
-        let current = self
-            .participants
-            .get(self.current_seat as usize)
-            .ok_or_else(|| {
-                Refusal::defect(Reason::Internal, "the current seat is not in the game")
-            })?;
+        let current = self.seats.get(self.current_seat as usize).ok_or_else(|| {
+            Refusal::defect(Reason::Internal, "the current seat is not in the game")
+        })?;
         let engine_id = current.engine_id.clone().ok_or_else(|| {
             Refusal::defect(Reason::EngineFailed, "an engine seat has no engine id")
         })?;
@@ -1563,8 +1441,8 @@ impl GameSession {
             engine_id,
             seat: self.current_seat,
             turn: self.turn,
-            sender: current.player_id.clone().map(PlayerId),
-            rack: current.rack,
+            sender: current.player.clone(),
+            rack: current.rack(),
             state: self.state.clone(),
             rules: self.rules.clone(),
         })))
@@ -1659,21 +1537,28 @@ impl GameSession {
 
         let mut opponents_total = 0i32;
         let mut adjustments = Vec::new();
-        for participant in &mut self.participants {
-            let value = rack_value(&participant.rack);
-            if Some(participant.seat_number) != goer_out {
+        // Only a seat still playing holds tiles: a departed one returned its
+        // own, so it has nothing to deduct and nothing to give.
+        for seat in &mut self.seats {
+            let number = seat.number;
+            let SeatState::Playing { rack, score } = &mut seat.state else {
+                continue;
+            };
+            let value = rack_value(rack);
+            if Some(number) != goer_out {
                 opponents_total += value;
             }
-            participant.score -= value;
-            adjustments.push((participant.seat_number, -value));
+            *score -= value;
+            adjustments.push((number, -value));
         }
         if let Some(seat) = goer_out {
-            if let Some(participant) = self
-                .participants
+            if let Some(SeatState::Playing { score, .. }) = self
+                .seats
                 .iter_mut()
-                .find(|participant| participant.seat_number == seat)
+                .find(|candidate| candidate.number == seat)
+                .map(|candidate| &mut candidate.state)
             {
-                participant.score += opponents_total;
+                *score += opponents_total;
             }
             if let Some((_, delta)) = adjustments.iter_mut().find(|(s, _)| *s == seat) {
                 *delta += opponents_total;
@@ -1702,20 +1587,20 @@ impl GameSession {
     /// seats already exited, see `handle_seat_exit`).
     fn compute_winner_seat(&self) -> Option<u8> {
         let max_score = self
-            .participants
+            .seats
             .iter()
-            .filter(|p| !p.resigned)
-            .map(|p| p.score)
+            .filter(|seat| seat.is_playing())
+            .map(Seat::score)
             .max()?;
         let mut leaders = self
-            .participants
+            .seats
             .iter()
-            .filter(|participant| !participant.resigned && participant.score == max_score);
+            .filter(|seat| seat.is_playing() && seat.score() == max_score);
         let first = leaders.next()?;
         if leaders.next().is_some() {
             None
         } else {
-            Some(first.seat_number)
+            Some(first.number)
         }
     }
 
@@ -1729,15 +1614,15 @@ impl GameSession {
     /// to end the game immediately if it was the second-to-last active
     /// seat, without otherwise touching whose turn it is).
     fn finish_if_one_or_fewer_active(&mut self, now: i64) -> Option<GameEnd> {
-        if self.participants.iter().filter(|p| !p.resigned).count() > 1 {
+        if self.seats.iter().filter(|seat| seat.is_playing()).count() > 1 {
             return None;
         }
         self.end_game(GameStatus::Finished, now);
         self.winner_seat = self
-            .participants
+            .seats
             .iter()
-            .find(|participant| !participant.resigned)
-            .map(|participant| participant.seat_number);
+            .find(|seat| seat.is_playing())
+            .map(|seat| seat.number);
         Some(GameEnd {
             winner: self.winner_seat,
             adjustments: Vec::new(),
@@ -1754,9 +1639,9 @@ impl GameSession {
             return Some(end);
         }
 
-        let seat_count = self.participants.len();
+        let seat_count = self.seats.len();
         let mut next_seat = (self.current_seat as usize + 1) % seat_count;
-        while self.participants[next_seat].resigned {
+        while !self.seats[next_seat].is_playing() {
             next_seat = (next_seat + 1) % seat_count;
         }
         self.current_seat = next_seat as u8;
@@ -1767,8 +1652,7 @@ impl GameSession {
 
     /// Applies the turn-order consequence of a seat leaving the game
     /// (resignation, force-resignation, or a move timeout) — called after
-    /// `participant.resigned` has already been set to `true` for
-    /// `seat_number`. If this leaves at most one active seat, the game
+    /// the seat has already become `Departed`. If this leaves at most one active seat, the game
     /// ends now. Otherwise, only if it was `seat_number`'s own turn does
     /// play move on (like a pass, via `advance_turn`) — a force-
     /// resignation targeting a seat that wasn't on turn leaves the
@@ -1906,6 +1790,16 @@ pub(crate) fn now_unix_seconds() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("system time before epoch")
         .as_secs() as i64
+}
+
+/// Gives a game's first seats their ids and numbers, in the order given: the
+/// id of each is its place, and so is its number, until a seat is added.
+fn number_seats(mut seats: Vec<Seat>) -> Vec<Seat> {
+    for (index, seat) in seats.iter_mut().enumerate() {
+        seat.id = SeatId(index as u32);
+        seat.number = index as u8;
+    }
+    seats
 }
 
 fn build_bag(rules: &VariantRules) -> Vec<Tile> {
@@ -2236,20 +2130,13 @@ mod tests {
         assert_eq!(record.created_at, 1_780_000_000);
     }
 
-    fn participant(seat_number: u8, kind: SeatKind, player_id: Option<&str>) -> ParticipantState {
-        ParticipantState {
-            seat_number,
+    fn participant(seat_number: u8, kind: SeatKind, player_id: Option<&str>) -> Seat {
+        Seat::claimed(
+            player_id.map(|id| PlayerId(id.to_string())),
+            format!("Seat {seat_number}"),
             kind,
-            display_name: format!("Seat {seat_number}"),
-            player_id: player_id.map(str::to_string),
-            engine_id: None,
-            score: 0,
-            rack: Rack::default(),
-            resigned: false,
-            removed_by_player: false,
-            invited_email: None,
-            reminder_sent_turn: None,
-        }
+            None,
+        )
     }
 
     /// Three seats, because the tile-return bug is invisible with two: the
@@ -2262,6 +2149,27 @@ mod tests {
                 participant(0, SeatKind::Human, Some("alice")),
                 participant(1, SeatKind::Human, Some("bob")),
                 participant(2, SeatKind::Human, Some("carol")),
+            ],
+            Some("alice".to_string()),
+            42,
+            VariantRules::official(),
+            3600,
+        )
+    }
+
+    fn rack_with(letter: usize, count: u8) -> Rack {
+        let mut rack = Rack::default();
+        rack.counts[letter] = count;
+        rack
+    }
+
+    /// Alice holds seat 0 and seat 1 is open to anyone.
+    fn game_with_an_open_seat() -> GameSession {
+        GameSession::new(
+            "game-open".to_string(),
+            vec![
+                participant(0, SeatKind::Human, Some("alice")),
+                Seat::invited(Invitation::Open, "Open seat".to_string()),
             ],
             Some("alice".to_string()),
             42,
@@ -2332,7 +2240,8 @@ mod tests {
     #[test]
     fn redact_game_state_creator_tier_hides_every_rack_and_all_chat() {
         let mut game = two_human_game(Some("carol"));
-        game.participants[0].rack.counts[0] = 3;
+        game.put_in_play();
+        game.seats[0].set_rack(rack_with(0, 3));
         game.messages.push(ChatMessageRecord {
             id: "m1".to_string(),
             player_id: "alice".to_string(),
@@ -2348,8 +2257,9 @@ mod tests {
     #[test]
     fn redact_game_state_participant_tier_keeps_only_their_own_rack() {
         let mut game = two_human_game(Some("carol"));
-        game.participants[0].rack.counts[0] = 3;
-        game.participants[1].rack.counts[1] = 5;
+        game.put_in_play();
+        game.seats[0].set_rack(rack_with(0, 3));
+        game.seats[1].set_rack(rack_with(1, 5));
         game.messages.push(ChatMessageRecord {
             id: "m1".to_string(),
             player_id: "alice".to_string(),
@@ -2424,14 +2334,14 @@ mod tests {
         let mut game = three_human_game();
         start(&mut game);
 
-        let rack_before = game.participants[0].rack.count();
+        let rack_before = game.seats[0].rack().count();
         let bag_before = game.bag.len();
         assert!(rack_before > 0, "a started game should have dealt tiles");
 
         send(&mut game, GameMessage::Resign { seat: 0 }).expect("seat 0 should be able to resign");
 
         assert_eq!(
-            game.participants[0].rack.count(),
+            game.seats[0].rack().count(),
             0,
             "a seat that has left holds no tiles"
         );
@@ -2455,7 +2365,7 @@ mod tests {
         game.turn_started_at -= 10;
 
         let seat = game.current_seat as usize;
-        let rack_before = game.participants[seat].rack.count();
+        let rack_before = game.seats[seat].rack().count();
         let bag_before = game.bag.len();
 
         let on_turn = game.current_seat;
@@ -2465,7 +2375,7 @@ mod tests {
         )
         .expect("the turn should have expired");
 
-        assert_eq!(game.participants[seat].rack.count(), 0);
+        assert_eq!(game.seats[seat].rack().count(), 0);
         assert_eq!(game.bag.len(), bag_before + rack_before as usize);
     }
 
@@ -2480,10 +2390,10 @@ mod tests {
     fn a_resigned_seats_score_is_final_when_the_game_later_finishes() {
         let mut game = three_human_game();
         start(&mut game);
-        game.participants[0].score = 42;
+        game.seats[0].set_score(42);
 
         send(&mut game, GameMessage::Resign { seat: 0 }).expect("seat 0 should be able to resign");
-        let score_after_resigning = game.participants[0].score;
+        let score_after_resigning = game.seats[0].score();
 
         // What seat 2 still holds — the only rack that should feed the bonus,
         // since seat 0 has left and seat 1 is the one going out.
@@ -2495,12 +2405,13 @@ mod tests {
                 .map(|(&count, &value)| count as i32 * value as i32)
                 .sum()
         };
-        let seat_two_holds = rack_value(&game.participants[2].rack);
+        let seat_two_holds = rack_value(&game.seats[2].rack());
 
         game.finish_game(Some(1), NOW);
 
         assert_eq!(
-            game.participants[0].score, score_after_resigning,
+            game.seats[0].score(),
+            score_after_resigning,
             "finishing later must not move the score of a seat that had left"
         );
         assert_eq!(
@@ -2520,7 +2431,7 @@ mod tests {
     /// and only a full page reload corrected it.
     #[test]
     fn claiming_a_seat_bumps_the_version() {
-        let mut game = two_human_game(Some("alice"));
+        let mut game = game_with_an_open_seat();
         let before = game.version;
 
         assert!(game.claim_seat(1, "bob".to_string(), "Bob".to_string()));
@@ -2530,18 +2441,21 @@ mod tests {
             "version must increase or the change reaches no client: {before} -> {}",
             game.version
         );
-        assert_eq!(game.participants[1].player_id.as_deref(), Some("bob"));
-        assert_eq!(game.participants[1].display_name, "Bob");
+        assert_eq!(game.seats[1].holder(), Some("bob"));
+        assert_eq!(game.seats[1].state, SeatState::Claimed);
+        assert_eq!(game.seats[1].display_name, "Bob");
     }
 
     /// An unknown seat leaves the game untouched — including the version, so
     /// a failed claim does not trigger a pointless reload everywhere.
     #[test]
     fn claiming_an_unknown_seat_changes_nothing() {
-        let mut game = two_human_game(Some("alice"));
+        let mut game = game_with_an_open_seat();
         let before = game.version;
 
         assert!(!game.claim_seat(99, "bob".to_string(), "Bob".to_string()));
+        // A seat that is not pending cannot be claimed either.
+        assert!(!game.claim_seat(0, "bob".to_string(), "Bob".to_string()));
 
         assert_eq!(game.version, before);
     }
@@ -2556,14 +2470,15 @@ mod tests {
     #[test]
     fn releasing_a_player_clears_the_creator_and_their_seats() {
         let mut game = two_human_game(Some("alice"));
-        game.participants[0].player_id = Some("alice".to_string());
 
         assert!(game.release_player("alice"));
 
         assert_eq!(game.creator_player_id, None, "creator must be cleared");
+        assert_eq!(game.seats[0].player, None, "the seat names nobody");
         assert_eq!(
-            game.participants[0].player_id, None,
-            "seat must be unclaimed"
+            game.seats[0].state,
+            SeatState::Withdrawn,
+            "a seat nobody holds is spent, never put back"
         );
     }
 
@@ -2572,7 +2487,6 @@ mod tests {
     #[test]
     fn releasing_a_player_bumps_the_version() {
         let mut game = two_human_game(Some("alice"));
-        game.participants[0].player_id = Some("alice".to_string());
         let before = game.version;
 
         assert!(game.release_player("alice"));
@@ -2599,7 +2513,6 @@ mod tests {
     #[test]
     fn only_an_active_seat_counts_as_playing() {
         let mut game = two_human_game(Some("alice"));
-        game.participants[0].player_id = Some("alice".to_string());
 
         assert!(
             !game.has_active_seat_for("alice"),
@@ -2662,107 +2575,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_for_player_rejects_a_game_that_is_not_over() {
-        let mut game = two_human_game(Some("alice"));
-        let result = game.remove_for_player("alice");
-        assert!(result.is_err());
-    }
-
-    /// The games panel offers "Remove" for aborted games as well as
-    /// finished ones, and this used to reject them — the button was there
-    /// and did nothing but produce an error.
-    #[test]
-    fn remove_for_player_accepts_an_aborted_game() {
-        let mut game = two_human_game(Some("alice"));
-        start(&mut game);
-        send(&mut game, GameMessage::Abort).expect("the creator should be able to abort");
-        assert_eq!(game.status, GameStatus::Aborted);
-
-        game.remove_for_player("alice")
-            .expect("an aborted game should be removable");
-        assert!(
-            game.participants
-                .iter()
-                .find(|p| p.player_id.as_deref() == Some("alice"))
-                .expect("alice is seated")
-                .removed_by_player
-        );
-    }
-
-    #[test]
-    fn remove_for_player_rejects_someone_not_seated_in_the_game() {
-        let mut game = two_human_game(Some("alice"));
-        start(&mut game);
-        send(&mut game, GameMessage::Resign { seat: 0 }).expect("alice should be able to resign");
-        let result = game.remove_for_player("carol");
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn remove_for_player_only_marks_the_calling_seat() {
-        let mut game = two_human_game(Some("alice"));
-        start(&mut game);
-        send(&mut game, GameMessage::Resign { seat: 0 }).expect("alice should be able to resign");
-        game.remove_for_player("alice")
-            .expect("alice is seated in this finished game");
-        assert!(game.participants[0].removed_by_player);
-        assert!(!game.participants[1].removed_by_player);
-    }
-
-    #[test]
-    fn remove_for_player_falls_back_to_the_game_level_flag_for_an_unseated_creator() {
-        // An Engine vs Engine game: the creator holds no seat at all, so
-        // there's no `ParticipantState` for `remove_for_player` to mark —
-        // it should fall back to `GameSession.removed_by_creator` instead.
-        let mut game = GameSession::new(
-            "game-2".to_string(),
-            vec![
-                participant(0, SeatKind::Engine, None),
-                participant(1, SeatKind::Engine, None),
-            ],
-            Some("carol".to_string()),
-            42,
-            VariantRules::official(),
-            3600,
-        );
-        game.status = GameStatus::Finished;
-        game.remove_for_player("carol")
-            .expect("carol created this game and should be able to remove it");
-        assert!(game.removed_by_creator);
-        assert!(game.participants.iter().all(|p| !p.removed_by_player));
-    }
-
-    #[test]
-    fn swap_seats_reorders_participants_and_updates_seat_numbers() {
-        let mut game = two_human_game(Some("alice"));
-        assert_eq!(game.participants[0].player_id.as_deref(), Some("alice"));
-        assert_eq!(game.participants[1].player_id.as_deref(), Some("bob"));
-
-        game.swap_seats(0, 1)
-            .expect("both seats are filled and the game hasn't started");
-
-        assert_eq!(game.participants[0].player_id.as_deref(), Some("bob"));
-        assert_eq!(game.participants[0].seat_number, 0);
-        assert_eq!(game.participants[1].player_id.as_deref(), Some("alice"));
-        assert_eq!(game.participants[1].seat_number, 1);
-    }
-
-    #[test]
-    fn swap_seats_rejects_an_unknown_seat() {
-        let mut game = two_human_game(Some("alice"));
-        let result = game.swap_seats(0, 5);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn swap_seats_rejects_once_the_game_has_started() {
-        let mut game = two_human_game(Some("alice"));
-        start(&mut game);
-        let result = game.swap_seats(0, 1);
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn version_strictly_increases_on_each_state_change_and_surfaces_in_the_dto() {
         let mut game = two_human_game(Some("alice"));
         let v_new = game.version;
@@ -2777,22 +2589,5 @@ mod tests {
         // A rejected action does not decrease it (monotonicity holds).
         let _ = send(&mut game, GameMessage::Pass { seat: 0 }); // out of turn now → error, no state change
         assert!(game.version >= v_move);
-    }
-
-    #[test]
-    fn swap_seats_rejects_while_a_human_seat_is_still_unclaimed() {
-        let mut game = GameSession::new(
-            "game-3".to_string(),
-            vec![
-                participant(0, SeatKind::Human, Some("alice")),
-                participant(1, SeatKind::Human, None),
-            ],
-            Some("alice".to_string()),
-            42,
-            VariantRules::official(),
-            3600,
-        );
-        let result = game.swap_seats(0, 1);
-        assert!(result.is_err());
     }
 }

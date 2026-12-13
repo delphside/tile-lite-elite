@@ -1,8 +1,22 @@
 use super::*;
 
-/// Reorders two seats before the game starts — see `GameSession::
-/// swap_seats` for why this is only ever offered once every seat is
-/// filled. Only the creator may reorder (`caller_may_manage_game`).
+/// The id of the seat with this number, which the old routes name seats by.
+/// A number no seat has gets an id no seat has, which `apply` refuses with
+/// the sentence the route has always answered.
+fn seat_id_of(game: &GameSession, number: u8) -> SeatId {
+    game.seats()
+        .iter()
+        .find(|seat| seat.number == number)
+        .map_or(SeatId(u32::MAX), |seat| seat.id)
+}
+
+/// Reorders two seats before the game starts, as `SeatsSwapped`. Only the
+/// creator may reorder (`caller_may_manage_game`).
+///
+/// **This route keeps its old refusal while a seat is pending**: `apply`
+/// reorders whatever the seats' states (GAME-9), but an invitation's row is
+/// keyed by its seat's number until step 4b keys it by the seat's id, and a
+/// swap would leave it naming the wrong seat.
 pub(crate) async fn swap_seats(
     Path(game_id): Path<String>,
     State(state): State<AppState>,
@@ -24,8 +38,24 @@ pub(crate) async fn swap_seats(
             ));
         }
 
-        game.swap_seats(request.seat_a, request.seat_b)
-            .map_err(ApiProblem::from)?;
+        if game.seats().iter().any(Seat::is_pending) {
+            return Err(ApiProblem::new(
+                Reason::SeatsNotFilled,
+                "Every seat must be filled before seats can be reordered",
+            ));
+        }
+        let (a, b) = (
+            seat_id_of(&game, request.seat_a),
+            seat_id_of(&game, request.seat_b),
+        );
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(caller_player_id.clone())),
+                GameMessage::SeatsSwapped { a, b },
+            ),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
         let dto = game.to_dto();
         persistence::save_game(&state.db, &game)
             .await
@@ -84,11 +114,6 @@ pub(crate) async fn add_seat_to_game(
             ));
         }
 
-        let invited_email = match &request.claim {
-            Some(api::SeatClaim::Email { email }) => Some(email.clone()),
-            _ => None,
-        };
-
         // A named seat takes the invitee's own spelling, not the inviter's.
         // Names match case-insensitively, so adding "steve" reaches Steve —
         // and without this the seat would read "steve" for the life of the
@@ -100,9 +125,24 @@ pub(crate) async fn add_seat_to_game(
         // text as given — so typing a partial name and pressing "+ Add seat"
         // produced a seat named "st", sitting in the roster until somebody
         // pressed Send and finally learned there was no such player.
-        let display_name = match &request.claim {
-            Some(api::SeatClaim::Named { display_name }) => {
-                persistence::get_player_by_name(&state.db, display_name)
+        //
+        // A game holds no accounts, so the lookup is made here and handed to
+        // `apply` with the message.
+        let (seat, lookup) = match (request.kind, request.claim) {
+            // Only an engine seat has an engine: a human seat with one would
+            // not be rated.
+            (api::SeatKind::Engine, _) => (
+                NewSeat::Bot {
+                    player: PlayerId(request.engine_id.clone().unwrap_or_default()),
+                },
+                Resolved {
+                    player: None,
+                    display_name: request.display_name,
+                    engine_id: request.engine_id,
+                },
+            ),
+            (api::SeatKind::Human, Some(api::SeatClaim::Named { display_name })) => {
+                let player = persistence::get_player_by_name(&state.db, &display_name)
                     .await
                     .map_err(ApiProblem::from_sqlx)?
                     .ok_or_else(|| {
@@ -110,32 +150,40 @@ pub(crate) async fn add_seat_to_game(
                             Reason::PlayerNotFound,
                             format!("No player named '{display_name}'"),
                         )
-                    })?
-                    .display_name
+                    })?;
+                (
+                    NewSeat::ByName { display_name },
+                    Resolved {
+                        player: Some(PlayerId(player.id)),
+                        display_name: player.display_name,
+                        engine_id: None,
+                    },
+                )
             }
-            _ => request.display_name,
+            (api::SeatKind::Human, Some(api::SeatClaim::Email { email })) => (
+                NewSeat::ByEmail { email },
+                Resolved {
+                    display_name: request.display_name,
+                    ..Resolved::default()
+                },
+            ),
+            (api::SeatKind::Human, _) => (
+                NewSeat::Open,
+                Resolved {
+                    display_name: request.display_name,
+                    ..Resolved::default()
+                },
+            ),
         };
-
-        // Only an engine seat has an engine: a human seat with one would not
-        // be rated.
-        let engine_id = match request.kind {
-            api::SeatKind::Engine => request.engine_id,
-            api::SeatKind::Human => None,
-        };
-        let participant = ParticipantState {
-            seat_number: 0, // GameSession::add_seat assigns the real number
-            kind: request.kind,
-            display_name,
-            player_id: None,
-            engine_id,
-            score: 0,
-            rack: rules_shared::Rack::default(),
-            resigned: false,
-            removed_by_player: false,
-            invited_email,
-            reminder_sent_turn: None,
-        };
-        game.add_seat(participant).map_err(ApiProblem::from)?;
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(caller_player_id.clone())),
+                GameMessage::SeatAdded { seat },
+            )
+            .resolving(lookup),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
 
         persistence::save_game(&state.db, &game)
             .await
@@ -182,7 +230,17 @@ pub(crate) async fn remove_seat_from_game(
             ));
         }
 
-        game.remove_seat(seat_number).map_err(ApiProblem::from)?;
+        // Spent, not deleted: the seat stays in the roster until the start
+        // drops it, and nothing renumbers, so no invitation row shifts.
+        let id = seat_id_of(&game, seat_number);
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(caller_player_id.clone())),
+                GameMessage::SeatWithdrawn { seat: id },
+            ),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
 
         if let Some(pending) =
             persistence::get_pending_invitation_for_seat(&state.db, &game_id, seat_number)
@@ -193,9 +251,6 @@ pub(crate) async fn remove_seat_from_game(
                 .await
                 .map_err(ApiProblem::from_sqlx)?;
         }
-        persistence::shift_invitation_seat_numbers_down(&state.db, &game_id, seat_number)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
 
         persistence::save_game(&state.db, &game)
             .await
@@ -238,9 +293,9 @@ pub(crate) async fn withdraw_from_seat(
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
         let holds_seat = game
-            .participants()
+            .seats()
             .get(seat_number as usize)
-            .is_some_and(|p| p.player_id.as_deref() == Some(caller_player_id.as_str()));
+            .is_some_and(|p| p.holder() == Some(caller_player_id.as_str()));
         if !holds_seat {
             return Err(ApiProblem::new(
                 Reason::NotYourSeat,
@@ -248,7 +303,15 @@ pub(crate) async fn withdraw_from_seat(
             ));
         }
 
-        game.withdraw_seat(seat_number).map_err(ApiProblem::from)?;
+        let id = seat_id_of(&game, seat_number);
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(caller_player_id.clone())),
+                GameMessage::SeatWithdrawn { seat: id },
+            ),
+            now_unix_seconds(),
+        )
+        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
 
         let invitations = persistence::get_invitations_for_game(&state.db, &game_id)
             .await

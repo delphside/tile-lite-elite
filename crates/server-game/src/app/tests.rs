@@ -512,6 +512,88 @@ async fn games_created_without_a_seed_get_different_racks() {
     );
 }
 
+/// 71-03, design authority ruling 4: a second `/start` changes nothing, so it
+/// answers 200 with the game, and neither saves nor announces a start.
+#[tokio::test]
+async fn a_second_start_answers_the_game_and_saves_and_announces_nothing() {
+    let state = create_test_state(&test_database_url()).await;
+    let mut events = state.events.subscribe();
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let created: GameStateDto = read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            &CreateGameRequest {
+                seats: vec![
+                    CreateSeatRequest {
+                        kind: SeatKind::Human,
+                        display_name: "Alice".to_string(),
+                        engine_id: None,
+                        claim: Some(SeatClaim::Creator),
+                    },
+                    CreateSeatRequest {
+                        kind: SeatKind::Engine,
+                        display_name: "Greedy".to_string(),
+                        engine_id: Some("greedy-v1".to_string()),
+                        claim: None,
+                    },
+                ],
+                seed: Some(5),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    let start = |app: Router| {
+        let path = format!("/games/{}/start", created.id);
+        let token = alice.session_token.clone();
+        async move {
+            send_json_auth(
+                app,
+                Method::POST,
+                &path,
+                Some(&token),
+                &StartGameRequest::default(),
+            )
+            .await
+        }
+    };
+
+    assert_eq!(start(app.clone()).await.status(), StatusCode::OK);
+    let mut announced = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, GameEventDto::GameStarted { .. }) {
+            announced += 1;
+        }
+    }
+    assert_eq!(announced, 1, "the first start announces the game");
+    let version = state.read_game(&created.id).await.unwrap().version();
+
+    let second: GameStateDto = read_json(start(app).await).await;
+    assert_eq!(second.id, created.id, "the answer is still the game");
+    assert!(
+        events.try_recv().is_err(),
+        "a second start announces nothing"
+    );
+    assert_eq!(
+        state.read_game(&created.id).await.unwrap().version(),
+        version,
+        "and moves nothing"
+    );
+    let saved = persistence::load_game(&state.db, &created.id)
+        .await
+        .unwrap()
+        .expect("the game is saved");
+    assert_eq!(saved.version(), version, "and saves nothing new");
+}
+
 /// The `GameFinished` event must carry the rating change, because that is
 /// the one the client keeps.
 ///
@@ -668,8 +750,8 @@ async fn human_move_endpoint_advances_state_and_triggers_engine_reply() {
         // the engine-reply plumbing, not the separate go-out endgame
         // path (see `human_going_out_with_empty_bag_finishes_game_with_rack_penalty`).
         *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
-        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
+        game.seats_mut()[0].set_rack(rack_with_letters(&['A', 'T']));
+        game.seats_mut()[1].set_rack(rack_with_letters(&['Q']));
     }
 
     let rules = VariantRules::official();
@@ -729,7 +811,7 @@ async fn placed_move_records_the_board_positions_it_used() {
             .await
             .expect("created game should exist in memory");
         *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
+        game.seats_mut()[0].set_rack(rack_with_letters(&['A', 'T']));
     }
 
     let rules = VariantRules::official();
@@ -812,8 +894,8 @@ async fn human_going_out_with_empty_bag_finishes_game_with_rack_penalty() {
             .await
             .expect("created game should exist in memory");
         game.bag_mut().clear();
-        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
-        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
+        game.seats_mut()[0].set_rack(rack_with_letters(&['A', 'T']));
+        game.seats_mut()[1].set_rack(rack_with_letters(&['Q']));
     }
 
     let rules = VariantRules::official();
@@ -934,7 +1016,7 @@ async fn persisted_games_reload_into_new_app_state() {
         .expect("game should reload from sqlite snapshot");
     assert_eq!(restored.id, created.id);
     assert_eq!(restored.status, api::GameStatus::Active);
-    assert_eq!(restored.participants().len(), 2);
+    assert_eq!(restored.seats().len(), 2);
 }
 
 /// GAME-3. A one-seat game is not a small game — it is over on its first
@@ -1206,8 +1288,8 @@ async fn german_game_scores_the_same_move_differently_and_persists_its_own_rules
             .await
             .expect("created game should exist in memory");
         *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants_mut()[0].rack = rack;
-        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
+        game.seats_mut()[0].set_rack(rack);
+        game.seats_mut()[1].set_rack(rack_with_letters(&['Q']));
     }
 
     let candidate_dto = move_candidate_to_dto(&candidate, &official_rules.alphabet);
@@ -1332,8 +1414,8 @@ async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
             .await
             .expect("created game should exist in memory");
         *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
-        game.participants_mut()[1].rack = rack_with_letters(&['Q']);
+        game.seats_mut()[0].set_rack(rack_with_letters(&['A', 'T']));
+        game.seats_mut()[1].set_rack(rack_with_letters(&['Q']));
     }
 
     let rules = VariantRules::north_american();
@@ -1462,8 +1544,8 @@ async fn german_game_plays_a_move_with_an_umlaut_tile_and_persists_it() {
             .await
             .expect("created game should exist in memory");
         *game.bag_mut() = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
-        game.participants_mut()[0].rack = umlaut_rack;
-        game.participants_mut()[1].rack = umlaut_rack;
+        game.seats_mut()[0].set_rack(umlaut_rack);
+        game.seats_mut()[1].set_rack(umlaut_rack);
     }
 
     let board =
@@ -1621,7 +1703,7 @@ async fn spanish_game_plays_carro_with_the_rr_digraph_tile() {
         for letter in ["C", "A", "RR", "O"] {
             rack.add_letter(spanish_letter(letter));
         }
-        game.participants_mut()[0].rack = rack;
+        game.seats_mut()[0].set_rack(rack);
     }
 
     let move_response = send_json_auth(
@@ -1710,7 +1792,7 @@ async fn spanish_game_plays_carro_with_two_ordinary_r_tiles() {
         for letter in ["C", "A", "R", "R", "O"] {
             rack.add_letter(spanish_letter(letter));
         }
-        game.participants_mut()[0].rack = rack;
+        game.seats_mut()[0].set_rack(rack);
     }
 
     let move_response = send_json_auth(
@@ -2526,7 +2608,7 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
                     move_number: i64,
                     move_type: &str,
                     description: &str| {
-            game.participants_mut()[seat as usize].resigned = true;
+            game.seats_mut()[seat as usize].set_departed(game_wire::Departure::Resigned);
             game.moves.push(MoveRecord {
                 move_number,
                 seat_number: seat,
@@ -2554,8 +2636,8 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
             "timeout",
             "D6 was retired for exceeding the move time limit",
         );
-        game.participants_mut()[4].score = 100;
-        game.participants_mut()[5].score = 200;
+        game.seats_mut()[4].set_score(100);
+        game.seats_mut()[5].set_score(200);
         game.status = api::GameStatus::Finished;
         game.winner_seat = Some(5);
         persistence::save_game(&state.db, &game)
@@ -2633,7 +2715,7 @@ async fn compute_winner_seat_ignores_a_resigned_seats_frozen_score() {
             now_unix_seconds(),
         )
         .expect("Alice should be able to resign on her own turn");
-        game.participants_mut()[0].score = 500;
+        game.seats_mut()[0].set_score(500);
     }
 
     // Bob and Carol pass repeatedly to hit the scoreless-turn limit
@@ -2721,7 +2803,7 @@ async fn exchange_action_refills_rack_and_advances_turn() {
             .lock_game(&started.game.id)
             .await
             .expect("game should exist");
-        game.participants_mut()[0].rack = rack_with_letters(&['A', 'T']);
+        game.seats_mut()[0].set_rack(rack_with_letters(&['A', 'T']));
     }
 
     let response = send_json_auth(
@@ -4452,8 +4534,8 @@ async fn passing_out_a_game_ties_and_leaves_first_time_ratings_at_1500() {
             .lock_game(&started.game.id)
             .await
             .expect("game should exist");
-        for participant in game.participants_mut() {
-            participant.rack = Rack::default();
+        for seat in game.seats_mut() {
+            seat.set_rack(Rack::default());
         }
     }
 
@@ -4515,7 +4597,7 @@ async fn voluntary_resignation_moves_rating_via_forfeit_ranking_even_when_ahead_
             .lock_game(&started.game.id)
             .await
             .expect("game should exist");
-        game.participants_mut()[0].score = 300;
+        game.seats_mut()[0].set_score(300);
     }
 
     let response = send_json_auth(
@@ -5077,7 +5159,7 @@ async fn sending_the_invitation_for_an_added_seat_makes_it_pending_and_emails_th
 }
 
 #[tokio::test]
-async fn remove_seat_deletes_an_unclaimed_seat_and_renumbers_the_rest() {
+async fn remove_seat_spends_a_seat_and_keeps_it_and_every_number_until_the_start() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
     let app = build_router(state.clone());
@@ -5085,7 +5167,8 @@ async fn remove_seat_deletes_an_unclaimed_seat_and_renumbers_the_rest() {
     let waiting = create_two_human_game_waiting(app.clone()).await;
     register_player(app.clone(), "Carol").await;
     // Alice(0, creator) / Bob(1, claimed) / Carol(2, not-sent) — remove
-    // seat 1 (Bob) and confirm Carol shifts down to seat 1.
+    // seat 1 (Bob). The seat is spent, not deleted: it stays in the roster
+    // and Carol keeps seat 2 until the start drops the spent seat.
     send_json_auth(
         app.clone(),
         Method::POST,
@@ -5111,9 +5194,15 @@ async fn remove_seat_deletes_an_unclaimed_seat_and_renumbers_the_rest() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let updated: GameStateDto = read_json(response).await;
-    assert_eq!(updated.participants.len(), 2);
-    assert_eq!(updated.participants[1].display_name, "Carol");
-    assert_eq!(updated.participants[1].seat_number, 1);
+    assert_eq!(updated.participants.len(), 3, "a removed seat is kept");
+    assert_eq!(updated.participants[1].player_id, None);
+    assert_eq!(
+        updated.participants[1].invitation_status,
+        Some(api::SeatInvitationStatus::Rejected),
+        "and says it is spent"
+    );
+    assert_eq!(updated.participants[2].display_name, "Carol");
+    assert_eq!(updated.participants[2].seat_number, 2);
 }
 
 #[tokio::test]
@@ -5144,10 +5233,12 @@ async fn remove_seat_can_kick_an_already_claimed_seat_and_is_creator_only() {
     let updated: GameStateDto = read_json(response).await;
     assert_eq!(
         updated.participants.len(),
-        1,
-        "Bob's claimed seat is gone entirely"
+        2,
+        "Bob's seat is spent, and stays until the start"
     );
+    assert_eq!(updated.participants[1].player_id, None);
 
+    // GAME-8 and GAME-9: the creator may give up their own seat too.
     let creators_own_seat = send_empty_auth(
         app,
         Method::POST,
@@ -5155,11 +5246,9 @@ async fn remove_seat_can_kick_an_already_claimed_seat_and_is_creator_only() {
         Some(&waiting.alice.session_token),
     )
     .await;
-    assert_eq!(
-        creators_own_seat.status(),
-        StatusCode::BAD_REQUEST,
-        "the creator's own seat can't be removed"
-    );
+    assert_eq!(creators_own_seat.status(), StatusCode::OK);
+    let both_spent: GameStateDto = read_json(creators_own_seat).await;
+    assert_eq!(both_spent.participants[0].player_id, None);
 }
 
 #[tokio::test]
@@ -5194,6 +5283,21 @@ async fn withdraw_clears_the_claim_and_flips_the_invitation_to_rejected() {
         Some(api::SeatInvitationStatus::Rejected)
     );
 
+    // A spent seat stays spent (GAME-9).
+    let again = send_empty_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/games/{}/seats/1/withdraw", waiting.game.id),
+        Some(&waiting.bob.session_token),
+    )
+    .await;
+    assert_eq!(
+        again.status(),
+        StatusCode::FORBIDDEN,
+        "Bob holds it no longer"
+    );
+
+    // GAME-8: the creator may withdraw from their own seat as any player can.
     let creators_own_seat = send_empty_auth(
         app,
         Method::POST,
@@ -5201,7 +5305,7 @@ async fn withdraw_clears_the_claim_and_flips_the_invitation_to_rejected() {
         Some(&waiting.alice.session_token),
     )
     .await;
-    assert_eq!(creators_own_seat.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(creators_own_seat.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -7672,7 +7776,7 @@ async fn an_aborted_game_reloads_from_its_snapshot() {
         .expect("load ok")
         .expect("aborted game still loads");
     assert_eq!(reloaded.status, api::GameStatus::Aborted);
-    assert!(reloaded.participants().iter().all(|p| p.resigned));
+    assert!(reloaded.to_dto().participants.iter().all(|p| p.resigned));
 }
 
 #[tokio::test]
