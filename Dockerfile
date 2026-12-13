@@ -25,16 +25,19 @@ WORKDIR /workspace
 # has it; the runtime stages copy built output alone.
 COPY rust-toolchain.toml ./
 
-# dioxus-cli must equal the `dioxus` version in Cargo.lock exactly: dx 0.7
-# refuses a mismatch ("dx and dioxus versions are incompatible").
+# dioxus-cli must equal the `dioxus` version in Cargo.lock exactly: on a
+# mismatch dx 0.7 logs "dx and dioxus versions are incompatible!" and builds
+# on regardless.
 # wasm-bindgen-cli must equal the `wasm-bindgen` crate in Cargo.lock. A
 # mismatched dx/wasm-bindgen version is a known source of wasm build failures
 # in this project.
 #
-# dx 0.7 also uses esbuild and binaryen's wasm-opt, and downloads any of
-# these three tools it cannot find. NO_DOWNLOADS makes it take them from PATH
-# instead, so each is pinned here rather than chosen by dx at build time. The
-# esbuild and binaryen versions are the ones dx 0.7.10 itself pins.
+# dx 0.7 also uses esbuild and binaryen's wasm-opt, and by default downloads
+# its own copy of each of these three tools. NO_DOWNLOADS makes it take them
+# from PATH instead, so each is pinned here rather than chosen by dx at build
+# time. The esbuild and binaryen versions are the ones dx 0.7.10 downloads
+# (binaryen by its hard-coded URLs, though its BINARYEN_VERSION const reads
+# 129).
 ARG ESBUILD_VERSION=0.27.3
 ARG BINARYEN_VERSION=127
 ENV NO_DOWNLOADS=1
@@ -95,9 +98,9 @@ RUN cargo build --release -p server-game -p admin-cli
 # `RootApp`'s `server_url` in crates/ui/src/app.rs), which is what lets one
 # wasm build work behind the Caddy reverse proxy regardless of the host's
 # actual IP or domain, with no rebuild needed if that changes.
-# Run from the workspace root, naming the package: dx 0.7 resolves the
-# workspace's `default-members` against the working directory, so running
-# from `crates/ui` makes `crates/*` unresolvable.
+# `--package` names the client: without it dx 0.7 canonicalises each
+# `default-members` entry as a literal path, and panics on the glob
+# `crates/*`.
 RUN CARGO_INCREMENTAL=0 TILE_LITE_ELITE_API_BASE_URL="" dx build --package tile-lite-elite-ui --platform web --release
 
 # Identifies the bundle in /srv by the build id, the commit it was built from.
