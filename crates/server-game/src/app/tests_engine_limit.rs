@@ -265,7 +265,10 @@ async fn a_game_queued_for_a_permit_blocks_no_reader_listing_or_sweep() {
 /// engine's own answer, and is not auto-passed.
 #[tokio::test]
 async fn the_time_limit_starts_only_once_the_permit_is_held() {
-    let probe = ProbeEngine::new(Duration::ZERO, true);
+    // A search takes 40 ms of its own, which an auto-pass for time spent
+    // queued would not record: it would stop the search at once.
+    let search_time = Duration::from_millis(40);
+    let probe = ProbeEngine::new(search_time, true);
     let _release = ReleaseOnDrop(probe.clone());
     let state = state_with(&probe, 1).await;
     let one = game_with_probe_on_turn(&state, "Mona").await;
@@ -300,8 +303,107 @@ async fn the_time_limit_starts_only_once_the_permit_is_held() {
         .and_then(|record| record.elapsed_us)
         .expect("the pass recorded how long the search took");
     assert!(
+        elapsed_us >= search_time.as_micros() as u64,
+        "the search ran to its end ({elapsed_us} us), which an auto-pass for time spent queued \
+         would have cut short"
+    );
+    assert!(
         elapsed_us < budget.as_micros() as u64,
         "the engine answered inside its budget ({elapsed_us} us), so it was not auto-passed \
          for the time spent queued"
+    );
+}
+
+/// R7-1. The turn is checked again under the write guard: an answer for a
+/// position that moved on while the engine searched is dropped, and nothing
+/// is applied.
+#[tokio::test]
+async fn an_answer_for_a_position_that_moved_on_is_dropped() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1).await;
+    let id = game_with_probe_on_turn(&state, "Olga").await;
+
+    let searching = tokio::spawn({
+        let (state, id) = (state.clone(), id.clone());
+        async move { search(&state, &id, FINISHES).await }
+    });
+    tokio::time::timeout(FINISHES, async {
+        while probe.inside.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the engine should be searching");
+
+    // Meanwhile the engine's seat is force-resigned: the game is over.
+    let (moves, version) = {
+        let mut game = state.lock_game(&id).await.expect("the game exists");
+        game.apply(
+            GameCommand::player(GameMessage::ForceResign { seat: 1 }),
+            now_unix_seconds(),
+        )
+        .expect("the creator's override resigns the engine's seat");
+        assert_eq!(game.status, GameStatus::Finished);
+        (game.moves.len(), game.version())
+    };
+
+    probe.held.store(false, Ordering::SeqCst);
+    let applied = tokio::time::timeout(FINISHES, searching)
+        .await
+        .expect("the search should return")
+        .expect("the task should not panic");
+    assert!(!applied, "the stale answer is dropped, not applied");
+
+    let game = state.read_game(&id).await.expect("the game exists");
+    assert_eq!(game.moves.len(), moves, "no move was recorded");
+    assert_eq!(game.version(), version, "the version did not move");
+}
+
+/// R7-4. A stale answer does not end the engine loop: the turn passed to
+/// another engine, which is triggered.
+#[tokio::test]
+async fn a_stale_answer_does_not_end_the_engine_loop() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1).await;
+    let id = game_with_probe_on_turn(&state, "Pia").await;
+    {
+        // Seat 0 is an engine too, so the turn can pass to it.
+        let mut game = state.lock_game(&id).await.expect("the game exists");
+        let seat = &mut game.participants_mut()[0];
+        seat.kind = api::SeatKind::Engine;
+        seat.engine_id = Some("greedy-v1".to_string());
+    }
+
+    let looping = tokio::spawn({
+        let (state, id) = (state.clone(), id.clone());
+        async move { run_engine_turns(&state, &id).await.is_ok() }
+    });
+    tokio::time::timeout(FINISHES, async {
+        while probe.inside.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the probe should be searching");
+
+    // The turn passes to seat 0 while the probe searches.
+    {
+        let mut game = state.lock_game(&id).await.expect("the game exists");
+        game.current_seat = 0;
+    }
+    probe.held.store(false, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(FINISHES, looping)
+            .await
+            .expect("the loop should finish")
+            .expect("the task should not panic")
+    );
+
+    let game = state.read_game(&id).await.expect("the game exists");
+    assert!(
+        game.moves.iter().any(|record| record.seat_number == 0),
+        "seat 0's engine took a turn after the stale answer was dropped"
     );
 }

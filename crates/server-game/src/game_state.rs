@@ -1265,7 +1265,12 @@ impl GameSession {
         })
     }
 
-    fn resign_seat(&mut self, seat_number: u8, now: i64) -> Result<GameEvent, ApplyError> {
+    fn resign_seat(
+        &mut self,
+        seat_number: u8,
+        now: i64,
+        elapsed_us: Option<u64>,
+    ) -> Result<GameEvent, ApplyError> {
         // A player may resign at any time, not only on their own turn — unlike
         // a scoring/pass/exchange move (which `ensure_active_turn` gates),
         // giving up doesn't require the turn. Same effect and `move_type`
@@ -1283,7 +1288,7 @@ impl GameSession {
         if participant.resigned {
             return Err(ApplyError::SeatNotPlaying { seat: seat_number });
         }
-        self.finish_via_resignation(seat_number, "resign", "resigned", now)?;
+        self.finish_via_resignation(seat_number, "resign", "resigned", now, elapsed_us)?;
         Ok(GameEvent::Resigned { seat: seat_number })
     }
 
@@ -1314,6 +1319,7 @@ impl GameSession {
             "force_resign",
             "resigned (by the game creator)",
             now,
+            None,
         )?;
         Ok(GameEvent::ForceResigned { seat: seat_number })
     }
@@ -1376,6 +1382,7 @@ impl GameSession {
         move_type: &str,
         reason: &str,
         now: i64,
+        elapsed_us: Option<u64>,
     ) -> Result<Option<GameEnd>, ApplyError> {
         let next_move_number = self.next_move_number();
         let participant = self
@@ -1393,7 +1400,7 @@ impl GameSession {
             score_delta: 0,
             positions: Vec::new(),
             description,
-            elapsed_us: None,
+            elapsed_us,
         });
         Ok(self.handle_seat_exit(seat_number, now))
     }

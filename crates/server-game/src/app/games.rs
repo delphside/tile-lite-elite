@@ -469,8 +469,9 @@ pub(crate) async fn start_game(
         }
 
         // A game that has started already is answered with the game as it
-        // stands, as it always has been: `apply` refuses a second start and
-        // there is nothing to undo.
+        // stands, as it always has been: `apply` answers a second start with
+        // a success that changes nothing, and an aborted game's refusal
+        // leaves nothing to undo.
         match game.apply(GameCommand::player(GameMessage::Start), now_unix_seconds()) {
             Ok(_) | Err(ApplyError::GameNotWaiting) => {}
             Err(error) => return Err(ApiProblem::from(Refusal::from(error))),
@@ -965,6 +966,17 @@ pub(crate) async fn run_engine_turns(
     for _ in 0..MAX_ENGINE_TURNS_PER_TRIGGER {
         let outcome = run_engine_turn(state, game_id, ENGINE_TURN_TIMEOUT).await?;
         let Some((mut dto, finished)) = outcome else {
+            // Nothing was played. If the position moved on while the engine
+            // searched, its answer was dropped, and whoever is on turn now
+            // may be an engine too: read again and go on. Where no engine is
+            // on turn, or the game is gone, the loop is over.
+            let engine_on_turn = state
+                .read_game(game_id)
+                .await
+                .is_some_and(|game| game.engine_on_turn().is_some());
+            if engine_on_turn {
+                continue;
+            }
             break;
         };
 

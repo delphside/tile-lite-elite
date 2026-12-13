@@ -747,7 +747,7 @@ async fn placed_move_records_the_board_positions_it_used() {
         .expect("opening rack should have a legal move");
 
     // Derived independently from the same candidate, mirroring the
-    // production offset math (`apply_place_move` in game_state.rs) —
+    // production offset math (`place_move` in game_state.rs) —
     // this is what the response's positions should equal regardless
     // of which legal opening move the engine happened to pick.
     let expected_positions: Vec<api::PositionDto> = candidate
@@ -1270,7 +1270,7 @@ async fn german_game_scores_the_same_move_differently_and_persists_its_own_rules
 /// dictionary (ENABLE2K, not SOWPODS) behind the exact same choke
 /// point (`dictionary_by_name`) every other call site now goes
 /// through — this exercises all three of those call sites end to end:
-/// human move validation (`apply_place_move`), the engine's reply
+/// human move validation (`place_move`), the engine's reply
 /// (`GreedyEngine::choose_action`), and reloading from persistence.
 #[tokio::test]
 async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
@@ -1365,7 +1365,7 @@ async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
     .await;
     assert_eq!(move_response.status(), StatusCode::OK);
     let updated: GameStateDto = read_json(move_response).await;
-    // Confirms `apply_place_move` validated against ENABLE2K (not
+    // Confirms `place_move` validated against ENABLE2K (not
     // SOWPODS) without panicking, and the greedy engine's reply
     // (`GreedyEngine::choose_action`) resolved its own dictionary the
     // same way.
