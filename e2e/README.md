@@ -50,12 +50,18 @@ The variables it reads:
 | `REHEARSAL_ACCESS_KEY` | rehearsal's access key; when the URL names rehearsal and this is unset, `playwright.config.ts` runs `scripts/deliver/rehearsal-key.sh` |
 | `EXPECT_DEPLOY` | set to `1` to run `bundle.spec.ts`, which skips without it |
 
-`client-version.spec.ts` works out which build it has met from `/version.txt`,
-which an image stamps with its build id and `dx serve` does not serve. Its dev
-case runs on `dx serve`, its release case and the visibility cases on a stamped
-image, and each skips on the other. An image built with no
-`TILE_LITE_ELITE_BUILD_ID` writes no `/version.txt` and so looks like `dx serve`,
-and its dev case fails: every documented build route stamps one.
+`client-version.spec.ts` works out which build it has met from `/version.txt`
+([4.4.1](../docs/4.4.1-configuration.md#how-a-tab-learns-there-is-a-new-build)
+says when an image has one):
+
+| case | runs on | skips on |
+| --- | --- | --- |
+| the dev top bar | the local web client (`dx serve`), which has none | a stamped image |
+| the release top bar, and the three becoming-visible cases | a stamped image | the local web client |
+
+An image built by hand without `TILE_LITE_ELITE_BUILD_ID` has no
+`/version.txt`, so the spec takes it for the local web client and the dev case
+fails; the `build` hook and both deploy scripts set the id.
 
 Every run:
 
