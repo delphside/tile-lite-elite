@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # e2e-needed.sh <before> <head> — whether a push's e2e job runs the suite
-# (delphside/programme#348, D4 and D5). Exits 0 when it must, 1 when there is
+# (delphside/programme#348, D4 and D5). Exits 0 when it must, 10 when there is
 # nothing for it to test; anything else is an error, and CI then skips the e2e
-# job, which the CI verdict reads as red.
+# job, which the CI verdict reads as red. Skipping has a status of its own, not
+# 1, so that a command failing under `set -e` can never read as "skip".
 #
 # **A commit that ships nothing carries its parent's verdict.** Its image is the
 # one the previous tip built, so the suite would test what was tested already:
@@ -38,7 +39,7 @@ if (( ${#required[@]} == 0 )); then
 fi
 if "$BOARD_RELEASE" checks "$before" --require "${required[@]}" > /dev/null 2>&1; then
   echo "Nothing the push brings ships, and the previous tip's CI verdict passed: the suite is not run."
-  exit 1
+  exit 10
 fi
 echo "Nothing the push brings ships, but the previous tip's CI verdict has not passed: the suite runs."
 exit 0

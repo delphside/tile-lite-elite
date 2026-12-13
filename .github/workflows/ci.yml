@@ -2,14 +2,16 @@ name: CI
 
 # The `check` job (fmt · clippy · test · wasm) runs on every push (any branch),
 # on pull requests, and on demand. The heavier `e2e` job (Playwright against the
-# preview Docker stack) is gated to main pushes, PRs, and manual runs — it does a
-# full image build, so it doesn't run on every branch push. See
-# docs/4.3.3-testing-ci-and-release.md for how this fits alongside local preview.
+# preview Docker stack) runs on pull requests, manual runs and pushes to the
+# branches whose run is the CI verdict — it does a full image build, so it
+# doesn't run on every branch push. See docs/4.3.7-how-testing-and-release-work.md
+# §3 for the jobs, and docs/4.3.3-testing-ci-and-release.md for how this fits
+# alongside local preview.
 #
 # **No run on a tag push** (delphside/programme#348, D3). A tag names a commit
 # that a branch push has already run, and the gates read only the run the
-# technical profile's `[release.verdict]` names (a push to `main` or a release
-# branch), so a tag's run tested nothing anybody reads, twice per release.
+# technical profile's `[release.verdict]` names (a push to one of its
+# branches), so a tag's run tested nothing anybody reads, twice per release.
 # Naming `branches` and no `tags` is what leaves tags out.
 on:
   push:
@@ -32,9 +34,13 @@ on:
 # each merge on the branch tip's own run. Two merges in quick succession would
 # cancel the first run, leaving the commit it judged with no verdict at all:
 # the same failure as 0.5.0's, reached by merging rather than by deploying.
+#
+# **And except on an emergency branch** (delphside/programme#348): its push run
+# is the verdict the emergency release is gated on, so a cancelled one would
+# leave the fix with none.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/emergency-') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -260,7 +266,9 @@ jobs:
   # - A pull request asks whether its diff reaches the image (`touches`), and
   #   e2e does not run where it does not.
   # - A push to a branch whose run is the CI verdict (`[release.verdict]`'s
-  #   branches: `main`, `release/*`, `emergency-*`) asks whether e2e must run
+  #   branches: `main`, `release/*`, `emergency-*`, but not an emergency's
+  #   `emergency-base-*`, which is production's commit, already released and
+  #   only a pull request's base: docs/4.3.6) asks whether e2e must run
   #   the suite (`run_e2e`), by `scripts/deliver/e2e-needed.sh`
   #   (delphside/programme#348, D4 and D5): not where nothing the push brings
   #   ships and the previous tip's verdict passed, as the version bump after a
@@ -275,11 +283,11 @@ jobs:
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/heads/release/') ||
-      startsWith(github.ref, 'refs/heads/emergency-')))
+      (startsWith(github.ref, 'refs/heads/emergency-') &&
+      !startsWith(github.ref, 'refs/heads/emergency-base-'))))
     permissions:
       contents: read
       actions: read
-      statuses: read
     outputs:
       touches: ${{ steps.check.outputs.touches }}
       run_e2e: ${{ steps.check.outputs.run_e2e }}
@@ -306,7 +314,7 @@ jobs:
           ./scripts/deliver/e2e-needed.sh "${{ github.event.before }}" "${{ github.sha }}" || status=$?
           case "$status" in
             0) echo "run_e2e=true" >> "$GITHUB_OUTPUT" ;;
-            1) echo "run_e2e=false" >> "$GITHUB_OUTPUT" ;;
+            10) echo "run_e2e=false" >> "$GITHUB_OUTPUT" ;;
             *) exit "$status" ;;
           esac
 
@@ -339,7 +347,8 @@ jobs:
         (github.event_name == 'push' && needs.touches-image.result == 'success' &&
         (github.ref == 'refs/heads/main' ||
         startsWith(github.ref, 'refs/heads/release/') ||
-        startsWith(github.ref, 'refs/heads/emergency-')))
+        (startsWith(github.ref, 'refs/heads/emergency-') &&
+      !startsWith(github.ref, 'refs/heads/emergency-base-'))))
       )
     # Whether the suite runs: always, except on a push `touches-image` answered
     # `run_e2e=false` for. Compared with 'false', so an empty answer runs the
