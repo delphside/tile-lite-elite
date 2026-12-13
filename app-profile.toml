@@ -146,8 +146,6 @@ history_prefixes = ["prod-"]
 # (also matched with each history prefix), or with `deploy_marker`.
 announcement = "Released in v"
 deploy_marker = "[deploy.sh]"
-# Prints why CI is red on main and exits non-zero, or exits 0.
-ci_status = "scripts/deliver/ci-status.sh --run push:main"
 # The check names are the CI jobs' `name:` values, which the release gate and
 # GitHub match: the jobs keep them.
 required_checks = [
@@ -158,6 +156,15 @@ required_checks = [
 # Hooks in turpin/hooks/ that a release or a deploy refuses without.
 required_hooks = ["build", "pre-deploy", "save-state", "migrate", "smoke", "restore-state", "release-check", "bump"]
 overridable = ["milestone"]
+
+# Where a commit's CI verdict comes from, for every gate and report that asks
+# (Turpin's `ci-passed`, verify.sh, merge-to-release.sh, the board's red-main
+# report): the GitHub Actions run of a push to `main` or a release branch.
+# A tag's, a pull request's or another branch's run never counts.
+[release.verdict]
+source = "actions"
+event = "push"
+branches = ["main", "release/*"]
 
 [turpin]
 # Turpin's registry repositories, the image set, and which image carries the

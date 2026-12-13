@@ -81,3 +81,21 @@ touches_image_range() {
 ships() {
   _ask_shipping ships "$1"
 }
+
+# ships_since <before> <head> -> 0 if any commit in before..head ships (see
+# `ships`). For a push, whose tip's CI run is the only run the commits it brings
+# get, so each is asked, not the tip alone (delphside/programme#348, D4). With
+# no `before` to compare from (empty, all zeros as GitHub sends for a new
+# branch, or a commit this clone does not have), the push is taken to ship:
+# a question that cannot be asked never reads as "nothing ships".
+ships_since() {
+  local before="$1" head="$2" c
+  if [[ -z "$before" || "$before" =~ ^0+$ ]] \
+      || ! git -C "${REPO_DIR:-.}" cat-file -e "${before}^{commit}" 2>/dev/null; then
+    return 0
+  fi
+  for c in $(git -C "${REPO_DIR:-.}" rev-list "$before..$head"); do
+    if ships "$c"; then return 0; fi
+  done
+  return 1
+}

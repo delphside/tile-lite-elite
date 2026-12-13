@@ -5,8 +5,15 @@ name: CI
 # preview Docker stack) is gated to main pushes, PRs, and manual runs — it does a
 # full image build, so it doesn't run on every branch push. See
 # docs/4.3.3-testing-ci-and-release.md for how this fits alongside local preview.
+#
+# **No run on a tag push** (delphside/programme#348, D3). A tag names a commit
+# that a branch push has already run, and the gates read only the run the
+# technical profile's `[release.verdict]` names (a push to `main` or a release
+# branch), so a tag's run tested nothing anybody reads, twice per release.
+# Naming `branches` and no `tags` is what leaves tags out.
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -246,19 +253,26 @@ jobs:
             ./scripts/deliver/check-commit-stamp.sh "$before..${{ github.sha }}"
           fi
 
-  # Whether a pull request's diff reaches the image, per scripts/deliver/shipping-paths.sh
+  # Whether the change reaches the image, per scripts/deliver/shipping-paths.sh
   # (#348) — one definition, shared with the pre-commit hook and deploy.sh's
-  # manifest, rather than a second copy of NON_SHIPPING in this file. Only
-  # pull requests ask: R2 applies the condition to pushes unconditionally,
-  # because merge-to-release.sh reads the release branch tip's run with
-  # `--require e2e`, and a push that happened to carry only documents must
-  # still produce a real verdict rather than a correctly-skipped one.
+  # manifest, rather than a second copy of NON_SHIPPING in this file.
+  #
+  # - A pull request asks whether its diff reaches the image (`touches`), and
+  #   e2e does not run where it does not.
+  # - A push asks whether any commit it brings ships (`ships`: reaches the image
+  #   and is more than the version moving; delphside/programme#348, D4 and D5).
+  #   Every commit the push brings is asked, not only the tip, as the tip's run
+  #   is the only run those commits get. e2e still runs as a job and concludes
+  #   `success` where nothing ships, skipping its steps, so the verdict keeps one
+  #   rule: only `success` passes. A push with no previous tip to compare with
+  #   (a new branch) is taken to ship.
   touches-image:
-    name: does this pull request reach the image?
+    name: does this change reach the image?
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     outputs:
       touches: ${{ steps.check.outputs.touches }}
+      ships: ${{ steps.check.outputs.ships }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -267,10 +281,19 @@ jobs:
       - id: check
         run: |
           source scripts/deliver/shipping-paths.sh
-          if touches_image_range "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}"; then
-            echo "touches=true" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            if touches_image_range "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}"; then
+              echo "touches=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "touches=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit
+          fi
+          if ships_since "${{ github.event.before }}" "${{ github.sha }}"; then
+            echo "ships=true" >> "$GITHUB_OUTPUT"
           else
-            echo "touches=false" >> "$GITHUB_OUTPUT"
+            echo "ships=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing this push brings ships: e2e will conclude without running the suite."
           fi
 
   e2e:
@@ -285,25 +308,39 @@ jobs:
     # `--require e2e`, and a push that happened to carry only documents must
     # still produce a real verdict rather than a correctly-skipped one.
     #
-    # `always()` because `touches-image` only runs for pull requests (#348) and
-    # is otherwise skipped — without it, a job-level `if` treats a skipped need
-    # the same as a failed one and this would never run on a push. The
+    # `always()` because `touches-image` does not run for a manual dispatch and
+    # is then skipped — without it, a job-level `if` treats a skipped need the
+    # same as a failed one and this would never run on a dispatch. The
     # `needs.check.result == 'success'` clause restores the "only after check
-    # passes" gate that `always()` would otherwise remove.
+    # passes" gate that `always()` would otherwise remove. On a push,
+    # `touches-image` must have answered: where it failed, this job is skipped,
+    # and a skipped job is a failure to the verdict, so an unanswered question
+    # never reads as "nothing ships".
     if: >
       always() &&
       needs.check.result == 'success' &&
       (
         github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'pull_request' && needs.touches-image.outputs.touches == 'true') ||
-        (github.event_name == 'push' &&
+        (github.event_name == 'push' && needs.touches-image.result == 'success' &&
         (github.ref == 'refs/heads/main' ||
         startsWith(github.ref, 'refs/heads/release/')))
       )
+    # Whether the suite runs: always, except on a push that ships nothing (see
+    # `touches-image`). Every step below but the note is conditional on it.
+    env:
+      E2E_RUN: ${{ github.event_name != 'push' || needs.touches-image.outputs.ships == 'true' }}
     steps:
+      - name: Note that nothing this push brings ships
+        if: env.E2E_RUN != 'true'
+        run: |
+          echo "Nothing this push brings ships (delphside/programme#348, D5): the suite is not run, and the job concludes success."
+
       - uses: actions/checkout@v7
+        if: env.E2E_RUN == 'true'
 
       - name: Set up Docker Buildx
+        if: env.E2E_RUN == 'true'
         uses: docker/setup-buildx-action@v4
 
       # Build the preview images with a GitHub Actions layer cache. The big,
@@ -319,9 +356,11 @@ jobs:
       # Dockerfile allows (#545 §2.5). The e2e stack mounts `./Caddyfile.preview`
       # from this checkout, so the working directory stays the checkout.
       - name: Stage the empty payload
+        if: env.E2E_RUN == 'true'
         run: mkdir -p .turpin-payload
 
       - name: Build the preview images (cached)
+        if: env.E2E_RUN == 'true'
         uses: docker/bake-action@v7
         with:
           # Build from the checked-out working directory. Required from v6
@@ -340,11 +379,13 @@ jobs:
           TILE_LITE_ELITE_BUILD_ID: ${{ github.sha }}
 
       - name: Start the preview stack
+        if: env.E2E_RUN == 'true'
         env:
           TILE_LITE_ELITE_BUILD_ID: ${{ github.sha }}
         run: docker compose -f docker-compose.preview.yml up -d --no-build
 
       - name: Wait for preview to be healthy
+        if: env.E2E_RUN == 'true'
         run: |
           for i in $(seq 1 60); do
             if curl -sf http://localhost:8081/health >/dev/null; then
@@ -358,24 +399,27 @@ jobs:
           exit 1
 
       - name: Set up Node
+        if: env.E2E_RUN == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Install E2E dependencies
+        if: env.E2E_RUN == 'true'
         working-directory: e2e
         run: |
           npm ci
           npx playwright install --with-deps chromium
 
       - name: Run Playwright suite
+        if: env.E2E_RUN == 'true'
         working-directory: e2e
         env:
           PLAYWRIGHT_BASE_URL: http://localhost:8081
         run: npm test
 
       - name: Upload Playwright report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.E2E_RUN == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: playwright-report
@@ -383,5 +427,5 @@ jobs:
           retention-days: 7
 
       - name: Tear down the preview stack
-        if: always()
+        if: ${{ always() && env.E2E_RUN == 'true' }}
         run: docker compose -f docker-compose.preview.yml down -v
