@@ -107,8 +107,8 @@ start_web() {
     sleep 1
 
     echo "Starting web dev server..."
-    # From the workspace root, naming the package: dx 0.7 resolves the
-    # workspace's default-members against the working directory.
+    # `--package` names the client: without it dx 0.7 panics on the
+    # workspace's `default-members` glob.
     cd "$REPO_DIR"
     nohup env RUSTC_WRAPPER="" CARGO_INCREMENTAL=0 ~/.cargo/bin/dx serve --package tile-lite-elite-ui --platform web --port 8080 >"$LOGDIR/web.log" 2>&1 &
     echo $! > "$PIDFILE_WEB"
@@ -298,7 +298,7 @@ Commands:
 Environment:
   Services run with:
     - Backend: cargo run -p server-game
-    - Web: RUSTC_WRAPPER="" dx serve --platform web --port 8080
+    - Web: RUSTC_WRAPPER="" dx serve --package tile-lite-elite-ui --platform web --port 8080
   
   Logs saved to: $LOGDIR/
   PIDs saved to: $REPO_DIR/.pid.*
