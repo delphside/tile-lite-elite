@@ -259,42 +259,56 @@ jobs:
   #
   # - A pull request asks whether its diff reaches the image (`touches`), and
   #   e2e does not run where it does not.
-  # - A push asks whether any commit it brings ships (`ships`: reaches the image
-  #   and is more than the version moving; delphside/programme#348, D4 and D5).
-  #   Every commit the push brings is asked, not only the tip, as the tip's run
-  #   is the only run those commits get. e2e still runs as a job and concludes
-  #   `success` where nothing ships, skipping its steps, so the verdict keeps one
-  #   rule: only `success` passes. A push with no previous tip to compare with
-  #   (a new branch) is taken to ship.
+  # - A push to a branch whose run is the CI verdict (`[release.verdict]`'s
+  #   branches: `main`, `release/*`, `emergency-*`) asks whether e2e must run
+  #   the suite (`run_e2e`), by `scripts/deliver/e2e-needed.sh`
+  #   (delphside/programme#348, D4 and D5): not where nothing the push brings
+  #   ships and the previous tip's verdict passed, as the version bump after a
+  #   release does. e2e still runs as a job there and concludes `success`
+  #   having run only a note, so the verdict keeps one rule: only `success`
+  #   passes. The previous tip's verdict is read from GitHub, hence the token.
   touches-image:
     name: does this change reach the image?
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      startsWith(github.ref, 'refs/heads/emergency-')))
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
     outputs:
       touches: ${{ steps.check.outputs.touches }}
-      ships: ${{ steps.check.outputs.ships }}
+      run_e2e: ${{ steps.check.outputs.run_e2e }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: true   # shipping-paths.sh calls programme/scripts/board
       - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TURPIN_GH_REPO: ${{ github.repository }}
         run: |
-          source scripts/deliver/shipping-paths.sh
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            source scripts/deliver/shipping-paths.sh
             if touches_image_range "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}"; then
               echo "touches=true" >> "$GITHUB_OUTPUT"
             else
               echo "touches=false" >> "$GITHUB_OUTPUT"
             fi
-            exit
+            exit 0
           fi
-          if ships_since "${{ github.event.before }}" "${{ github.sha }}"; then
-            echo "ships=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ships=false" >> "$GITHUB_OUTPUT"
-            echo "Nothing this push brings ships: e2e will conclude without running the suite."
-          fi
+          status=0
+          ./scripts/deliver/e2e-needed.sh "${{ github.event.before }}" "${{ github.sha }}" || status=$?
+          case "$status" in
+            0) echo "run_e2e=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "run_e2e=false" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
 
   e2e:
     name: e2e (Playwright · preview stack)
@@ -324,17 +338,19 @@ jobs:
         (github.event_name == 'pull_request' && needs.touches-image.outputs.touches == 'true') ||
         (github.event_name == 'push' && needs.touches-image.result == 'success' &&
         (github.ref == 'refs/heads/main' ||
-        startsWith(github.ref, 'refs/heads/release/')))
+        startsWith(github.ref, 'refs/heads/release/') ||
+        startsWith(github.ref, 'refs/heads/emergency-')))
       )
-    # Whether the suite runs: always, except on a push that ships nothing (see
-    # `touches-image`). Every step below but the note is conditional on it.
+    # Whether the suite runs: always, except on a push `touches-image` answered
+    # `run_e2e=false` for. Compared with 'false', so an empty answer runs the
+    # suite. Every step below but the note is conditional on it.
     env:
-      E2E_RUN: ${{ github.event_name != 'push' || needs.touches-image.outputs.ships == 'true' }}
+      E2E_RUN: ${{ github.event_name != 'push' || needs.touches-image.outputs.run_e2e != 'false' }}
     steps:
-      - name: Note that nothing this push brings ships
+      - name: Note that the suite is not run
         if: env.E2E_RUN != 'true'
         run: |
-          echo "Nothing this push brings ships (delphside/programme#348, D5): the suite is not run, and the job concludes success."
+          echo "Nothing this push brings ships and the previous tip's CI verdict passed (delphside/programme#348, D5): the suite is not run, and the job concludes success."
 
       - uses: actions/checkout@v7
         if: env.E2E_RUN == 'true'

@@ -86,12 +86,14 @@ ships() {
 # `ships`). For a push, whose tip's CI run is the only run the commits it brings
 # get, so each is asked, not the tip alone (delphside/programme#348, D4). With
 # no `before` to compare from (empty, all zeros as GitHub sends for a new
-# branch, or a commit this clone does not have), the push is taken to ship:
-# a question that cannot be asked never reads as "nothing ships".
+# branch, a commit this clone does not have, or one `head` does not descend
+# from, as after a force push), the push is taken to ship: a question that
+# cannot be asked never reads as "nothing ships".
 ships_since() {
   local before="$1" head="$2" c
   if [[ -z "$before" || "$before" =~ ^0+$ ]] \
-      || ! git -C "${REPO_DIR:-.}" cat-file -e "${before}^{commit}" 2>/dev/null; then
+      || ! git -C "${REPO_DIR:-.}" cat-file -e "${before}^{commit}" 2>/dev/null \
+      || ! git -C "${REPO_DIR:-.}" merge-base --is-ancestor "$before" "$head" 2>/dev/null; then
     return 0
   fi
   for c in $(git -C "${REPO_DIR:-.}" rev-list "$before..$head"); do

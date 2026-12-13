@@ -127,7 +127,10 @@ check_ci() {
   # branch the profile does not name has no verdict, so every check is missing.
   # Deliberately no wait: a verification that blocks is not one anybody types.
   local out required=()
-  mapfile -t required < <(./programme/scripts/board/board-profile.py get release.required_checks)
+  mapfile -t required < <(./programme/scripts/board/board-profile.py get release.required_checks || true)
+  if (( ${#required[@]} == 0 )); then
+    fail ci "CI not asked — the profile's release.required_checks could not be read"; return
+  fi
   if out="$(./programme/scripts/board/board-release.py checks "$(git rev-parse HEAD)" \
         --require "${required[@]}" 2>&1)"; then
     pass ci "CI verdict passed for $(git rev-parse --short HEAD)"

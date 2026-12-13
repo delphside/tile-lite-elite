@@ -45,6 +45,9 @@ case "${TIP:-green}" in
   green)   echo '{"passed":true,"checks":{"check":"success","e2e":"success"},"failures":[]}'; exit 0 ;;
   red)     echo '{"passed":false,"checks":{"check":"success","e2e":"failure"},"failures":["check e2e is failure"]}'; exit 1 ;;
   missing) echo '{"passed":false,"checks":{"check":"missing","e2e":"missing"},"failures":["x"]}'; exit 1 ;;
+  redmissing) echo '{"passed":false,"checks":{"check":"failure","e2e":"missing"},"failures":["x"]}'; exit 1 ;;
+  refused) echo '{"refused":"GitHub could not be read"}'; exit 1 ;;
+  broken)  echo 'profile: no key' >&2; exit 70 ;;
 esac
 STUB
   cat > "$BIN/board-profile.py" <<'STUB'
@@ -120,6 +123,20 @@ merged() { [ -f "$STUB_DIR/MERGED" ]; }
   assert_success
   TIP=red merge 9 --allow-missing-run
   assert_equal "$status" 1
+}
+
+@test "--allow-missing-run does not pass a tip with a red check beside a missing one" {
+  TIP=redmissing merge 9 --allow-missing-run
+  assert_equal "$status" 1
+  refute merged
+}
+
+@test "a verdict the board cannot read refuses, with or without --allow-missing-run" {
+  for tip in refused broken; do
+    TIP=$tip merge 9 --allow-missing-run
+    assert_equal "$status" 1
+    refute merged
+  done
 }
 
 @test "--allow-missing-run proceeds, and still says the run was absent" {

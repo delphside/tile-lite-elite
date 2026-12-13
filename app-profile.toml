@@ -159,12 +159,13 @@ overridable = ["milestone"]
 
 # Where a commit's CI verdict comes from, for every gate and report that asks
 # (Turpin's `ci-passed`, verify.sh, merge-to-release.sh, the board's red-main
-# report): the GitHub Actions run of a push to `main` or a release branch.
-# A tag's, a pull request's or another branch's run never counts.
+# report): the GitHub Actions run of a push to `main`, a release branch or an
+# emergency branch (docs/4.3.6), the branches whose pushes run e2e. A tag's, a
+# pull request's or another branch's run never counts.
 [release.verdict]
 source = "actions"
 event = "push"
-branches = ["main", "release/*"]
+branches = ["main", "release/*", "emergency-*"]
 
 [turpin]
 # Turpin's registry repositories, the image set, and which image carries the
