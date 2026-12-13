@@ -17,7 +17,8 @@
 # What it provides:
 #   - the toolchain rust-toolchain.toml pins, with its wasm32 target
 #   - dx and wasm-bindgen at the versions Cargo.lock pins (the same rule as
-#     setup-dev-environment.sh: a mismatch builds a client that does not run)
+#     setup-dev-environment.sh: a mismatch builds a client that does not run),
+#     and esbuild and wasm-opt at the versions the Dockerfile pins
 #   - bats and its helpers, for scripts/tests (CI installs them the same way),
 #     and sqlite3, which the e2e teardown's account cleanup uses
 #   - e2e/node_modules
@@ -26,7 +27,7 @@
 #     #485). Not the live programme checkout: a cloud session has that already,
 #     cloned beside this repository, which is where the scripts look for it
 #   - for the session: RUSTC_WRAPPER emptied, because .cargo/config.toml names
-#     one machine's sccache; and the preinstalled Chromium for Playwright,
+#     one machine's sccache; NO_DOWNLOADS, so dx takes its tools from PATH; and the preinstalled Chromium for Playwright,
 #     because the cloud network refuses Playwright's own browser download
 #
 # Not here: dioxus-desktop's system libraries. Desktop builds are rare and the
@@ -66,8 +67,35 @@ if [[ -z "$DX_VERSION" ]]; then
   missing+=("dx (no dioxus version in Cargo.lock)")
 elif [[ "$("$BIN/dx" --version 2>/dev/null)" != *"$DX_VERSION"* ]]; then
   echo "cloud-setup: dx $DX_VERSION" >&2
-  fetch_release "https://github.com/DioxusLabs/dioxus/releases/download/v$DX_VERSION/dx-x86_64-unknown-linux-gnu-v$DX_VERSION.tar.gz" 0 dx \
+  # 0.7 releases name the asset without the version; 0.6 releases with it.
+  dx_url="https://github.com/DioxusLabs/dioxus/releases/download/v$DX_VERSION/dx-x86_64-unknown-linux-gnu"
+  fetch_release "$dx_url.tar.gz" 0 dx \
+    || fetch_release "$dx_url-v$DX_VERSION.tar.gz" 0 dx \
     || missing+=("dx $DX_VERSION")
+fi
+
+# --- esbuild and wasm-opt -----------------------------------------------------
+# dx 0.7 downloads its own copies, and its downloader does not trust the cloud
+# proxy's certificate. So they come from PATH, at the versions the Dockerfile
+# pins, and the session sets NO_DOWNLOADS (below) to make dx look there.
+dockerfile_arg() {
+  sed -n "s/^ARG $1=\(.*\)$/\1/p" Dockerfile | head -1
+}
+ESBUILD_VERSION=$(dockerfile_arg ESBUILD_VERSION)
+if [[ -z "$ESBUILD_VERSION" ]]; then
+  missing+=("esbuild (no ESBUILD_VERSION in the Dockerfile)")
+elif [[ "$("$BIN/esbuild" --version 2>/dev/null)" != "$ESBUILD_VERSION" ]]; then
+  echo "cloud-setup: esbuild $ESBUILD_VERSION" >&2
+  fetch_release "https://registry.npmjs.org/@esbuild/linux-x64/-/linux-x64-$ESBUILD_VERSION.tgz" 2 esbuild \
+    || missing+=("esbuild $ESBUILD_VERSION")
+fi
+BINARYEN_VERSION=$(dockerfile_arg BINARYEN_VERSION)
+if [[ -z "$BINARYEN_VERSION" ]]; then
+  missing+=("wasm-opt (no BINARYEN_VERSION in the Dockerfile)")
+elif [[ "$("$BIN/wasm-opt" --version 2>/dev/null)" != *"version_$BINARYEN_VERSION"* ]]; then
+  echo "cloud-setup: wasm-opt $BINARYEN_VERSION" >&2
+  fetch_release "https://github.com/WebAssembly/binaryen/releases/download/version_$BINARYEN_VERSION/binaryen-version_$BINARYEN_VERSION-x86_64-linux.tar.gz" 2 wasm-opt \
+    || missing+=("wasm-opt $BINARYEN_VERSION")
 fi
 
 # --- wasm-bindgen ------------------------------------------------------------
@@ -123,6 +151,7 @@ CHROMIUM=$(ls -d /opt/pw-browsers/chromium-*/chrome-linux*/chrome 2>/dev/null | 
 if [[ -n "${CLAUDE_ENV_FILE:-}" ]]; then
   {
     echo 'export RUSTC_WRAPPER=""'
+    echo 'export NO_DOWNLOADS=1'
     [[ -n "$CHROMIUM" ]] && echo "export PLAYWRIGHT_CHROMIUM_EXECUTABLE=\"$CHROMIUM\""
   } >>"$CLAUDE_ENV_FILE"
 fi
