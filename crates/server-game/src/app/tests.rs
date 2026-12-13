@@ -576,8 +576,23 @@ async fn a_second_start_answers_the_game_and_saves_and_announces_nothing() {
     assert_eq!(announced, 1, "the first start announces the game");
     let version = state.read_game(&created.id).await.unwrap().version();
 
+    // Every save rewrites the participant rows with the time it was made, so a
+    // marker set here survives only if the second start saves nothing.
+    sqlx::query("update game_participants set joined_at = 1 where game_id = ?1")
+        .bind(&created.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     let second: GameStateDto = read_json(start(app).await).await;
     assert_eq!(second.id, created.id, "the answer is still the game");
+    let rewritten: i64 = sqlx::query_scalar(
+        "select count(*) from game_participants where game_id = ?1 and joined_at <> 1",
+    )
+    .bind(&created.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(rewritten, 0, "a second start saves nothing");
     assert!(
         events.try_recv().is_err(),
         "a second start announces nothing"
@@ -5040,7 +5055,7 @@ async fn starting_a_game_is_rejected_for_a_seated_non_creator() {
 }
 
 #[tokio::test]
-async fn add_seat_appends_a_not_sent_seat_and_is_creator_only() {
+async fn add_seat_appends_an_invited_seat_and_is_creator_only() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
     let app = build_router(state.clone());
@@ -5088,19 +5103,24 @@ async fn add_seat_appends_a_not_sent_seat_and_is_creator_only() {
     assert_eq!(new_seat.display_name, "Carol");
     assert_eq!(
         new_seat.invitation_status,
-        Some(api::SeatInvitationStatus::NotSent),
-        "a freshly added seat has no invitation yet"
+        Some(api::SeatInvitationStatus::Pending),
+        "an added seat is invited with it: nothing waits unsent"
     );
 }
 
+/// 71-04, *Adding an invited seat sends its invitation*: the seat, its
+/// `game_invitations` row (keyed by the seat's id, under the ID the seat was
+/// added with) and the email are one step, and a second send is refused.
 #[tokio::test]
-async fn sending_the_invitation_for_an_added_seat_makes_it_pending_and_emails_them() {
+async fn adding_a_seat_sends_its_invitation_with_it_and_a_second_send_is_refused() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
     let app = build_router(state.clone());
 
     let waiting = create_two_human_game_waiting(app.clone()).await;
     register_player(app.clone(), "Carol").await;
+
+    let log = start_capturing_log_on_this_thread();
     let added: GameStateDto = read_json(
         send_json_auth(
             app.clone(),
@@ -5119,43 +5139,55 @@ async fn sending_the_invitation_for_an_added_seat_makes_it_pending_and_emails_th
         .await,
     )
     .await;
+    let log_text = log.text();
+    assert!(
+        log_text.contains("carol@example.com"),
+        "expected an email addressed to carol@example.com, got log:\n{log_text}"
+    );
+    assert_eq!(
+        added.participants[2].invitation_status,
+        Some(api::SeatInvitationStatus::Pending)
+    );
 
-    let log = start_capturing_log_on_this_thread();
+    let rows = persistence::get_invitations_for_game(&state.db, &waiting.game.id)
+        .await
+        .unwrap();
+    let seat_two = state
+        .read_game(&waiting.game.id)
+        .await
+        .unwrap()
+        .seats()
+        .get(2)
+        .cloned()
+        .unwrap();
+    let for_carol: Vec<_> = rows
+        .iter()
+        .filter(|row| row.seat_id == seat_two.id)
+        .collect();
+    assert_eq!(for_carol.len(), 1, "one invitation for the seat's life");
+    assert_eq!(
+        Some(&crate::game_state::InvitationId(for_carol[0].id.clone())),
+        seat_two.pending_invitation(),
+        "the row carries the ID the seat was added with"
+    );
+    assert_eq!(for_carol[0].status, "pending");
+    assert!(for_carol[0].invited_player_id.is_some());
 
-    let response = send_json_auth(
-        app.clone(),
+    let resent = send_json_auth(
+        app,
         Method::POST,
         &format!("/games/{}/invite", waiting.game.id),
         Some(&waiting.alice.session_token),
         &api::InvitePlayerRequest {
             invited_display_name: Some("Carol".to_string()),
             invited_email: None,
-            seat_number: added.participants[2].seat_number,
+            seat_number: 2,
         },
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let log_text = log.text();
-    assert!(
-        log_text.contains("carol@example.com"),
-        "expected an email addressed to carol@example.com, got log:\n{log_text}"
-    );
-
-    let fetched: GameStateDto = read_json(
-        send_empty_auth(
-            app,
-            Method::GET,
-            &format!("/games/{}", waiting.game.id),
-            Some(&waiting.alice.session_token),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(
-        fetched.participants[2].invitation_status,
-        Some(api::SeatInvitationStatus::Pending)
-    );
+    assert_eq!(resent.status(), StatusCode::BAD_REQUEST);
+    let problem: serde_json::Value = read_json(resent).await;
+    assert_eq!(problem["reason"], "SEAT_INVITATION_PENDING");
 }
 
 #[tokio::test]
@@ -8500,19 +8532,6 @@ async fn adding_a_seat_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rated
         "a human seat must not keep the engine_id it was sent with"
     );
 
-    let invited = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/games/{}/invite", waiting.game.id),
-        Some(&waiting.alice.session_token),
-        &api::InvitePlayerRequest {
-            invited_display_name: Some("CarolR2".to_string()),
-            invited_email: None,
-            seat_number: 2,
-        },
-    )
-    .await;
-    assert_eq!(invited.status(), StatusCode::OK);
     accept_the_invitation_to(app.clone(), &waiting.game.id, &carol).await;
     let started = send_json_auth(
         app.clone(),
@@ -8564,4 +8583,474 @@ async fn adding_a_seat_keeps_the_engine_id_on_an_engine_seat() {
         Some("greedy-v1"),
         "an engine seat keeps its engine_id"
     );
+}
+
+// --- Invitations through `apply` (#71 WP A step 4b) -----------------------------
+
+/// Alice with an open seat (1) and a seat for Bob (2), and Bob's invitation.
+async fn game_with_an_open_seat_and_a_seat_for_bob(
+    app: Router,
+    alice: &PlayerSessionDto,
+    bob: &PlayerSessionDto,
+) -> (GameStateDto, String) {
+    let seat = |name: &str, claim| CreateSeatRequest {
+        kind: SeatKind::Human,
+        display_name: name.to_string(),
+        engine_id: None,
+        claim: Some(claim),
+    };
+    let created: GameStateDto = read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            &CreateGameRequest {
+                seats: vec![
+                    seat("Alice", SeatClaim::Creator),
+                    seat("Open seat", SeatClaim::Open),
+                    seat(
+                        "Bob",
+                        SeatClaim::Named {
+                            display_name: "Bob".to_string(),
+                        },
+                    ),
+                ],
+                seed: Some(1),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    let listed: Vec<api::GameSummaryDto> =
+        read_json(send_empty_auth(app, Method::GET, "/games", Some(&bob.session_token)).await)
+            .await;
+    let invitation_id = listed
+        .iter()
+        .find(|summary| summary.id == created.id)
+        .and_then(|summary| summary.invitation_id.clone())
+        .expect("Bob's list carries his invitation");
+    (created, invitation_id)
+}
+
+/// The invitation's row is keyed by its seat's id, so a reorder, which moves
+/// numbers, leaves it naming the seat it was sent for (71-04, *Start is the
+/// last moment renumbering is free*). A reorder with seats still pending is
+/// allowed (GAME-9).
+#[tokio::test]
+async fn an_invitation_follows_its_seat_through_a_reorder_with_seats_pending() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let (created, invitation_id) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+
+    let swapped = send_json_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/games/{}/reorder-seats", created.id),
+        Some(&alice.session_token),
+        &api::SwapSeatsRequest {
+            seat_a: 1,
+            seat_b: 2,
+        },
+    )
+    .await;
+    assert_eq!(
+        swapped.status(),
+        StatusCode::OK,
+        "pending seats may be swapped"
+    );
+
+    let listed: Vec<api::GameInvitationDto> = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            &format!("/players/{}/invitations", bob.player_id),
+            Some(&bob.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].seat_number, 1,
+        "the list shows the number the seat has now"
+    );
+
+    let accepted: GameStateDto = read_json(
+        send_empty_auth(
+            app,
+            Method::POST,
+            &format!("/invitations/{invitation_id}/accept"),
+            Some(&bob.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        accepted.participants[1].player_id.as_deref(),
+        Some(bob.player_id.as_str()),
+        "Bob's seat is the one that moved to number 1"
+    );
+    assert_eq!(accepted.participants[2].player_id, None);
+    assert_eq!(accepted.participants[2].display_name, "Open seat");
+}
+
+#[tokio::test]
+async fn an_answer_to_an_invitation_moves_the_games_version_once() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let (created, invitation_id) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let version_of = |state: &AppState| {
+        let id = created.id.clone();
+        let state = state.clone();
+        async move { state.read_game(&id).await.unwrap().version() }
+    };
+    let before = version_of(&state).await;
+
+    let declined = send_empty_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/invitations/{invitation_id}/reject"),
+        Some(&bob.session_token),
+    )
+    .await;
+    assert_eq!(declined.status(), StatusCode::OK);
+
+    assert_eq!(version_of(&state).await, before + 1);
+    let game: GameStateDto = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            &format!("/games/{}", created.id),
+            Some(&alice.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.version, before + 1);
+    assert_eq!(
+        game.participants[2].invitation_status,
+        Some(api::SeatInvitationStatus::Rejected)
+    );
+    // The row records it, and the answer is final.
+    let again = send_empty_auth(
+        app,
+        Method::POST,
+        &format!("/invitations/{invitation_id}/reject"),
+        Some(&bob.session_token),
+    )
+    .await;
+    assert_eq!(again.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        version_of(&state).await,
+        before + 1,
+        "a refusal moves nothing"
+    );
+}
+
+/// 71-04, *An invitation to an aborted game says the game was aborted*.
+#[tokio::test]
+async fn accepting_or_declining_an_invitation_to_an_aborted_game_says_it_was_aborted() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let (created, invitation_id) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let aborted = send_empty_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/games/{}/abort", created.id),
+        Some(&alice.session_token),
+    )
+    .await;
+    assert_eq!(aborted.status(), StatusCode::OK);
+
+    for path in ["accept", "reject"] {
+        let response = send_empty_auth(
+            app.clone(),
+            Method::POST,
+            &format!("/invitations/{invitation_id}/{path}"),
+            Some(&bob.session_token),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+        let problem: serde_json::Value = read_json(response).await;
+        assert_eq!(problem["reason"], "GAME_ABORTED", "{path}");
+    }
+}
+
+/// A named seat's invitation is its row, from the day the game is created, and
+/// accepting it records who took it.
+#[tokio::test]
+async fn accepting_records_the_answer_on_the_invitations_row() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let (created, bobs) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let rows = persistence::get_invitations_for_game(&state.db, &created.id)
+        .await
+        .unwrap();
+    let open = rows
+        .iter()
+        .find(|row| row.invited_player_id.is_none())
+        .unwrap();
+    assert_eq!(rows.len(), 2, "one row for each invited seat");
+    assert!(rows.iter().all(|row| row.status == "pending"));
+
+    let taken = send_empty_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/invitations/{}/accept", open.id),
+        Some(&carol.session_token),
+    )
+    .await;
+    assert_eq!(taken.status(), StatusCode::OK);
+    let late = send_empty_auth(
+        app,
+        Method::POST,
+        &format!("/invitations/{}/accept", open.id),
+        Some(&bob.session_token),
+    )
+    .await;
+    assert_eq!(late.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json::<serde_json::Value>(late).await["reason"],
+        "INVITATION_UNAVAILABLE"
+    );
+
+    let rows = persistence::get_invitations_for_game(&state.db, &created.id)
+        .await
+        .unwrap();
+    let open = rows.iter().find(|row| row.id == open.id).unwrap();
+    assert_eq!(open.status, "accepted");
+    assert_eq!(
+        open.invited_player_id.as_deref(),
+        Some(carol.player_id.as_str())
+    );
+    let bobs_row = rows.iter().find(|row| row.id == bobs).unwrap();
+    assert_eq!(bobs_row.status, "pending", "the other seat is untouched");
+}
+
+/// A database written before seats had ids holds invitation rows keyed by the
+/// seat's number: loading the game reads each seat against its row, so the
+/// seat comes back under the row's invitation ID, and accepting by that ID
+/// still takes the right seat.
+#[tokio::test]
+async fn a_game_stored_before_seat_ids_is_read_against_its_invitation_rows() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let (created, invitation_id) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+
+    // Rewrite the stored snapshot as the old code wrote it: flat participants,
+    // no `schema_version`, the invitation IDs nowhere in it.
+    let stored: String = sqlx::query_scalar("select snapshot_json from games where id = ?1")
+        .bind(&created.id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("schema_version");
+    let seats = object.remove("seats").unwrap();
+    let participants: Vec<serde_json::Value> = seats
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|seat| {
+            serde_json::json!({
+                "seat_number": seat["number"],
+                "kind": seat["kind"],
+                "display_name": seat["display_name"],
+                // The old seat named nobody until it was claimed.
+                "player_id": if seat["state"]["type"] == "invited" {
+                    serde_json::Value::Null
+                } else {
+                    seat["player"].clone()
+                },
+                "engine_id": null,
+                "score": 0,
+                "rack": {"counts": vec![0u8; 26], "blanks": 0},
+                "resigned": false,
+            })
+        })
+        .collect();
+    object.insert("participants".into(), participants.into());
+    sqlx::query("update games set snapshot_json = ?1 where id = ?2")
+        .bind(value.to_string())
+        .bind(&created.id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let loaded = persistence::load_game(&state.db, &created.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.seats()[2].pending_invitation(),
+        Some(&crate::game_state::InvitationId(invitation_id)),
+        "the seat is read against its row"
+    );
+    assert_eq!(
+        loaded.seats()[2].invitation,
+        Some(Invitation::ByName {
+            player: PlayerId(bob.player_id.clone())
+        })
+    );
+    assert!(loaded.seats()[1].is_pending());
+    assert_eq!(loaded.seats()[1].invitation, Some(Invitation::Open));
+}
+
+/// A seat declined holds nobody but still names the player who said no, and
+/// the route finds it by that name to hide the game for them.
+#[tokio::test]
+async fn a_player_who_declined_can_hide_the_game_from_their_list() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let (created, invitation_id) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let remove = |app: Router, token: String| {
+        let path = format!("/games/{}/remove", created.id);
+        async move { send_empty_auth(app, Method::POST, &path, Some(&token)).await }
+    };
+
+    // Still invited: not part of the game, and the game is not over.
+    assert_eq!(
+        remove(app.clone(), bob.session_token.clone())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    send_empty_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/invitations/{invitation_id}/reject"),
+        Some(&bob.session_token),
+    )
+    .await;
+    assert_eq!(
+        remove(app.clone(), bob.session_token.clone())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let game = state.read_game(&created.id).await.unwrap();
+    assert!(game.seats()[2].hidden_by_player);
+    assert!(!game.seats()[1].hidden_by_player);
+    drop(game);
+    // A stranger is still refused.
+    assert_eq!(
+        remove(app, carol.session_token.clone()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// 71-04, #106: inviting yourself by name is your own seat, at creation as
+/// when a seat is added.
+#[tokio::test]
+async fn creating_a_game_that_invites_yourself_by_name_is_your_own_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    register_player(app.clone(), "Bob").await;
+    let seat = |name: &str, claim| CreateSeatRequest {
+        kind: SeatKind::Human,
+        display_name: name.to_string(),
+        engine_id: None,
+        claim: Some(claim),
+    };
+    let created: GameStateDto = read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            &CreateGameRequest {
+                seats: vec![
+                    seat("Alice", SeatClaim::Creator),
+                    seat(
+                        "alice",
+                        SeatClaim::Named {
+                            display_name: "alice".to_string(),
+                        },
+                    ),
+                    seat(
+                        "Bob",
+                        SeatClaim::Named {
+                            display_name: "Bob".to_string(),
+                        },
+                    ),
+                ],
+                seed: Some(1),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        created.participants[1].player_id.as_deref(),
+        Some(alice.player_id.as_str())
+    );
+    assert_eq!(created.participants[1].invitation_status, None);
+    assert_eq!(
+        created.participants[2].invitation_status,
+        Some(api::SeatInvitationStatus::Pending)
+    );
+    let rows = persistence::get_invitations_for_game(&state.db, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "only Bob is invited");
+}
+
+/// The list view says a seat is spent, so the UI does not wait for it to fill
+/// (it is dropped at the start), and shows nothing of a pending invitation.
+#[tokio::test]
+async fn the_games_list_marks_a_spent_seat_and_not_a_pending_one() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let (created, invitation_id) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    send_empty_auth(
+        app.clone(),
+        Method::POST,
+        &format!("/invitations/{invitation_id}/reject"),
+        Some(&bob.session_token),
+    )
+    .await;
+    let listed: Vec<api::GameSummaryDto> =
+        read_json(send_empty_auth(app, Method::GET, "/games", Some(&alice.session_token)).await)
+            .await;
+    let summary = listed.iter().find(|s| s.id == created.id).unwrap();
+    assert_eq!(summary.participants[1].invitation_status, None);
+    assert_eq!(
+        summary.participants[2].invitation_status,
+        Some(api::SeatInvitationStatus::Rejected)
+    );
+    assert_eq!(summary.participants[2].player_id, None);
 }

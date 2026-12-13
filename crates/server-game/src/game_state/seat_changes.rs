@@ -151,6 +151,58 @@ impl GameSession {
         Ok(Some(GameEvent::SeatsSwapped { a, b }))
     }
 
+    /// Detach a deleted account from this game: unclaim any seats it held,
+    /// and clear `creator_player_id` if it created the game. Issued by the server
+    /// when an account is deleted (`SystemMessage::AccountDeleted`).
+    ///
+    /// A seat that was held or was waiting on the account becomes `Withdrawn`
+    /// and names nobody, which is what "unclaimed" means now that a seat is
+    /// never put back; a seat already spent or in play keeps its state and
+    /// loses the name.
+    ///
+    /// **Clearing the creator matters.** `caller_may_manage_game` matches
+    /// `caller_player_id == Some(creator_id)`, so a creator id pointing at a
+    /// deleted account can never be matched again — the game could never be
+    /// started, aborted, or have its seats changed. `caller_may_manage_game`
+    /// already handles a creatorless game deliberately, falling back to "any
+    /// claimed-seat owner", so clearing it puts the game onto that path
+    /// instead of into a dead end.
+    ///
+    /// Games are kept rather than deleted: other players' history is not the
+    /// deleted account's to destroy.
+    ///
+    /// Returns whether anything changed, so `apply` moves the version and the
+    /// caller only persists and broadcasts the games that did.
+    pub(super) fn release_player(&mut self, player_id: &str) -> bool {
+        let mut changed = false;
+        for seat in &mut self.seats {
+            let names_them = seat.player.as_ref().is_some_and(|p| p.0 == player_id);
+            let addressed = matches!(
+                &seat.state,
+                SeatState::Invited { addressee: Some(a), .. } if a.0 == player_id
+            );
+            if !names_them && !addressed {
+                continue;
+            }
+            seat.player = None;
+            // The invitation named the deleted account, so it names nobody now;
+            // an address is not an account and stays.
+            if matches!(&seat.invitation, Some(Invitation::ByName { player }) if player.0 == player_id)
+            {
+                seat.invitation = None;
+            }
+            if matches!(seat.state, SeatState::Claimed | SeatState::Invited { .. }) {
+                seat.state = SeatState::Withdrawn;
+            }
+            changed = true;
+        }
+        if self.creator_player_id.as_deref() == Some(player_id) {
+            self.creator_player_id = None;
+            changed = true;
+        }
+        changed
+    }
+
     /// Hides the game from one player's list: a flag on their seat, or on the
     /// game for a creator who holds none. Only once they are no longer playing
     /// in it: their seat is declined, withdrawn or departed, or the game is
@@ -265,6 +317,21 @@ mod tests {
             Some(GameEvent::SeatAdded { seat }) => seat,
             other => panic!("expected SeatAdded, got {other:?}"),
         }
+    }
+
+    /// A seat taken the way a player takes it: accepted through `apply`, under
+    /// the name the player gives.
+    fn claim(game: &mut GameSession, number: u8, player: &str) {
+        let id = game.seats()[number as usize].id;
+        game.apply(
+            GameCommand::sent_by(
+                Some(PlayerId(player.to_string())),
+                GameMessage::InvitationAccepted { seat: id },
+            )
+            .resolving(lookup(player)),
+            NOW,
+        )
+        .expect("the seat is open to this player");
     }
 
     /// Everything a refusal must leave alone, seats included.
@@ -457,7 +524,7 @@ mod tests {
         ));
 
         // Claim the open seat in the fixture's way so the game can start.
-        assert!(game.claim_seat(1, "bob".into(), "Bob".into()));
+        claim(&mut game, 1, "bob");
         game.apply(GameCommand::player(GameMessage::Start), NOW)
             .unwrap();
         refused(
@@ -518,7 +585,7 @@ mod tests {
     fn a_player_withdrawing_their_own_seat_hides_the_game_in_the_same_change() {
         let mut game = creators_game();
         let id = add_open(&mut game);
-        assert!(game.claim_seat(1, "bob".into(), "Bob".into()));
+        claim(&mut game, 1, "bob");
         let version = game.version();
 
         send_as(&mut game, "bob", GameMessage::SeatWithdrawn { seat: id }).unwrap();
@@ -742,7 +809,7 @@ mod tests {
         }
         for (number, name) in [(1, "gone"), (2, "bob"), (3, "carol")] {
             if name != "gone" {
-                assert!(game.claim_seat(number, name.into(), name.into()));
+                claim(&mut game, number, name);
             }
         }
         send_as(
@@ -757,7 +824,7 @@ mod tests {
     fn started_pair() -> GameSession {
         let mut game = creators_game();
         add_open(&mut game);
-        assert!(game.claim_seat(1, "bob".into(), "Bob".into()));
+        claim(&mut game, 1, "bob");
         game.apply(GameCommand::player(GameMessage::Start), NOW)
             .unwrap();
         game
@@ -786,7 +853,7 @@ mod tests {
     fn the_turn_order_after_the_start_is_the_swapped_order() {
         let mut game = creators_game();
         let b = add_open(&mut game);
-        assert!(game.claim_seat(1, "bob".into(), "Bob".into()));
+        claim(&mut game, 1, "bob");
         send_as(
             &mut game,
             "alice",
@@ -809,7 +876,7 @@ mod tests {
             ApplyError::SeatsNotFilled,
         );
         // Answered, the start goes through.
-        assert!(game.claim_seat(1, "bob".into(), "Bob".into()));
+        claim(&mut game, 1, "bob");
         game.apply(GameCommand::player(GameMessage::Start), NOW)
             .unwrap();
     }
@@ -906,11 +973,36 @@ mod tests {
     fn releasing_a_held_or_addressed_seat_spends_it_and_forgets_the_name() {
         let mut game = creators_game();
         let named = add_named(&mut game, "bob");
-        assert!(game.release_player("bob"));
+        let changed = game
+            .apply(
+                GameCommand::System(SystemMessage::AccountDeleted {
+                    player: PlayerId("bob".into()),
+                }),
+                NOW,
+            )
+            .unwrap()
+            .event
+            .is_some();
+        assert!(changed);
         let seat = game.seat(named).unwrap();
         assert_eq!(
             (seat.player.clone(), seat.state.clone()),
             (None, SeatState::Withdrawn)
         );
+        assert_eq!(
+            seat.invitation, None,
+            "an invitation by name names nobody once the account is gone"
+        );
+        // A version moved, once; a second deletion changes nothing.
+        assert_eq!(game.version(), 2);
+        let again = game
+            .apply(
+                GameCommand::System(SystemMessage::AccountDeleted {
+                    player: PlayerId("bob".into()),
+                }),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!((again.event, game.version()), (None, 2));
     }
 }

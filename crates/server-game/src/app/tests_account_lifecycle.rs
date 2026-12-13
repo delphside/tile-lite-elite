@@ -249,8 +249,9 @@ async fn create_game(app: Router, token: &str, seats: Vec<CreateSeatRequest>) ->
 ///
 /// This stands in for "the creator built a roster and asked nobody", which
 /// cannot actually arise: every human seat needs a claim at creation, and
-/// each claim creates an invitation, so `SeatInvitationStatus::NotSent` is
-/// unreachable through the API for a seat that exists.
+/// each claim creates an invitation, as an added seat does too, so
+/// `SeatInvitationStatus::NotSent` is unreachable through the API for a seat
+/// that exists.
 async fn alice_with_an_open_seat(app: Router) -> (PlayerSessionDto, GameStateDto) {
     let alice = register_player(app.clone(), "Alice").await;
     let game = create_game(

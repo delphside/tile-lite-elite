@@ -18,8 +18,6 @@ use serde::{Deserialize, Serialize};
 
 use game_wire::{Departure, GameMessage, PlayerId, SeatId};
 
-use crate::persistence::InvitationRecord;
-
 /// **A refusal by a game's own rules**, naming its `Reason` so the handler that
 /// passes it on has no status to choose: `ApiProblem` takes the reason and the
 /// sentence as they are. The sentence is the rules engine's own for a move,
@@ -83,6 +81,7 @@ macro_rules! refusal {
 }
 
 mod apply;
+mod invitation_changes;
 mod seat;
 mod seat_changes;
 pub use apply::{
@@ -261,49 +260,6 @@ fn viewer_is_creator(dto: &GameStateDto, access: &ViewerAccess) -> bool {
     }
 }
 
-/// Fills in each unclaimed Human seat's `invitation_status` from that
-/// seat's invitation history. Deliberately a separate post-processing step
-/// from `to_dto()` itself, same reasoning as `redact_game_state` — `to_dto`
-/// is synchronous and has no database access, while invitation records
-/// live in SQLite, so only the handlers where this is actually meaningful
-/// (a `Waiting` game) fetch `invitations` (via
-/// `persistence::get_invitations_for_game`) and call this; everywhere else
-/// every seat is already claimed by the time it matters (`start_game`
-/// requires full seating), so `invitation_status: None` from `to_dto()`
-/// is already correct and this call is skipped entirely.
-pub fn attach_invitation_status(
-    participants: &mut [api::ParticipantDto],
-    invitations: &[InvitationRecord],
-) {
-    for participant in participants.iter_mut() {
-        // A spent seat already says so (`GameSession::to_dto`), and a held
-        // seat has nothing outstanding.
-        if participant.kind != SeatKind::Human
-            || participant.player_id.is_some()
-            || participant.invitation_status.is_some()
-        {
-            continue;
-        }
-        // A seat can accumulate more than one invitation over time (sent,
-        // rejected, resent) — the most recent one is what's live, matching
-        // how `invite_player_to_game` itself only ever blocks on a
-        // *pending* one existing already, not on history.
-        let latest = invitations
-            .iter()
-            .filter(|invitation| invitation.seat_number == participant.seat_number)
-            .max_by(|a, b| a.created_at.cmp(&b.created_at));
-        participant.invitation_status = Some(match latest.map(|i| i.status.as_str()) {
-            Some("pending") => SeatInvitationStatus::Pending,
-            Some("rejected") => SeatInvitationStatus::Rejected,
-            // "accepted" can't happen here (player_id would be Some, we'd
-            // have `continue`d above) and "cancelled" means a past
-            // invitation was superseded/withdrawn — both, plus no
-            // invitation at all, mean this seat hasn't been (re)sent yet.
-            _ => SeatInvitationStatus::NotSent,
-        });
-    }
-}
-
 /// A game as persistence stores it, every field of [`GameSession`]: what
 /// `GameSession::from_snapshot` builds a session from.
 #[derive(Debug, Clone)]
@@ -405,8 +361,7 @@ pub struct GameSession {
     pub ended_at: Option<i64>,
     /// Counter of every change a client can see; it never decreases. Moved
     /// once per accepted command, by `apply` (71-03, *Which changes move which
-    /// counter*), and by the seat writers that step 4a and 4b fold into
-    /// `apply`. Surfaced on `GameStateDto.version` so clients can drop stale
+    /// counter*). Surfaced on `GameStateDto.version` so clients can drop stale
     /// snapshots; `0` for a snapshot saved before it existed. Private; read
     /// through [`GameSession::version`].
     version: i64,
@@ -609,110 +564,6 @@ impl GameSession {
         self.ended_at.get_or_insert(now);
     }
 
-    /// Record that something about this game changed, for a change the
-    /// session itself cannot see.
-    ///
-    /// A seat's invitation status lives in `game_invitations`, not on the
-    /// `GameSession`, so sending, accepting, declining or withdrawing an
-    /// invitation alters what a client displays without altering anything
-    /// here. `version` is what every client checks — an update whose version
-    /// has not moved is discarded, by broadcast and by explicit refresh
-    /// alike — so those handlers have to say so themselves.
-    pub fn touch(&mut self) {
-        self.mark_changed();
-    }
-
-    /// Moves the version for the two writers below that step 4b folds into
-    /// `apply`. Everything that plays the game, and every change to its seats
-    /// but a claim, goes through `apply`, which moves the version itself, once
-    /// per accepted command.
-    fn mark_changed(&mut self) {
-        self.version += 1;
-    }
-
-    /// Attach a player to a seat — the second half of accepting an invitation,
-    /// once `claim_invitation` has decided who won the race for it. **Still
-    /// outside `apply`, until step 4b** moves the invitations in: the
-    /// invitation's row is decided in the database, which `apply` cannot reach.
-    ///
-    /// A method rather than a handler-side mutation, and that is the whole
-    /// point. Every mutation must bump `version`, because the client applies
-    /// an incoming state only on a strictly greater one
-    /// (`should_apply_update`).
-    ///
-    /// Returns `false` if there is no such seat, or it is not `Invited`,
-    /// leaving the game untouched.
-    pub fn claim_seat(&mut self, seat_number: u8, player_id: String, display_name: String) -> bool {
-        let claimed = match self
-            .seats
-            .iter_mut()
-            .find(|seat| seat.number == seat_number && seat.is_pending())
-        {
-            Some(seat) => {
-                seat.player = Some(PlayerId(player_id));
-                seat.state = SeatState::Claimed;
-                seat.display_name = display_name;
-                true
-            }
-            None => false,
-        };
-        if claimed {
-            self.mark_changed();
-        }
-        claimed
-    }
-
-    /// Detach a deleted account from this game: unclaim any seats it held,
-    /// and clear `creator_player_id` if it created the game. **Still outside
-    /// `apply`**: 71-03 gives an account's deletion no message, because the
-    /// deletion itself is refused while the account holds a game (DEL-2) once
-    /// WP A's migration lands.
-    ///
-    /// A seat that was held or was waiting on the account becomes `Withdrawn`
-    /// and names nobody, which is what "unclaimed" means now that a seat is
-    /// never put back; a seat already spent or in play keeps its state and
-    /// loses the name.
-    ///
-    /// **Clearing the creator matters.** `caller_may_manage_game` matches
-    /// `caller_player_id == Some(creator_id)`, so a creator id pointing at a
-    /// deleted account can never be matched again — the game could never be
-    /// started, aborted, or have its seats changed. `caller_may_manage_game`
-    /// already handles a creatorless game deliberately, falling back to "any
-    /// claimed-seat owner", so clearing it puts the game onto that path
-    /// instead of into a dead end.
-    ///
-    /// Games are kept rather than deleted: other players' history is not the
-    /// deleted account's to destroy.
-    ///
-    /// Returns whether anything changed, so the caller only persists and
-    /// broadcasts the games that actually did.
-    pub fn release_player(&mut self, player_id: &str) -> bool {
-        let mut changed = false;
-        for seat in &mut self.seats {
-            let names_them = seat.player.as_ref().is_some_and(|p| p.0 == player_id);
-            let addressed = matches!(
-                &seat.state,
-                SeatState::Invited { addressee: Some(a), .. } if a.0 == player_id
-            );
-            if !names_them && !addressed {
-                continue;
-            }
-            seat.player = None;
-            if matches!(seat.state, SeatState::Claimed | SeatState::Invited { .. }) {
-                seat.state = SeatState::Withdrawn;
-            }
-            changed = true;
-        }
-        if self.creator_player_id.as_deref() == Some(player_id) {
-            self.creator_player_id = None;
-            changed = true;
-        }
-        if changed {
-            self.mark_changed();
-        }
-        changed
-    }
-
     /// Whether this account holds a seat in a game that is under way. Used to
     /// refuse deleting an account mid-game: an unclaimed seat cannot take its
     /// turn, so the game waits on it until the move time limit retires the
@@ -845,9 +696,15 @@ impl GameSession {
             participants: self
                 .seats
                 .iter()
-                // The status of an invitation is not in a list-view summary, but
-                // a spent seat says so.
-                .map(|seat| self.participant_dto(seat))
+                // A pending invitation is not in a list-view summary, but a
+                // spent seat says so.
+                .map(|seat| {
+                    let mut participant = self.participant_dto(seat);
+                    if participant.invitation_status == Some(SeatInvitationStatus::Pending) {
+                        participant.invitation_status = None;
+                    }
+                    participant
+                })
                 .collect(),
             last_activity_at,
             move_time_limit_seconds: self.move_time_limit_seconds,
@@ -864,14 +721,22 @@ impl GameSession {
         }
     }
 
+    /// Every seat as the old DTO shows it, `invitation_status` included.
+    pub fn participant_dtos(&self) -> Vec<ParticipantDto> {
+        self.seats
+            .iter()
+            .map(|seat| self.participant_dto(seat))
+            .collect()
+    }
+
     /// One seat as the old DTO shows it. The old DTO is a flat record, so a
     /// seat's state is flattened into it, and it goes at step 10.
     ///
     /// - `player_id` is the seat's holder: a seat invited, declined or
     ///   withdrawn shows nobody, as an unclaimed seat always did.
-    /// - A spent seat's `invitation_status` is `Rejected`; any other seat's is
-    ///   filled in afterward by [`attach_invitation_status`], only by handlers
-    ///   where it is meaningful.
+    /// - `invitation_status` is the seat's own state: `Pending` while it is
+    ///   `Invited` (every invited seat's invitation is sent when it is added),
+    ///   `Rejected` once spent, and `None` for a seat nobody is waiting on.
     /// - `resigned` is a seat that left, and every seat of an aborted game,
     ///   which the old abort marked and the seat no longer says.
     /// - `rating_before`, `rating_after` and `current_rating` are filled in
@@ -886,7 +751,13 @@ impl GameSession {
             player_id: seat.holder().map(str::to_string),
             engine_id: seat.engine_id.clone(),
             score: seat.score(),
-            invitation_status: seat.is_spent().then_some(SeatInvitationStatus::Rejected),
+            invitation_status: match seat.state {
+                SeatState::Invited { .. } if seat.kind == SeatKind::Human => {
+                    Some(SeatInvitationStatus::Pending)
+                }
+                SeatState::Declined | SeatState::Withdrawn => Some(SeatInvitationStatus::Rejected),
+                _ => None,
+            },
             invited_email: seat.invited_email().map(str::to_string),
             rating_before: None,
             rating_after: None,
@@ -2163,21 +2034,6 @@ mod tests {
         rack
     }
 
-    /// Alice holds seat 0 and seat 1 is open to anyone.
-    fn game_with_an_open_seat() -> GameSession {
-        GameSession::new(
-            "game-open".to_string(),
-            vec![
-                participant(0, SeatKind::Human, Some("alice")),
-                Seat::invited(Invitation::Open, "Open seat".to_string()),
-            ],
-            Some("alice".to_string()),
-            42,
-            VariantRules::official(),
-            3600,
-        )
-    }
-
     fn two_human_game(creator_player_id: Option<&str>) -> GameSession {
         GameSession::new(
             "game-1".to_string(),
@@ -2421,43 +2277,17 @@ mod tests {
         );
     }
 
-    /// Claiming a seat must bump `version`, or no client ever sees it.
-    ///
-    /// The client applies an incoming state only on a strictly greater
-    /// version, and that guard is on *every* incoming DTO — so an unbumped
-    /// change is invisible over the WebSocket and invisible to an explicit
-    /// refetch alike. Observed in preview: a second tab kept showing
-    /// "Invited — awaiting response" after the invitation had been accepted,
-    /// and only a full page reload corrected it.
-    #[test]
-    fn claiming_a_seat_bumps_the_version() {
-        let mut game = game_with_an_open_seat();
-        let before = game.version;
-
-        assert!(game.claim_seat(1, "bob".to_string(), "Bob".to_string()));
-
-        assert!(
-            game.version > before,
-            "version must increase or the change reaches no client: {before} -> {}",
-            game.version
-        );
-        assert_eq!(game.seats[1].holder(), Some("bob"));
-        assert_eq!(game.seats[1].state, SeatState::Claimed);
-        assert_eq!(game.seats[1].display_name, "Bob");
-    }
-
-    /// An unknown seat leaves the game untouched — including the version, so
-    /// a failed claim does not trigger a pointless reload everywhere.
-    #[test]
-    fn claiming_an_unknown_seat_changes_nothing() {
-        let mut game = game_with_an_open_seat();
-        let before = game.version;
-
-        assert!(!game.claim_seat(99, "bob".to_string(), "Bob".to_string()));
-        // A seat that is not pending cannot be claimed either.
-        assert!(!game.claim_seat(0, "bob".to_string(), "Bob".to_string()));
-
-        assert_eq!(game.version, before);
+    /// Whether the deletion of this account changed the game.
+    fn released(game: &mut GameSession, player: &str) -> bool {
+        game.apply(
+            GameCommand::System(SystemMessage::AccountDeleted {
+                player: PlayerId(player.to_string()),
+            }),
+            NOW,
+        )
+        .unwrap()
+        .event
+        .is_some()
     }
 
     /// A deleted creator must not leave the game unmanageable.
@@ -2471,7 +2301,7 @@ mod tests {
     fn releasing_a_player_clears_the_creator_and_their_seats() {
         let mut game = two_human_game(Some("alice"));
 
-        assert!(game.release_player("alice"));
+        assert!(released(&mut game, "alice"));
 
         assert_eq!(game.creator_player_id, None, "creator must be cleared");
         assert_eq!(game.seats[0].player, None, "the seat names nobody");
@@ -2489,7 +2319,7 @@ mod tests {
         let mut game = two_human_game(Some("alice"));
         let before = game.version;
 
-        assert!(game.release_player("alice"));
+        assert!(released(&mut game, "alice"));
 
         assert!(game.version > before);
     }
@@ -2502,7 +2332,7 @@ mod tests {
         let mut game = two_human_game(Some("alice"));
         let before = game.version;
 
-        assert!(!game.release_player("nobody"));
+        assert!(!released(&mut game, "nobody"));
 
         assert_eq!(game.version, before);
         assert_eq!(game.creator_player_id.as_deref(), Some("alice"));

@@ -145,15 +145,7 @@ pub(crate) async fn admin_delete_user(
 
         let mut blocking: Vec<api::AdminGameSummaryDto> = Vec::new();
         for (status, game) in attached.into_iter().chain(mentioned) {
-            // Each seat's invitation status comes from the invitations table,
-            // not the session, so it has to be filled in — without it every
-            // empty seat reads "unclaimed", and a seat somebody turned down
-            // looks like one nobody was ever asked about.
-            let mut dto = game;
-            let invitations = persistence::get_invitations_for_game(&state.db, &dto.id)
-                .await
-                .map_err(ApiProblem::from_sqlx)?;
-            crate::game_state::attach_invitation_status(&mut dto.participants, &invitations);
+            let dto = game;
             blocking.push(api::AdminGameSummaryDto {
                 created_at: created_at.get(&dto.id).copied().unwrap_or(0),
                 last_activity_at: last_activity.get(&dto.id).copied().unwrap_or(0),
@@ -222,7 +214,7 @@ pub(crate) async fn admin_delete_user(
     // `delete_player` nulls `game_participants.player_id` in the database, but
     // every loaded `GameSession` is a separate in-memory copy — and the
     // creator id lives in `snapshot_json` rather than a column, so SQL cannot
-    // reach it at all. `release_player` does both, bumps the version so
+    // reach it at all. `apply` of `AccountDeleted` does both, bumps the version so
     // clients actually see the seat become unclaimed, and reports whether
     // anything changed so only affected games are written and announced.
     let mut touched = Vec::new();
@@ -230,7 +222,13 @@ pub(crate) async fn admin_delete_user(
         let Some(mut game) = lock_handle(handle).await else {
             continue;
         };
-        if game.release_player(&player_id) {
+        let applied = game.apply(
+            GameCommand::System(SystemMessage::AccountDeleted {
+                player: PlayerId(player_id.clone()),
+            }),
+            now_unix_seconds(),
+        );
+        if matches!(applied, Ok(ref applied) if applied.event.is_some()) {
             if let Err(error) = persistence::save_game(&state.db, &game).await {
                 tracing::error!(game_id = %game.id, %error, "failed to persist user deletion");
             }
@@ -371,19 +369,8 @@ pub(crate) async fn admin_list_games(
             status: game.status,
             created_at: created_at.get(&game.id).copied().unwrap_or(0),
             last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),
-            // Each seat's invitation status is filled in below, per game.
-            participants: game.to_summary_dto(0).participants,
+            participants: game.participant_dtos(),
         });
-    }
-    // Each seat's invitation status lives in its own table, so it has to be
-    // filled in per game. Left out while this column showed names only; now
-    // that an empty seat says which kind of empty it is, leaving it out made
-    // a declined seat look like one nobody had been asked about.
-    for summary in &mut summaries {
-        let invitations = persistence::get_invitations_for_game(&state.db, &summary.id)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        crate::game_state::attach_invitation_status(&mut summary.participants, &invitations);
     }
     summaries.sort_by_key(|s| std::cmp::Reverse(s.created_at));
 
@@ -404,10 +391,10 @@ pub(crate) async fn admin_delete_game(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Directly marks a game `Finished` without going through per-seat
-/// resignation — for an operator to clear out a stuck or abandoned game
-/// (e.g. a human seat that will never act again). Doesn't touch scores or
-/// `winner_seat`. Rejects a game that has already ended (see
+/// Force-ends a game without going through per-seat resignation — for an
+/// operator to clear out a stuck or abandoned game (e.g. a human seat that
+/// will never act again). A game not started is aborted (GAME-11); one in play
+/// is finished with its scores and `winner_seat` as they stand. Rejects a game that has already ended (see
 /// `SystemMessage::AdminForceEnd`) rather than overwriting its result.
 pub(crate) async fn admin_force_end_game(
     State(state): State<AppState>,

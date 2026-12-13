@@ -26,8 +26,8 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::game_state::{
-    ApplyError, EngineRegistry, GameCommand, GameSession, Invitation, MINIMUM_SEATS, Refusal,
-    Resolved, Seat, SystemMessage, ViewerAccess, attach_invitation_status, move_candidate_from_dto,
+    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, MINIMUM_SEATS,
+    Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess, move_candidate_from_dto,
     now_unix_seconds, redact_game_state, resolve_viewer_access, search_engine, tile_from_dto,
 };
 use crate::persistence;

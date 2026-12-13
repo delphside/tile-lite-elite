@@ -212,6 +212,34 @@ impl Seat {
         }
     }
 
+    /// How an `Invited` seat is to be filled, as `viewer` may see it
+    /// (71-04, *Who may accept*; INV-6): a seat by name shows its player to
+    /// everybody, a seat by email its addressee to that player alone and the
+    /// address the creator typed to the creator alone, and an open seat shows
+    /// neither. **Never the invitation's ID**, which a link claims with: the
+    /// view type has no place for it. `None` for a seat that is not `Invited`.
+    pub fn invitation_seen_by(
+        &self,
+        viewer: Option<&PlayerId>,
+        viewer_is_creator: bool,
+    ) -> Option<game_wire::Invitation> {
+        let SeatState::Invited { addressee, .. } = &self.state else {
+            return None;
+        };
+        Some(match self.invitation.as_ref()? {
+            Invitation::ByName { player } => game_wire::Invitation::ByName {
+                addressee: player.clone(),
+            },
+            Invitation::ByEmail { email } => game_wire::Invitation::Email {
+                addressee: addressee
+                    .clone()
+                    .filter(|addressee| viewer == Some(addressee)),
+                address: viewer_is_creator.then(|| email.clone()),
+            },
+            Invitation::Open => game_wire::Invitation::Open,
+        })
+    }
+
     /// The invitation ID, while the seat is waiting on one.
     pub fn pending_invitation(&self) -> Option<&InvitationId> {
         match &self.state {

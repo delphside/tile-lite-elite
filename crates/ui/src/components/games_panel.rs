@@ -1204,6 +1204,8 @@ fn player_table(
         let cell = last_move_cell(moves, participant.seat_number);
         let seat_number = participant.seat_number;
         let is_claimed = participant.player_id.is_some();
+        let is_spent = participant.invitation_status == Some(SeatInvitationStatus::Rejected)
+            && !is_claimed;
 
         let manage_cell = if game_status == GameStatus::Waiting {
             let status_label = participant.invitation_status.map(seat_invitation_status_label);
@@ -1211,8 +1213,10 @@ fn player_table(
                 if let Some(label) = status_label {
                     span { class: "player-table-invitation-status", "{label}" }
                 }
-                if viewer_is_creator && !is_creators_seat {
-                    if matches!(participant.invitation_status, Some(SeatInvitationStatus::NotSent) | Some(SeatInvitationStatus::Rejected)) {
+                // A spent seat is final until the start drops it: it cannot be
+                // sent again or removed again, so it has no buttons.
+                if viewer_is_creator && !is_creators_seat && !is_spent {
+                    if matches!(participant.invitation_status, Some(SeatInvitationStatus::NotSent)) {
                         button {
                             class: "toggle-button toggle-button-muted",
                             onclick: move |_| on_send_invitation.call(seat_number),
@@ -1805,10 +1809,15 @@ fn seat_draft_kind_label(kind: AdditionalSeatKind) -> &'static str {
 /// invitation has been responded to (accepted or the seat otherwise
 /// filled) — an unclaimed `Open` or unaccepted `Named` seat keeps it at
 /// plain "Waiting".
+///
+/// A spent seat (declined or withdrawn) is never filled and the start drops
+/// it, so it does not hold the game back.
 fn is_ready_to_start(participants: &[ParticipantDto]) -> bool {
-    participants
-        .iter()
-        .all(|p| p.kind == SeatKind::Engine || p.player_id.is_some())
+    participants.iter().all(|p| {
+        p.kind == SeatKind::Engine
+            || p.player_id.is_some()
+            || p.invitation_status == Some(SeatInvitationStatus::Rejected)
+    })
 }
 
 /// True if this game has a chat message this device hasn't marked as seen
@@ -2104,6 +2113,17 @@ mod tests {
             participant(SeatKind::Human, None),
         ];
         assert!(!is_ready_to_start(&participants));
+    }
+
+    #[test]
+    fn a_spent_seat_does_not_hold_the_start_back() {
+        let mut spent = participant(SeatKind::Human, None);
+        spent.invitation_status = Some(SeatInvitationStatus::Rejected);
+        let participants = vec![participant(SeatKind::Human, Some("p1")), spent.clone()];
+        assert!(is_ready_to_start(&participants));
+        let mut pending = participant(SeatKind::Human, None);
+        pending.invitation_status = Some(SeatInvitationStatus::Pending);
+        assert!(!is_ready_to_start(&[spent, pending]));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::str::FromStr;
 use crate::game_state::{
     ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, board_from_dto, now_unix_seconds,
 };
+use game_wire::SeatId;
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
 
 mod snapshot_seats;
@@ -432,14 +433,43 @@ pub async fn load_game(pool: &Pool<Sqlite>, id: &str) -> Result<Option<GameSessi
         .fetch_optional(pool)
         .await?;
 
-    row.map(|row| session_from_snapshot_json(&row.get::<String, _>(0)))
-        .transpose()
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let json = row.get::<String, _>(0);
+    // Only a snapshot from before `schema_version` needs the rows, to say what
+    // it did not; a newer one holds each invitation's ID itself.
+    let invitations = if snapshot_is_legacy(&json) {
+        get_invitations_for_game(pool, id).await?
+    } else {
+        Vec::new()
+    };
+    session_from_snapshot_json_with(&json, &invitations).map(Some)
+}
+
+fn snapshot_is_legacy(json: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Versioned {
+        #[serde(default)]
+        schema_version: u32,
+    }
+    serde_json::from_str::<Versioned>(json).is_ok_and(|v| v.schema_version == 0)
 }
 
 /// Reads a game's `snapshot_json` in whichever shape it was written, by its
 /// `schema_version` (see [`snapshot_seats`]). A version this code does not know
 /// is an error naming it, not a missing field.
+#[cfg(test)]
 pub(crate) fn session_from_snapshot_json(json: &str) -> Result<GameSession, sqlx::Error> {
+    session_from_snapshot_json_with(json, &[])
+}
+
+/// [`session_from_snapshot_json`], given the game's `game_invitations` rows
+/// for a snapshot that predates `schema_version` to read its seats against.
+fn session_from_snapshot_json_with(
+    json: &str,
+    invitations: &[InvitationRecord],
+) -> Result<GameSession, sqlx::Error> {
     #[derive(Deserialize)]
     struct Versioned {
         #[serde(default)]
@@ -463,6 +493,7 @@ pub(crate) fn session_from_snapshot_json(json: &str) -> Result<GameSession, sqlx
                 status: persisted.status,
                 turn: persisted.turn_number,
                 moves: &persisted.moves,
+                invitations,
             },
             persisted.participants,
         ),
@@ -1424,7 +1455,13 @@ pub struct InvitationRecord {
     /// player, first to accept claims the seat.
     pub invited_player_id: Option<String>,
     pub inviting_player_id: String,
-    pub seat_number: u8,
+    /// The seat's **id**, in the column that was the seat's number: a seat's
+    /// number moves when the roster is reordered and at the start, its id never
+    /// does (71-04, *Start is the last moment renumbering is free*). A row
+    /// written before the seat had an id holds the number the seat had then,
+    /// which is the id the same seat is given when its game is loaded
+    /// ([`seats_from_legacy`]), so no row needs rewriting.
+    pub seat_id: SeatId,
     pub status: String,
     pub created_at: i64,
     pub responded_at: Option<i64>,
@@ -1443,7 +1480,7 @@ fn invitation_from_row(row: sqlx::sqlite::SqliteRow) -> InvitationRecord {
         game_id: row.get(1),
         invited_player_id: row.get(2),
         inviting_player_id: row.get(3),
-        seat_number: row.get::<i64, _>(4) as u8,
+        seat_id: SeatId(row.get::<i64, _>(4) as u32),
         status: row.get(5),
         created_at: row.get(6),
         responded_at: row.get(7),
@@ -1459,7 +1496,7 @@ pub async fn create_invitation(
     game_id: &str,
     invited_player_id: Option<&str>,
     inviting_player_id: &str,
-    seat_number: u8,
+    seat_id: SeatId,
     invited_email: Option<&str>,
 ) -> Result<InvitationRecord, sqlx::Error> {
     let now = now_unix_seconds();
@@ -1471,7 +1508,7 @@ pub async fn create_invitation(
     .bind(game_id)
     .bind(invited_player_id)
     .bind(inviting_player_id)
-    .bind(seat_number as i64)
+    .bind(seat_id.0 as i64)
     .bind(now)
     .bind(invited_email)
     .execute(pool)
@@ -1482,7 +1519,7 @@ pub async fn create_invitation(
         game_id: game_id.to_string(),
         invited_player_id: invited_player_id.map(str::to_string),
         inviting_player_id: inviting_player_id.to_string(),
-        seat_number,
+        seat_id,
         status: "pending".to_string(),
         created_at: now,
         responded_at: None,
@@ -1598,14 +1635,14 @@ pub async fn get_invitation_by_id(
 pub async fn get_pending_invitation_for_seat(
     pool: &Pool<Sqlite>,
     game_id: &str,
-    seat_number: u8,
+    seat_id: SeatId,
 ) -> Result<Option<InvitationRecord>, sqlx::Error> {
     let row = sqlx::query(&format!(
         "select {INVITATION_COLUMNS} from game_invitations
          where game_id = ?1 and seat_number = ?2 and status = 'pending'"
     ))
     .bind(game_id)
-    .bind(seat_number as i64)
+    .bind(seat_id.0 as i64)
     .fetch_optional(pool)
     .await?;
 
@@ -1627,94 +1664,30 @@ pub async fn update_invitation_status(
     Ok(())
 }
 
-/// Every seat after a removed one shifts down by one index (see
-/// `GameSession::remove_seat`'s doc comment on why seat numbers must stay
-/// contiguous) — this keeps every invitation row (`game_invitations.
-/// seat_number`, for *any* status, not just live ones, so history stays
-/// accurate too) pointing at the same seat it always did, under its new
-/// number. Called once per removal, right alongside `save_game`, inside
-/// the same handler that called `GameSession::remove_seat`.
-pub async fn shift_invitation_seat_numbers_down(
+/// Records the answer to an invitation: its status, when, and who the
+/// invitation turned out to be for. The race for a seat is decided in
+/// `apply`, under the game's lock, so this only writes what happened.
+/// `invited_player_id` is set where it was empty (an open or an emailed
+/// invitation, once somebody takes it) and never changed once set.
+pub async fn record_invitation_answer(
     pool: &Pool<Sqlite>,
-    game_id: &str,
-    removed_seat_number: u8,
+    id: &str,
+    status: &str,
+    answered_by: &str,
 ) -> Result<(), sqlx::Error> {
+    let now = now_unix_seconds();
     sqlx::query(
-        "update game_invitations set seat_number = seat_number - 1
-         where game_id = ?1 and seat_number > ?2",
+        "update game_invitations
+         set status = ?1, responded_at = ?2, invited_player_id = coalesce(invited_player_id, ?3)
+         where id = ?4",
     )
-    .bind(game_id)
-    .bind(removed_seat_number as i64)
+    .bind(status)
+    .bind(now)
+    .bind(answered_by)
+    .bind(id)
     .execute(pool)
     .await?;
     Ok(())
-}
-
-pub enum ClaimInvitationError {
-    NotFound,
-    /// Already responded to (accepted/rejected/cancelled) or, for an open
-    /// invitation, already claimed by someone else in a race.
-    NoLongerAvailable,
-    /// A named invitation belongs to a specific player; anyone else trying
-    /// to accept it hits this instead of silently taking their seat.
-    NotYourInvitation,
-}
-
-/// Atomically accepts an invitation and reports who now owns it. Race-safe
-/// for open invitations: the `where status = 'pending'` guard means if two
-/// players accept the same open seat at once, only the first `UPDATE` finds
-/// a matching row — the second sees 0 rows affected and gets
-/// `NoLongerAvailable` instead of silently overwriting the first claim.
-pub async fn claim_invitation(
-    pool: &Pool<Sqlite>,
-    invitation_id: &str,
-    claimant_player_id: &str,
-) -> Result<InvitationRecord, ClaimInvitationError> {
-    let existing = sqlx::query(&format!(
-        "select {INVITATION_COLUMNS} from game_invitations where id = ?1"
-    ))
-    .bind(invitation_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|_| ClaimInvitationError::NotFound)?
-    .map(invitation_from_row)
-    .ok_or(ClaimInvitationError::NotFound)?;
-
-    // Only check "is this actually your invitation" while it's still
-    // pending. Once accepted, an open invitation's `invited_player_id` has
-    // been backfilled to whoever claimed it — checking that here would
-    // misreport a late second acceptor as "not your invitation" instead of
-    // "no longer available".
-    if existing.status == "pending"
-        && let Some(named) = &existing.invited_player_id
-        && named != claimant_player_id
-    {
-        return Err(ClaimInvitationError::NotYourInvitation);
-    }
-
-    let now = now_unix_seconds();
-    let result = sqlx::query(
-        "update game_invitations
-         set status = 'accepted', responded_at = ?1, invited_player_id = coalesce(invited_player_id, ?2)
-         where id = ?3 and status = 'pending'",
-    )
-    .bind(now)
-    .bind(claimant_player_id)
-    .bind(invitation_id)
-    .execute(pool)
-    .await
-    .map_err(|_| ClaimInvitationError::NoLongerAvailable)?;
-
-    if result.rows_affected() == 0 {
-        return Err(ClaimInvitationError::NoLongerAvailable);
-    }
-
-    Ok(InvitationRecord {
-        invited_player_id: Some(claimant_player_id.to_string()),
-        status: "accepted".to_string(),
-        responded_at: Some(now),
-        ..existing
-    })
 }
 
 fn status_name(status: &GameStatus) -> &'static str {

@@ -13,6 +13,7 @@ use rules_shared::Rack;
 use serde::{Deserialize, Serialize};
 
 use crate::game_state::{Invitation, InvitationId, MoveRecord, Seat, SeatState};
+use crate::persistence::InvitationRecord;
 
 /// The `schema_version` this code writes.
 pub(super) const SCHEMA_VERSION: u32 = 1;
@@ -197,6 +198,10 @@ pub(super) struct LegacyGame<'a> {
     /// `turn_number`: 1 or more once the game has started, and never put back.
     pub turn: i64,
     pub moves: &'a [MoveRecord],
+    /// The game's `game_invitations` rows, which say what the old snapshot
+    /// did not: who a named seat was for, and how each unclaimed seat's
+    /// invitation ended.
+    pub invitations: &'a [InvitationRecord],
 }
 
 /// Reads the old flat seats into the model. The old seat said less than the
@@ -206,11 +211,16 @@ pub(super) struct LegacyGame<'a> {
 /// - **Seat ids** are the old seat numbers, which were the only name a seat
 ///   had.
 /// - **A game not started**: a seat with a player, or an engine, is `Claimed`;
-///   a human seat with none is `Invited`, its invitation `ByEmail` where it
-///   kept the address and `Open` otherwise, because the snapshot never said
-///   which account a named seat was for (that was the `game_invitations` row's
-///   to say). Its invitation ID is derived from the game and the seat, and
-///   step 4b ties it to the row.
+///   a human seat with none is read from its latest `game_invitations` row
+///   (keyed by the seat's number, which is the id given here):
+///   - *pending*: `Invited`, under the row's ID, `ByName` and addressed to the
+///     row's player where it names one, otherwise `ByEmail` where it kept the
+///     address and `Open`;
+///   - *rejected*: `Declined`, naming the player who said no;
+///   - *cancelled*: `Withdrawn`;
+///   - no row, a seat the creator staged and never sent: `Invited` as a
+///     pending one, `ByEmail` where it kept the address and `Open` otherwise,
+///     under an ID derived from the game and the seat.
 /// - **A game started**: a seat that left is `Departed`, how it left read from
 ///   the move that recorded it (no such move: resigned); any other is
 ///   `Playing`. An aborted game's seats all carried `resigned`, which said
@@ -247,21 +257,59 @@ pub(super) fn seats_from_legacy(game: &LegacyGame<'_>, old: Vec<LegacyParticipan
                 .invited_email
                 .clone()
                 .map(|email| Invitation::ByEmail { email });
-            let (state, invitation) = if !started && unclaimed_human {
-                (
-                    SeatState::Invited {
-                        id: InvitationId(format!("{}-seat-{index}", game.game_id)),
-                        addressee: None,
+            let latest_row = game
+                .invitations
+                .iter()
+                .filter(|row| row.seat_id == SeatId(index as u32))
+                .max_by_key(|row| row.created_at);
+            let (state, invitation, player) = if !started && unclaimed_human {
+                let row_player = latest_row
+                    .and_then(|row| row.invited_player_id.clone())
+                    .map(PlayerId);
+                let unnamed = || match &p.invited_email {
+                    Some(email) => Invitation::ByEmail {
+                        email: email.clone(),
                     },
-                    Some(match &p.invited_email {
-                        Some(email) => Invitation::ByEmail {
-                            email: email.clone(),
+                    None => Invitation::Open,
+                };
+                match latest_row.map(|row| row.status.as_str()) {
+                    Some("rejected") => (SeatState::Declined, Some(unnamed()), row_player),
+                    Some("cancelled") => (SeatState::Withdrawn, Some(unnamed()), row_player),
+                    Some("pending") => match row_player {
+                        Some(named) => (
+                            SeatState::Invited {
+                                id: InvitationId(latest_row.expect("a row").id.clone()),
+                                addressee: Some(named.clone()),
+                            },
+                            Some(Invitation::ByName {
+                                player: named.clone(),
+                            }),
+                            Some(named),
+                        ),
+                        None => (
+                            SeatState::Invited {
+                                id: InvitationId(latest_row.expect("a row").id.clone()),
+                                addressee: None,
+                            },
+                            Some(unnamed()),
+                            None,
+                        ),
+                    },
+                    _ => (
+                        SeatState::Invited {
+                            id: InvitationId(format!("{}-seat-{index}", game.game_id)),
+                            addressee: None,
                         },
-                        None => Invitation::Open,
-                    }),
-                )
+                        Some(unnamed()),
+                        None,
+                    ),
+                }
             } else if !started {
-                (SeatState::Claimed, kept_address)
+                (
+                    SeatState::Claimed,
+                    kept_address,
+                    p.player_id.clone().map(PlayerId),
+                )
             } else if has_left {
                 (
                     SeatState::Departed {
@@ -269,6 +317,7 @@ pub(super) fn seats_from_legacy(game: &LegacyGame<'_>, old: Vec<LegacyParticipan
                         how: exit.unwrap_or(Departure::Resigned),
                     },
                     kept_address,
+                    p.player_id.clone().map(PlayerId),
                 )
             } else {
                 (
@@ -277,12 +326,13 @@ pub(super) fn seats_from_legacy(game: &LegacyGame<'_>, old: Vec<LegacyParticipan
                         score: p.score,
                     },
                     kept_address,
+                    p.player_id.clone().map(PlayerId),
                 )
             };
             Seat {
                 id: SeatId(index as u32),
                 number: p.seat_number,
-                player: p.player_id.map(PlayerId),
+                player,
                 invitation,
                 state,
                 hidden_by_player: p.removed_by_player,
@@ -301,7 +351,9 @@ mod tests {
 
     use super::*;
     use crate::game_state::{GameCommand, GameSession};
-    use crate::persistence::{session_from_snapshot_json, snapshot_json};
+    use crate::persistence::{
+        session_from_snapshot_json, session_from_snapshot_json_with, snapshot_json,
+    };
     use game_wire::GameMessage;
     use rules_shared::VariantRules;
     use serde_json::{Value, json};
@@ -564,6 +616,121 @@ mod tests {
         );
         let seats = seats_of(&json);
         assert!(seats.iter().all(Seat::is_playing), "{seats:?}");
+    }
+
+    fn row(
+        id: &str,
+        seat: u32,
+        status: &str,
+        player: Option<&str>,
+        created_at: i64,
+    ) -> InvitationRecord {
+        InvitationRecord {
+            id: id.to_string(),
+            game_id: "old3".to_string(),
+            invited_player_id: player.map(str::to_string),
+            inviting_player_id: "alice".to_string(),
+            seat_id: SeatId(seat),
+            status: status.to_string(),
+            created_at,
+            responded_at: None,
+            invited_email: None,
+        }
+    }
+
+    /// 71-08: an old database's seats are read against the rows keyed by the
+    /// seat's old number, which is the id the seat is given, so no row is
+    /// rewritten and none is lost.
+    #[test]
+    fn an_old_waiting_game_reads_each_unclaimed_seat_from_its_latest_invitation_row() {
+        let game = GameSession::new(
+            "old3".to_string(),
+            vec![Seat::claimed(None, "x".into(), SeatKind::Human, None); 6],
+            Some("alice".to_string()),
+            3,
+            VariantRules::official(),
+            3600,
+        );
+        let mut email = old_participant(2, "human", None, false);
+        email["invited_email"] = json!("e@example.com");
+        let json = old_shape(
+            &game,
+            json!([
+                old_participant(0, "human", Some("alice"), false),
+                old_participant(1, "human", None, false),
+                email,
+                old_participant(3, "human", None, false),
+                old_participant(4, "human", None, false),
+                old_participant(5, "human", None, false),
+            ]),
+        );
+        let rows = [
+            row("named", 1, "pending", Some("bob"), 10),
+            row("emailed", 2, "pending", None, 10),
+            // Said no, then was sent again: the latest row is the live one.
+            row("said-no", 3, "rejected", Some("carol"), 10),
+            row("again", 3, "pending", Some("carol"), 20),
+            row("withdrawn", 4, "cancelled", None, 10),
+            // Seat 5 was staged and never sent: no row.
+        ];
+
+        let seats = session_from_snapshot_json_with(&json, &rows)
+            .unwrap()
+            .seats()
+            .to_vec();
+
+        assert_eq!(
+            seats[1].state,
+            SeatState::Invited {
+                id: InvitationId("named".into()),
+                addressee: Some(PlayerId("bob".into())),
+            }
+        );
+        assert_eq!(
+            seats[1].invitation,
+            Some(Invitation::ByName {
+                player: PlayerId("bob".into())
+            })
+        );
+        assert_eq!(seats[1].player, Some(PlayerId("bob".into())));
+        assert_eq!(
+            seats[2].state,
+            SeatState::Invited {
+                id: InvitationId("emailed".into()),
+                addressee: None,
+            }
+        );
+        assert_eq!(seats[2].invited_email(), Some("e@example.com"));
+        assert_eq!(
+            seats[3].pending_invitation(),
+            Some(&InvitationId("again".into()))
+        );
+        assert_eq!(seats[3].player, Some(PlayerId("carol".into())));
+        assert_eq!(seats[4].state, SeatState::Withdrawn);
+        assert!(seats[4].is_spent());
+        assert_eq!(
+            seats[5].pending_invitation(),
+            Some(&InvitationId("old3-seat-5".into())),
+            "a seat never sent keeps the ID derived for it"
+        );
+        assert_eq!(seats[5].invitation, Some(Invitation::Open));
+
+        // A rejected row alone spends the seat and keeps who said no.
+        let declined = session_from_snapshot_json_with(&json, &[rows[2].clone()]).unwrap();
+        assert_eq!(declined.seats()[3].state, SeatState::Declined);
+        assert_eq!(declined.seats()[3].player, Some(PlayerId("carol".into())));
+        assert_eq!(declined.seats()[3].holder(), None);
+    }
+
+    /// Rows say nothing about a game in play, or about a snapshot that already
+    /// holds each seat's invitation.
+    #[test]
+    fn the_rows_are_not_read_for_a_game_in_play_or_a_newer_snapshot() {
+        let game = game_with_every_kind_of_seat();
+        let json = snapshot_json(&game);
+        let rows = [row("x", 1, "rejected", Some("bob"), 1)];
+        let loaded = session_from_snapshot_json_with(&json, &rows).unwrap();
+        assert_eq!(loaded.seats(), game.seats());
     }
 
     #[test]

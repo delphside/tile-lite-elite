@@ -326,12 +326,10 @@ pub struct ParticipantDto {
     pub current_rating: Option<f64>,
     /// `None` for an Engine seat or any already-claimed Human seat (the
     /// creator's own seat, or an accepted invitee) — there's no invitation
-    /// lifecycle left to report. `Some(...)` for an unclaimed Human seat,
-    /// reflecting its most recent invitation (or lack of one). Only
-    /// populated by handlers where it's meaningful (a `Waiting` game) —
-    /// see `attach_invitation_status` in `server-game`; elsewhere this is
-    /// always `None`, which is also correct there (every seat is claimed
-    /// once a game is `Active`, since `start_game` requires full seating).
+    /// lifecycle left to report. `Some(...)` for a Human seat still waiting
+    /// on its invitation (`Pending`) and for one spent (`Rejected`), read
+    /// from the seat's own state. Never in a `GameSummaryDto`, except for a
+    /// spent seat.
     pub invitation_status: Option<SeatInvitationStatus>,
     /// Set only for a seat created with `SeatClaim::Email`, and only until
     /// claimed — the address the join link was sent to, so the creator's
@@ -350,17 +348,17 @@ pub struct ParticipantDto {
     pub resigned: bool,
 }
 
-/// A `Waiting` game's unclaimed-seat lifecycle, inferred from that seat's
-/// most recent `game_invitations` row (see `persistence::InvitationRecord`)
-/// — not stored redundantly on the seat itself, so there's exactly one
-/// source of truth. Deliberately excludes `Accepted`/`Cancelled`: an
-/// accepted invitation means the seat is claimed (`ParticipantDto.player_id`
-/// is `Some`, `invitation_status` is `None` instead), and a cancelled one
-/// means the seat no longer exists at all (removing a seat deletes it).
+/// A `Waiting` game's unclaimed-seat lifecycle, read from the seat's own
+/// state (the seat is the one source of truth; `game_invitations` records who
+/// was asked). Deliberately excludes `Accepted`/`Cancelled`: an accepted
+/// invitation means the seat is claimed (`ParticipantDto.player_id` is
+/// `Some`, `invitation_status` is `None` instead), and a withdrawn one is
+/// spent, which reads `Rejected`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SeatInvitationStatus {
-    /// Seat exists (the creator added it) but no invitation has been sent.
+    /// No longer produced: an invited seat's invitation is sent when the seat
+    /// is added (71-04). Goes with the old DTOs at step 10.
     NotSent,
     /// Invitation sent, awaiting response.
     Pending,

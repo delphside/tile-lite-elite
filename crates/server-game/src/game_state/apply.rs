@@ -86,9 +86,17 @@ pub struct Resolved {
 }
 
 /// What only the server issues, in `server-game` so no client can build one.
-/// The invitation and rename messages join with steps 4b and 5.
+/// The rename message joins with step 5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemMessage {
+    /// A followed link or a verified address names the account an invitation
+    /// is for (71-04, *Who may accept*): the seat stays `Invited`, now with an
+    /// addressee. It accepts nothing for them (INV-5).
+    InvitationPassed { seat: SeatId, to: PlayerId },
+    /// An administrator deleted the account: its seats are unclaimed and a
+    /// game it created is left with no creator. A change the server issues,
+    /// because no player does.
+    AccountDeleted { player: PlayerId },
     /// The seat on turn ran out its time (`move_time_limit_seconds`).
     TimeOut { seat: u8 },
     /// An administrator ends the game outright: one not started is aborted
@@ -155,6 +163,21 @@ pub enum GameEvent {
     ReminderSent {
         seat: u8,
     },
+    /// A link or a verified address named the seat's addressee. Names the seat
+    /// and nobody else (71-04, *Who may accept*).
+    InvitationPassed {
+        seat: SeatId,
+    },
+    InvitationAccepted {
+        seat: SeatId,
+    },
+    InvitationDeclined {
+        seat: SeatId,
+    },
+    /// The creator asked to keep a waiting game (RET-3).
+    KeepRequested,
+    /// A deleted account was taken off the game's seats or its creator.
+    PlayerReleased,
 }
 
 /// The result of an accepted change.
@@ -218,6 +241,8 @@ pub enum SeatChange {
     Add,
     Withdraw,
     Reorder,
+    /// Accepting, declining or claiming an invitation.
+    Invitation,
 }
 
 /// Why a message was refused. A refused message changes nothing and moves no
@@ -244,6 +269,17 @@ pub enum ApplyError {
     GameOver,
     /// A start of a game that is aborted.
     GameNotWaiting,
+    /// An accept, decline or claim on an aborted game: the player is told why.
+    /// Checked before anything else about the invitation (71-04, *Who may
+    /// accept*).
+    GameAborted,
+    /// An accept or decline by somebody the invitation was not sent to: the
+    /// seat's addressee is another, or an emailed link has not been claimed.
+    NotYourInvitation,
+    /// The invitation's seat is no longer there to be had: it has another
+    /// addressee (a link claimed after its seat found one, INV-2), or it is
+    /// held or spent.
+    InvitationNotAvailable,
     /// A change of the roster after the start.
     SeatChangeAfterStart(SeatChange),
     /// A start while a seat is still `Invited`: it might yet be filled.
@@ -276,9 +312,6 @@ pub enum ApplyError {
     ReminderAlreadySent {
         seat: u8,
     },
-    /// A message whose model arrives with the invitations (step 4b).
-    /// Internal: no client is told it is "not built".
-    NotBuilt(&'static str),
     /// A rule reached a state it should not.
     Unknown(String),
 }
@@ -326,6 +359,19 @@ impl From<ApplyError> for Refusal {
             ApplyError::SeatChangeAfterStart(SeatChange::Reorder) => Refusal::new(
                 Reason::GameNotWaiting,
                 "Seats can only be reordered before the game starts",
+            ),
+            ApplyError::SeatChangeAfterStart(SeatChange::Invitation) => Refusal::new(
+                Reason::GameNotWaiting,
+                "An invitation can only be answered before the game starts",
+            ),
+            ApplyError::GameAborted => Refusal::new(Reason::GameAborted, "This game was aborted"),
+            ApplyError::NotYourInvitation => Refusal::new(
+                Reason::NotYourInvitation,
+                "This invitation was not sent to you",
+            ),
+            ApplyError::InvitationNotAvailable => Refusal::new(
+                Reason::InvitationNotAvailable,
+                "This invitation is no longer available",
             ),
             ApplyError::SeatsNotFilled => Refusal::new(
                 Reason::SeatsNotFilled,
@@ -380,9 +426,6 @@ impl From<ApplyError> for Refusal {
                 Reason::Internal,
                 format!("a reminder was sent twice for seat {seat}"),
             ),
-            ApplyError::NotBuilt(what) => {
-                Refusal::defect(Reason::Internal, format!("{what} is not built yet"))
-            }
             ApplyError::Unknown(cause) => Refusal::defect(Reason::Internal, cause),
         }
     }
@@ -394,10 +437,11 @@ impl GameSession {
     /// changes nothing and moves no counter. `now` is the clock, Unix
     /// seconds, read once by the caller.
     ///
-    /// Who sent the message is checked before this, by the handler. What it
+    /// Who sent the message is checked before this, by the handler, except
+    /// that an invitation's own addressee is checked here, so the one winner of
+    /// a race for it is decided in one place, under the game's lock. What it
     /// does not yet do, because their models arrive later: save and publish
-    /// (step 5), refuse a deleted game (step 5), and the invitation messages
-    /// (step 4b), which answer [`ApplyError::NotBuilt`].
+    /// (step 5) and refuse a deleted game (step 5).
     pub fn apply(&mut self, command: GameCommand, now: i64) -> Result<Applied, ApplyError> {
         self.apply_measured(command, now, None)
     }
@@ -455,16 +499,24 @@ impl GameSession {
                     GameEvent::ChatPosted { player }
                 }
                 GameMessage::SeatAdded { seat } => self.add_seat(seat, resolved)?,
-                GameMessage::InvitationAccepted { .. } => {
-                    return Err(ApplyError::NotBuilt("accepting an invitation"));
+                GameMessage::InvitationAccepted { seat } => {
+                    self.accept_invitation(seat, sender.as_ref(), resolved)?
                 }
-                GameMessage::InvitationDeclined { .. } => {
-                    return Err(ApplyError::NotBuilt("declining an invitation"));
+                GameMessage::InvitationDeclined { seat } => {
+                    self.decline_invitation(seat, sender.as_ref())?
                 }
                 GameMessage::SeatWithdrawn { seat } => self.withdraw_seat(seat, sender.as_ref())?,
-                GameMessage::KeepRequested => {
-                    return Err(ApplyError::NotBuilt("a keep request"));
-                }
+                GameMessage::KeepRequested => match self.status {
+                    GameStatus::Waiting => GameEvent::KeepRequested,
+                    // A keep after the start is a success that changes
+                    // nothing (71-03, *One version, moved in one place*).
+                    _ => {
+                        return Ok(Applied::unchanged(
+                            self.version,
+                            InfoReason::GameAlreadyStarted,
+                        ));
+                    }
+                },
                 GameMessage::SeatsSwapped { a, b } => match self.swap_seats(a, b)? {
                     Some(event) => event,
                     None => return Ok(Applied::nothing(self.version)),
@@ -477,6 +529,20 @@ impl GameSession {
                 }
             },
             GameCommand::System(message) => match message {
+                SystemMessage::InvitationPassed { seat, to } => {
+                    match self.pass_invitation(seat, &to)? {
+                        Some(event) => event,
+                        // Already its addressee's: a link followed again, or a
+                        // verification that came second.
+                        None => return Ok(Applied::nothing(self.version)),
+                    }
+                }
+                SystemMessage::AccountDeleted { player } => {
+                    if !self.release_player(&player.0) {
+                        return Ok(Applied::nothing(self.version));
+                    }
+                    GameEvent::PlayerReleased
+                }
                 SystemMessage::TimeOut { seat } => {
                     if self.status != GameStatus::Active {
                         return Err(ApplyError::GameNotActive);
@@ -1087,24 +1153,6 @@ mod tests {
         );
     }
 
-    // ---- what is not built yet ---------------------------------------------
-
-    #[test]
-    fn the_invitation_messages_are_refused_as_not_built_and_change_nothing() {
-        let mut game = waiting(2);
-        let messages = vec![
-            GameMessage::InvitationAccepted { seat: SeatId(1) },
-            GameMessage::InvitationDeclined { seat: SeatId(1) },
-            GameMessage::KeepRequested,
-        ];
-        for message in messages {
-            let before = picture(&game);
-            let error = send(&mut game, message).unwrap_err();
-            assert!(matches!(error, ApplyError::NotBuilt(_)), "{error:?}");
-            assert_eq!(picture(&game), before);
-        }
-    }
-
     // ---- the reasons a refusal keeps ---------------------------------------
 
     #[test]
@@ -1157,7 +1205,16 @@ mod tests {
             (ApplyError::SeatSpent, Reason::InvitationNotAvailable),
             (ApplyError::UnknownSeatId(SeatId(9)), Reason::UnknownSeat),
             (ApplyError::GameNotOver, Reason::GameNotOver),
-            (ApplyError::NotBuilt("x"), Reason::Internal),
+            (ApplyError::GameAborted, Reason::GameAborted),
+            (ApplyError::NotYourInvitation, Reason::NotYourInvitation),
+            (
+                ApplyError::InvitationNotAvailable,
+                Reason::InvitationNotAvailable,
+            ),
+            (
+                ApplyError::SeatChangeAfterStart(SeatChange::Invitation),
+                Reason::GameNotWaiting,
+            ),
             (ApplyError::Unknown("x".into()), Reason::Internal),
         ];
         for (error, reason) in cases {

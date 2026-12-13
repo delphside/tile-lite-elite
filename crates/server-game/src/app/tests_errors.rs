@@ -788,13 +788,22 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
         .text,
     )
     .unwrap();
-    // A seat added to a waiting game carries no invitation yet.
+    // A seat added to a waiting game is invited with it: Bob's.
     let added = call(
         &app,
         Method::POST,
         &format!("/games/{}/seats", created.id),
         Some(&alice.session_token),
-        Some(serde_json::to_value(seat(SeatKind::Human, "Seat", Some(SeatClaim::Open))).unwrap()),
+        Some(
+            serde_json::to_value(seat(
+                SeatKind::Human,
+                "Bob",
+                Some(SeatClaim::Named {
+                    display_name: "Bob".to_string(),
+                }),
+            ))
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(added.status, StatusCode::OK, "{}", added.text);
@@ -817,17 +826,18 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &uri,
-        Some(&alice.session_token),
-        Some(invite("Bob", 2)),
+    let listed: Vec<api::GameSummaryDto> = serde_json::from_str(
+        &call(&app, Method::GET, "/games", Some(&bob.session_token), None)
+            .await
+            .text,
     )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
-    let invitation: api::GameInvitationDto = serde_json::from_str(&ok.text).unwrap();
-    let accept = format!("/invitations/{}/accept", invitation.id);
+    .unwrap();
+    let invitation_id = listed
+        .iter()
+        .find(|summary| summary.id == created.id)
+        .and_then(|summary| summary.invitation_id.clone())
+        .expect("Bob's list carries the invitation sent with the seat");
+    let accept = format!("/invitations/{invitation_id}/accept");
     let refused = call(
         &app,
         Method::POST,

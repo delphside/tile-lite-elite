@@ -13,10 +13,9 @@ fn seat_id_of(game: &GameSession, number: u8) -> SeatId {
 /// Reorders two seats before the game starts, as `SeatsSwapped`. Only the
 /// creator may reorder (`caller_may_manage_game`).
 ///
-/// **This route keeps its old refusal while a seat is pending**: `apply`
-/// reorders whatever the seats' states (GAME-9), but an invitation's row is
-/// keyed by its seat's number until step 4b keys it by the seat's id, and a
-/// swap would leave it naming the wrong seat.
+/// It reorders whatever the seats' states (GAME-9), pending ones included: an
+/// invitation's row is keyed by its seat's id, which a swap leaves with the
+/// seat.
 pub(crate) async fn swap_seats(
     Path(game_id): Path<String>,
     State(state): State<AppState>,
@@ -38,12 +37,6 @@ pub(crate) async fn swap_seats(
             ));
         }
 
-        if game.seats().iter().any(Seat::is_pending) {
-            return Err(ApiProblem::new(
-                Reason::SeatsNotFilled,
-                "Every seat must be filled before seats can be reordered",
-            ));
-        }
         let (a, b) = (
             seat_id_of(&game, request.seat_a),
             seat_id_of(&game, request.seat_b),
@@ -77,9 +70,8 @@ pub(crate) async fn swap_seats(
 
 /// Adds a new seat to an already-created `Waiting` game — creator-only.
 /// Reuses `api::CreateSeatRequest`, the same shape `create_game` takes per
-/// seat, rather than a bespoke request type. Doesn't send an invitation —
-/// that's a separate, explicit follow-up call to `invite_player_to_game`,
-/// so the creator can stage several additions before sending any of them.
+/// seat, rather than a bespoke request type. An invited seat's invitation is
+/// sent with it (71-04): no seat waits unsent.
 pub(crate) async fn add_seat_to_game(
     Path(game_id): Path<String>,
     State(state): State<AppState>,
@@ -101,7 +93,7 @@ pub(crate) async fn add_seat_to_game(
         ));
     }
 
-    let (mut dto, access) = {
+    let (mut dto, access, added) = {
         let mut game = state
             .lock_game(&game_id)
             .await
@@ -175,23 +167,45 @@ pub(crate) async fn add_seat_to_game(
                 },
             ),
         };
-        game.apply(
-            GameCommand::sent_by(
-                Some(PlayerId(caller_player_id.clone())),
-                GameMessage::SeatAdded { seat },
+        let applied = game
+            .apply(
+                GameCommand::sent_by(
+                    Some(PlayerId(caller_player_id.clone())),
+                    GameMessage::SeatAdded { seat },
+                )
+                .resolving(lookup),
+                now_unix_seconds(),
             )
-            .resolving(lookup),
-            now_unix_seconds(),
-        )
-        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
+            .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
 
         persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let dto = game_dto_with_invitation_status(&state, &game).await?;
+        let added = match applied.event {
+            Some(GameEvent::SeatAdded { seat }) => game.seat(seat).cloned(),
+            _ => None,
+        };
+        let dto = game.to_dto();
         let access = resolve_viewer_access(&game, Some(&caller_player_id));
-        (dto, access)
+        (dto, access, added)
     };
+
+    // The seat's invitation goes out with it, after the game's lock is let
+    // go: the email talks to an external service.
+    if let Some(added) = added {
+        let creator_display_name = persistence::get_player_by_id(&state.db, &caller_player_id)
+            .await
+            .map_err(ApiProblem::from_sqlx)?
+            .map(|player| player.display_name);
+        send_seat_invitation(
+            &state,
+            &game_id,
+            &added,
+            &caller_player_id,
+            creator_display_name.as_deref(),
+        )
+        .await?;
+    }
     stats::attach_current_ratings(&state.db, &mut dto)
         .await
         .map_err(ApiProblem::from_sqlx)?;
@@ -204,12 +218,11 @@ pub(crate) async fn add_seat_to_game(
     Ok(Json(redact_game_state(dto, &access)))
 }
 
-/// Removes a seat entirely — creator-only, works on any non-creator seat
-/// regardless of claim status (this is also how the creator kicks a
-/// confirmed participant, not just cancels an outstanding invite). See
-/// `GameSession::remove_seat` for why every subsequent seat's number
-/// shifts down, and `persistence::shift_invitation_seat_numbers_down` for
-/// keeping invitation history in sync with that shift.
+/// Withdraws a seat — creator-only, works on any seat regardless of claim
+/// status (this is also how the creator kicks a confirmed participant, not
+/// just cancels an outstanding invite). The seat is spent, not deleted: it
+/// keeps its place and number until the start drops it, so no invitation row
+/// moves, and a pending one is cancelled.
 pub(crate) async fn remove_seat_from_game(
     Path((game_id, seat_number)): Path<(String, u8)>,
     State(state): State<AppState>,
@@ -242,10 +255,9 @@ pub(crate) async fn remove_seat_from_game(
         )
         .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
 
-        if let Some(pending) =
-            persistence::get_pending_invitation_for_seat(&state.db, &game_id, seat_number)
-                .await
-                .map_err(ApiProblem::from_sqlx)?
+        if let Some(pending) = persistence::get_pending_invitation_for_seat(&state.db, &game_id, id)
+            .await
+            .map_err(ApiProblem::from_sqlx)?
         {
             persistence::update_invitation_status(&state.db, &pending.id, "cancelled")
                 .await
@@ -255,7 +267,7 @@ pub(crate) async fn remove_seat_from_game(
         persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let dto = game_dto_with_invitation_status(&state, &game).await?;
+        let dto = game.to_dto();
         let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
@@ -271,13 +283,11 @@ pub(crate) async fn remove_seat_from_game(
     Ok(Json(redact_game_state(dto, &access)))
 }
 
-/// Lets whoever holds a claimed non-creator seat give it back up before the
-/// game starts — see `GameSession::withdraw_seat`. Flips that seat's most
-/// recent invitation back to `"rejected"` (reusing the existing status
-/// rather than adding a new one — an accepted deliberate blur between
-/// "never said yes" and "said yes, then withdrew") so it behaves exactly
-/// like any other declined seat afterward: the creator can resend or
-/// remove it.
+/// Lets whoever holds a seat give it back up before the game starts, as
+/// `SeatWithdrawn`: the seat is spent, and keeps its place until the start
+/// drops it. Flips the seat's accepted invitation row to `"rejected"` (reusing
+/// the existing status — a deliberate blur between "never said yes" and "said
+/// yes, then withdrew"), so the record reads as a declined seat's does.
 pub(crate) async fn withdraw_from_seat(
     Path((game_id, seat_number)): Path<(String, u8)>,
     State(state): State<AppState>,
@@ -318,9 +328,7 @@ pub(crate) async fn withdraw_from_seat(
             .map_err(ApiProblem::from_sqlx)?;
         if let Some(accepted) = invitations
             .iter()
-            .filter(|invitation| {
-                invitation.seat_number == seat_number && invitation.status == "accepted"
-            })
+            .filter(|invitation| invitation.seat_id == id && invitation.status == "accepted")
             .max_by(|a, b| a.created_at.cmp(&b.created_at))
         {
             persistence::update_invitation_status(&state.db, &accepted.id, "rejected")
@@ -331,7 +339,7 @@ pub(crate) async fn withdraw_from_seat(
         persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let dto = game_dto_with_invitation_status(&state, &game).await?;
+        let dto = game.to_dto();
         let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };

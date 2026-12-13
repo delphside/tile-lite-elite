@@ -22,28 +22,6 @@ pub(crate) fn caller_may_manage_game(game: &GameSession, caller_player_id: Optio
     }
 }
 
-/// `game.to_dto()`, plus each unclaimed seat's `invitation_status` filled
-/// in — but only when the game is `Waiting`, the only status where an
-/// unclaimed seat (and thus a meaningful status for it) can exist at all;
-/// skipping the extra `game_invitations` fetch otherwise isn't a shortcut,
-/// it's simply unnecessary work (see `attach_invitation_status`'s own doc
-/// comment). Use this instead of a bare `game.to_dto()` in any handler
-/// where a caller might reasonably want to see seat status: viewing a
-/// game, creating one, or any of the seat-management endpoints.
-pub(crate) async fn game_dto_with_invitation_status(
-    state: &AppState,
-    game: &GameSession,
-) -> Result<api::GameStateDto, ApiProblem> {
-    let mut dto = game.to_dto();
-    if dto.status == api::GameStatus::Waiting {
-        let invitations = persistence::get_invitations_for_game(&state.db, &game.id)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        attach_invitation_status(&mut dto.participants, &invitations);
-    }
-    Ok(dto)
-}
-
 /// The raw bearer token from an `Authorization: Bearer <token>` header, if
 /// present and well-formed. Shared by `authenticated_player_id` and the
 /// logout handler.

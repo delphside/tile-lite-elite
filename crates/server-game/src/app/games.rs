@@ -228,17 +228,21 @@ pub(crate) async fn create_game(
                 (api::SeatKind::Human, Some(api::SeatClaim::Email { email })) => {
                     Seat::invited(Invitation::ByEmail { email }, display_name)
                 }
-                (api::SeatKind::Human, Some(api::SeatClaim::Named { .. })) => Seat::invited(
-                    Invitation::ByName {
-                        player: PlayerId(
-                            named
-                                .expect("every named seat was resolved above")
-                                .id
-                                .clone(),
-                        ),
-                    },
-                    display_name,
-                ),
+                (api::SeatKind::Human, Some(api::SeatClaim::Named { .. })) => {
+                    let player = PlayerId(
+                        named
+                            .expect("every named seat was resolved above")
+                            .id
+                            .clone(),
+                    );
+                    // Inviting yourself by name is your own seat (#106; 71-04),
+                    // as adding one is: claimed on the spot, with no invitation.
+                    if player.0 == creator_player_id {
+                        Seat::claimed(Some(player), display_name, api::SeatKind::Human, None)
+                    } else {
+                        Seat::invited(Invitation::ByName { player }, display_name)
+                    }
+                }
                 (api::SeatKind::Human, _) => Seat::invited(Invitation::Open, display_name),
             }
         })
@@ -293,66 +297,25 @@ pub(crate) async fn create_game(
         .await
         .map_err(ApiProblem::from_sqlx)?;
 
-    // Only fetched if there's at least one named or email invitee to notify
-    // — the common case (no invitees, or open-only invitations) shouldn't
-    // pay for a lookup nothing will use.
-    let has_notifiable_invitee =
-        !named_invitees.is_empty() || game.seats().iter().any(|p| p.invited_email().is_some());
-    let creator_display_name = if has_notifiable_invitee {
-        persistence::get_player_by_id(&state.db, &creator_player_id)
+    // Every invited seat's invitation goes out with the game (71-04, *Adding
+    // an invited seat sends its invitation*): a row under the ID the seat was
+    // added with, and an email where there is somebody to tell. Only fetched
+    // if there is a seat to send for — the common case (no invitees, or open
+    // seats only) still pays for nothing it will not use.
+    if game.seats().iter().any(Seat::is_pending) {
+        let creator_display_name = persistence::get_player_by_id(&state.db, &creator_player_id)
             .await
             .map_err(ApiProblem::from_sqlx)?
-            .map(|player| player.display_name)
-    } else {
-        None
-    };
-
-    // Every Human seat that isn't the creator's needs a pending invitation:
-    // named, email, or open. Named and email invitations have a specific
-    // address to notify — matches invite_player_to_game's identical
-    // reasoning for the same cases.
-    for participant in game.seats() {
-        // The invitation goes out under the ID the seat was added with.
-        let Some(invitation_id) = participant.pending_invitation() else {
-            continue;
-        };
-        let invited_player = named_invitees.get(&participant.number);
-        let invited_email = participant.invited_email();
-        let record = persistence::create_invitation(
-            &state.db,
-            &invitation_id.0,
-            &game.id,
-            invited_player.map(|player| player.id.as_str()),
-            &creator_player_id,
-            participant.number,
-            invited_email,
-        )
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-
-        if let (Some(invited_player), Some(creator_display_name)) =
-            (invited_player, &creator_display_name)
-        {
-            crate::email::send_invitation(
-                &state.email,
-                &invited_player.email,
-                Some(invited_player.id.as_str()),
-                &invited_player.display_name,
-                creator_display_name,
-                &state.public_base_url,
+            .map(|player| player.display_name);
+        for seat in game.seats() {
+            send_seat_invitation(
+                &state,
+                &game.id,
+                seat,
+                &creator_player_id,
+                creator_display_name.as_deref(),
             )
-            .await;
-        } else if let (Some(invited_email), Some(creator_display_name)) =
-            (invited_email, &creator_display_name)
-        {
-            let join_url = format!("{}/invite?id={}", state.public_base_url, record.id);
-            crate::email::send_join_invitation(
-                &state.email,
-                invited_email,
-                creator_display_name,
-                &join_url,
-            )
-            .await;
+            .await?;
         }
     }
 
@@ -364,10 +327,7 @@ pub(crate) async fn create_game(
         "game created"
     );
 
-    // Built after the invitation-creation loop above, not before — an
-    // early `to_dto()` would show every seat as not-yet-sent even though
-    // their invitations (and this response) go out together.
-    let mut dto = game_dto_with_invitation_status(&state, &game).await?;
+    let mut dto = game.to_dto();
     stats::attach_current_ratings(&state.db, &mut dto)
         .await
         .map_err(ApiProblem::from_sqlx)?;
@@ -403,7 +363,7 @@ pub(crate) async fn get_game(
             Some(_) => ApiProblem::new(Reason::NotInGame, "You are not part of this game"),
         });
     }
-    let mut dto = game_dto_with_invitation_status(&state, &game).await?;
+    let mut dto = game.to_dto();
     drop(game);
     stats::attach_current_ratings(&state.db, &mut dto)
         .await
@@ -723,7 +683,18 @@ pub(crate) async fn remove_game_for_player(
         .await
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-    if resolve_viewer_access(&game, Some(&caller_player_id)) == ViewerAccess::Rejected {
+    // A seat the caller declined or withdrew from holds nobody but still names
+    // them, and is theirs to hide (71-03, `Hide`).
+    let spent_seat = game
+        .seats()
+        .iter()
+        .find(|seat| {
+            seat.is_spent() && seat.player.as_ref().map(|p| p.0.as_str()) == Some(&caller_player_id)
+        })
+        .map(|seat| seat.id);
+    if spent_seat.is_none()
+        && resolve_viewer_access(&game, Some(&caller_player_id)) == ViewerAccess::Rejected
+    {
         return Err(ApiProblem::new(
             Reason::NotInGame,
             "You are not part of this game",
@@ -737,7 +708,8 @@ pub(crate) async fn remove_game_for_player(
         .seats()
         .iter()
         .find(|seat| seat.holder() == Some(caller_player_id.as_str()))
-        .map(|seat| seat.id);
+        .map(|seat| seat.id)
+        .or(spent_seat);
     if seat.is_none() && game.creator_player_id.as_deref() != Some(caller_player_id.as_str()) {
         return Err(ApiProblem::new(
             Reason::NotParticipant,
