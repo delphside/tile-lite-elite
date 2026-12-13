@@ -159,6 +159,8 @@ impl<L: GameLink> Bot<L> {
         // holds its permit and the player, the bot starts no other: one
         // broken engine keeps one permit, never more (71-06).
         let mut overrun: Option<Overrun> = None;
+        // Its game's dictionary is missing once, so it is logged once.
+        let mut told_no_dictionary = false;
         while let Ok(update) = link.on_event().await {
             match update {
                 GameUpdate::Game { view, .. } => {
@@ -171,6 +173,10 @@ impl<L: GameLink> Bot<L> {
                     let turn = match Turn::from_view(&view, number) {
                         Ok(turn) => turn,
                         Err(NoTurn::UnknownDictionary(language)) => {
+                            if told_no_dictionary {
+                                continue;
+                            }
+                            told_no_dictionary = true;
                             tracing::warn!(
                                 game_id = %self.seat.game_id.0,
                                 seat_id = self.seat.seat.0,
@@ -182,7 +188,7 @@ impl<L: GameLink> Bot<L> {
                         Err(_) => continue,
                     };
                     if let Some(running) = &mut overrun {
-                        if running.still_running(&self.seat, self.limit.turn_timeout) {
+                        if running.still_running() {
                             continue;
                         }
                         overrun = None;
@@ -204,7 +210,10 @@ impl<L: GameLink> Bot<L> {
                             send(&link, view.game_id.clone(), message).await;
                         }
                         Searched::Failed => {}
-                        Searched::Overran(running) => overrun = Some(running),
+                        Searched::Overran(running) => {
+                            running.watch(&self.seat, self.limit.turn_timeout);
+                            overrun = Some(running);
+                        }
                     }
                 }
                 GameUpdate::GameRemoved(_) => return,
@@ -228,29 +237,31 @@ enum Searched {
 struct Overrun {
     /// Set by the search's thread as it ends, however it ends.
     returned: Arc<AtomicBool>,
-    timed_out_at: Instant,
-    alerted: bool,
 }
 
 impl Overrun {
-    /// Whether the overrun search still holds its permit. Once it has held
-    /// it a whole further turn's time past its own, logs it as an alert,
-    /// once (71-06: a permit held well past its time).
-    fn still_running(&mut self, seat: &SeatRef, timeout: Duration) -> bool {
-        if self.returned.load(Ordering::Acquire) {
-            return false;
-        }
-        if !self.alerted && self.timed_out_at.elapsed() >= timeout {
-            self.alerted = true;
-            tracing::error!(
-                game_id = %seat.game_id.0,
-                seat_id = seat.seat.0,
-                overrun_ms = u64::try_from(self.timed_out_at.elapsed().as_millis())
-                    .unwrap_or(u64::MAX),
-                "engine still holds its search permit well past its time; this bot searches no more until it returns"
-            );
-        }
-        true
+    /// Whether the overrun search still holds its permit.
+    fn still_running(&self) -> bool {
+        !self.returned.load(Ordering::Acquire)
+    }
+
+    /// Logs an alert if the search still holds its permit a whole further
+    /// turn's time past its own (71-06: a permit held well past its time).
+    /// Timed on its own clock, so it fires whether or not another view comes.
+    fn watch(&self, seat: &SeatRef, timeout: Duration) {
+        let returned = self.returned.clone();
+        let seat = seat.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            if !returned.load(Ordering::Acquire) {
+                tracing::error!(
+                    game_id = %seat.game_id.0,
+                    seat_id = seat.seat.0,
+                    overrun_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    "engine still holds its search permit well past its time; this bot searches no more until it returns"
+                );
+            }
+        });
     }
 }
 
@@ -323,11 +334,7 @@ async fn search(
                 budget_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                 "engine exceeded its move budget; the seat stays on turn"
             );
-            Searched::Overran(Overrun {
-                returned,
-                timed_out_at: Instant::now(),
-                alerted: false,
-            })
+            Searched::Overran(Overrun { returned })
         }
     }
 }

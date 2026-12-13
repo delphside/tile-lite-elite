@@ -472,7 +472,19 @@ mod tests {
         e: &GameEventDto,
         s: &SeatStateDto,
         (n, i, r, f): (&NewSeatDto, &InvitationDto, &SeatRackDto, &ServerMessageDto),
+        (d, t, x): (&DepartureDto, &MoveTypeDto, &InfoReason),
     ) {
+        match d {
+            DepartureDto::Resigned | DepartureDto::ForceResigned | DepartureDto::TimedOut => {}
+        }
+        match t {
+            MoveTypeDto::Place | MoveTypeDto::Pass | MoveTypeDto::Exchange => {}
+            MoveTypeDto::Resign | MoveTypeDto::ForceResign | MoveTypeDto::Timeout => {}
+            MoveTypeDto::RackAdjustment => {}
+        }
+        match x {
+            InfoReason::GameAlreadyStarted | InfoReason::Unknown => {}
+        }
         use GameEventDto as E;
         use GameMessageDto as M;
         match m {
@@ -707,7 +719,8 @@ mod tests {
         );
     }
 
-    /// The enums written as plain strings, value by value.
+    /// The enums written as plain strings, value by value; each list is
+    /// whole, as `every_variant_is_counted` keeps it.
     #[test]
     fn every_string_enum_s_values_are_pinned() {
         let text = |v: serde_json::Value| v.as_str().unwrap().to_string();

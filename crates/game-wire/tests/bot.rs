@@ -5,140 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use engine_core::{
-    EngineAction, EngineMetadata, EnginePlayer, EngineRequest, EngineResponse, GameEngine,
-    GreedyEngine,
-};
+use engine_core::{EngineAction, GameEngine, GreedyEngine};
 use game_wire::*;
-use rules_shared::{BoardState, Rack, VariantRules};
 use tokio::sync::{Semaphore, mpsc};
 
-/// One scripted answer to a submission.
-type Answer = Result<Accepted, SubmitError>;
-
-/// A link fed by the test, which records each submission and answers it
-/// from a script.
-struct ScriptedLink {
-    updates: mpsc::UnboundedReceiver<GameUpdate>,
-    sent: Arc<Mutex<Vec<GameMessage>>>,
-    answers: Arc<Mutex<Vec<Answer>>>,
-}
-
-impl GameLink for ScriptedLink {
-    async fn on_event(&mut self) -> Result<GameUpdate, LinkError> {
-        self.updates.recv().await.ok_or(LinkError::Closed)
-    }
-
-    async fn submit(
-        &self,
-        _game_id: GameId,
-        message: GameMessage,
-    ) -> Result<Accepted, SubmitError> {
-        self.sent.lock().unwrap().push(message);
-        let mut answers = self.answers.lock().unwrap();
-        if answers.is_empty() {
-            Ok(Accepted {
-                view: opening(0, GameStatus::Active),
-                reason: None,
-            })
-        } else {
-            answers.remove(0)
-        }
-    }
-}
-
-fn rack_of(word: &str, rules: &VariantRules) -> Rack {
-    let mut rack = Rack::default();
-    for letter in word.chars() {
-        rack.add_letter(rules.alphabet.to_letter(&letter.to_string()).unwrap());
-    }
-    rack
-}
-
-/// A started two-seat game on an empty board. The bot's seat has id 3 and
-/// number 1, as after a start that dropped a spent seat.
-fn opening(on_turn: u8, status: GameStatus) -> GameView {
-    let variant = Variant::new("official").unwrap();
-    let rules = variant.rules();
-    let seat = |id, number, rack| SeatView {
-        id: SeatId(id),
-        number,
-        player: Some(PlayerId(format!("p{id}"))),
-        state: SeatState::Playing { rack, score: 0 },
-    };
-    GameView {
-        game_id: GameId("g1".into()),
-        version: 2,
-        turn: 1,
-        status,
-        creator: PlayerId("p1".into()),
-        language: "sowpods".into(),
-        board_layout: "standard".into(),
-        current_seat: on_turn,
-        winner_seat: None,
-        final_bonus: None,
-        bag_count: 86,
-        move_time_limit_seconds: 3600,
-        turn_started_at: 0,
-        seats: vec![
-            seat(1, 0, SeatRack::Hidden(7)),
-            seat(3, 1, SeatRack::Visible(rack_of("CATSDOG", &rules))),
-        ],
-        board: BoardState::new(&rules),
-        variant,
-        moves: vec![],
-        messages: vec![],
-        players: vec![],
-    }
-}
-
-struct Harness {
-    updates: mpsc::UnboundedSender<GameUpdate>,
-    sent: Arc<Mutex<Vec<GameMessage>>>,
-    bot: tokio::task::JoinHandle<()>,
-}
-
-fn limit(permits: usize, turn_timeout: Duration) -> SearchLimit {
-    SearchLimit {
-        permits: Arc::new(Semaphore::new(permits)),
-        turn_timeout,
-    }
-}
-
-fn start(answers: Vec<Answer>) -> Harness {
-    start_with(
-        answers,
-        &GreedyEngine::new(),
-        limit(1, Duration::from_secs(5)),
-    )
-}
-
-fn start_with(answers: Vec<Answer>, engine: &dyn GameEngine, limit: SearchLimit) -> Harness {
-    let (updates, receiver) = mpsc::unbounded_channel();
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let link = ScriptedLink {
-        updates: receiver,
-        sent: sent.clone(),
-        answers: Arc::new(Mutex::new(answers)),
-    };
-    let seat = SeatRef {
-        game_id: GameId("g1".into()),
-        seat: SeatId(3),
-    };
-    let bot = Bot::new(link, seat, engine, None, limit).unwrap();
-    Harness {
-        updates,
-        sent,
-        bot: tokio::spawn(bot.run()),
-    }
-}
-
-fn update(view: GameView) -> GameUpdate {
-    GameUpdate::Game {
-        view,
-        because: None,
-    }
-}
+mod common;
+use common::*;
 
 #[tokio::test]
 async fn a_bot_plays_its_own_seat_by_number_on_its_turn_and_ends_with_the_game() {
@@ -252,56 +124,6 @@ fn take_turn_does_nothing_off_turn_or_without_its_rack() {
         ),
         None
     );
-}
-
-/// An engine whose player does what the test says, so a bot's failures can
-/// be made to happen.
-struct TestEngine {
-    play: fn(&EngineRequest<'_>) -> EngineAction,
-    metadata: EngineMetadata,
-}
-
-impl TestEngine {
-    fn new(play: fn(&EngineRequest<'_>) -> EngineAction) -> Self {
-        Self {
-            play,
-            metadata: GreedyEngine::new().metadata().clone(),
-        }
-    }
-}
-
-struct TestPlayer {
-    play: fn(&EngineRequest<'_>) -> EngineAction,
-}
-
-impl EnginePlayer for TestPlayer {
-    fn choose_action(&mut self, request: EngineRequest<'_>) -> EngineResponse {
-        EngineResponse {
-            action: (self.play)(&request),
-            diagnostics: Default::default(),
-        }
-    }
-}
-
-impl GameEngine for TestEngine {
-    fn metadata(&self) -> &EngineMetadata {
-        &self.metadata
-    }
-    fn max_level(&self) -> Level {
-        Level(1)
-    }
-    fn default_level(&self) -> Level {
-        Level(1)
-    }
-    fn start(&self, _level: Level) -> Result<Box<dyn EnginePlayer>, LevelError> {
-        Ok(Box::new(TestPlayer { play: self.play }))
-    }
-    fn choose_action(&self, request: EngineRequest<'_>) -> EngineResponse {
-        EngineResponse {
-            action: (self.play)(&request),
-            diagnostics: Default::default(),
-        }
-    }
 }
 
 #[tokio::test]
@@ -420,5 +242,45 @@ async fn an_engine_that_ignores_stop_holds_one_permit_however_many_views_come() 
     assert!(
         h.sent.lock().unwrap().is_empty(),
         "the late pass is not sent"
+    );
+}
+
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[tokio::test]
+async fn a_bot_searches_again_once_its_overrun_search_returns() {
+    let engine = TestEngine::new(|_| {
+        if ASKED.fetch_add(1, Ordering::SeqCst) == 0 {
+            // the first search ignores its stop flag and overruns
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        EngineAction::Pass
+    });
+    let h = start_with(vec![], &engine, limit(1, Duration::from_millis(30)));
+    h.updates
+        .send(update(opening(1, GameStatus::Active)))
+        .unwrap();
+    // the first view can wait on the dictionary's first load; time from the
+    // search's start
+    while ASKED.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    h.updates
+        .send(update(opening(1, GameStatus::Active)))
+        .unwrap();
+    h.updates
+        .send(GameUpdate::GameRemoved(GameId("g1".into())))
+        .unwrap();
+    h.bot.await.unwrap();
+    assert_eq!(
+        ASKED.load(Ordering::SeqCst),
+        2,
+        "asked again after it returned"
+    );
+    assert_eq!(
+        *h.sent.lock().unwrap(),
+        vec![GameMessage::Pass { seat: 1 }],
+        "only the second, timely answer is sent"
     );
 }
