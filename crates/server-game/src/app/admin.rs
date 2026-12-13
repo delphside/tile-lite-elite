@@ -116,7 +116,7 @@ pub(crate) async fn admin_delete_user(
         // listing their own game twice would read as two problems.
         let mut mentioned: Vec<(api::GameStatus, api::GameStateDto)> = Vec::new();
         for handle in state.game_handles().await {
-            let Some(game) = lock_handle(handle).await else {
+            let Some(game) = read_handle(handle).await else {
                 continue;
             };
             let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
@@ -237,6 +237,8 @@ pub(crate) async fn admin_delete_user(
             touched.push(game.to_dto());
         }
     }
+    // Sent after each guard is released, so a delete may land in between; that
+    // race is #408's.
     for dto in touched {
         let _ = state
             .events
@@ -345,10 +347,10 @@ pub(crate) async fn admin_list_games(
         .older_than_days
         .map(|days| now_unix_seconds() - days * 86_400);
 
-    // One game's lock at a time, released before the next.
+    // One game's lock at a time, released before the next, each for reading.
     let mut summaries: Vec<AdminGameSummaryDto> = Vec::new();
     for handle in state.game_handles().await {
-        let Some(game) = lock_handle(handle).await else {
+        let Some(game) = read_handle(handle).await else {
             continue;
         };
         if status_filter
@@ -415,7 +417,6 @@ pub(crate) async fn admin_delete_game(
     if !deleted {
         return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
     }
-    let _ = state.deleted_games.send(game_id.clone());
     tracing::warn!(game_id, "admin: game deleted");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -452,6 +453,8 @@ pub(crate) async fn admin_force_end_game(
         .await
         .map_err(ApiProblem::from_sqlx)?;
     tracing::warn!(game_id, "admin: game force-ended");
+    // Sent after the guard is released, so a delete may land in between; that
+    // race is #408's.
     let _ = state
         .events
         .send(GameEventDto::GameFinished { game: dto.clone() });

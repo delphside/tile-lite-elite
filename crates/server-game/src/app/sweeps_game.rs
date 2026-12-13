@@ -75,6 +75,8 @@ pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
     // `roster::force_resign_seat`, which retires a seat the same way and
     // documents the pattern. Announcing a finish for a game still being
     // played tells the remaining players it is over.
+    // Sent after each guard is released, so a delete may land in between; that
+    // race is #408's.
     for dto in retired {
         let event = if dto.status == api::GameStatus::Finished {
             GameEventDto::GameFinished { game: dto }
@@ -216,7 +218,16 @@ pub(crate) fn format_duration_days_hours(total_seconds: u64) -> String {
 
 /// Same as `expire_overdue_turns` but scoped to one game — cheaper for
 /// handlers that already know which game they care about.
+///
+/// Every `GET /games/{id}` and every move comes through here, so it looks
+/// under a read guard first and takes the write guard only for a game whose
+/// turn is overdue. The guard is dropped and the game locked again, which
+/// finds `deleted` anew, and `apply_move_timeout` checks the clock again.
 pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
+    match state.read_game(game_id).await {
+        Some(game) if game.seconds_remaining_on_turn() == Some(0) => {}
+        _ => return,
+    }
     let mut finished = {
         let Some(mut game) = state.lock_game(game_id).await else {
             return;
@@ -243,6 +254,8 @@ pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
     if let Err(error) = stats::attach_rating_deltas(&state.db, &mut finished).await {
         tracing::error!(game_id, %error, "failed to read rating deltas after timeout retirement");
     }
+    // Sent after the guard is released, so a delete may land in between; that
+    // race is #408's.
     let _ = state
         .events
         .send(GameEventDto::GameFinished { game: finished });

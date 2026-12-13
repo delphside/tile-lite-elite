@@ -35,9 +35,10 @@ pub(crate) async fn list_games(
 
     let mut summaries: Vec<api::GameSummaryDto> = Vec::new();
 
-    // One game's lock at a time, released before the next.
+    // One game's lock at a time, released before the next. A read guard: the
+    // listing changes nothing, and waits only for a writer on that game.
     for handle in state.game_handles().await {
-        let Some(game) = lock_handle(handle).await else {
+        let Some(game) = read_handle(handle).await else {
             continue;
         };
         let game = &*game;
@@ -386,8 +387,9 @@ pub(crate) async fn get_game(
 
     expire_overdue_turn(&state, &game_id).await;
 
+    // A read guard: this route changes nothing.
     let game = state
-        .lock_game(&game_id)
+        .read_game(&game_id)
         .await
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
     let access = resolve_viewer_access(&game, caller_player_id.as_deref());
@@ -468,8 +470,8 @@ pub(crate) async fn start_game(
 
     // Deliberately released before this — see `run_engine_turns`'s own doc
     // comment for why holding the lock across the whole multi-turn loop
-    // would starve a WebSocket connection's own read lock for the entire
-    // duration of an all-engine game.
+    // would starve the game's other requests for the entire duration of an
+    // all-engine game.
     let engine_turns = run_engine_turns(&state, &game_id).await?;
 
     let (mut dto, access) = {
@@ -513,6 +515,8 @@ pub(crate) async fn start_game(
     // `version` only to be discarded by the client. The loop's events carry
     // the started game just as this one would — an all-engine game simply
     // announces itself through those instead.
+    // (Sent after the guard is released, so a delete may land in between; that
+    // race is #408's.)
     if !engine_turns.announced {
         let _ = state
             .events
@@ -613,7 +617,7 @@ pub(crate) async fn submit_action(
 
     // Deliberately released before this — see `run_engine_turns`'s own doc
     // comment for why holding the lock across the whole multi-turn loop
-    // would starve a WebSocket connection's own read lock.
+    // would starve the game's other requests.
     let engine_turns = run_engine_turns(&state, &game_id).await?;
 
     let (mut dto, access) = {
@@ -651,6 +655,8 @@ pub(crate) async fn submit_action(
         } else {
             GameEventDto::StateUpdated { game: dto.clone() }
         };
+        // Sent after the guard is released, so a delete may land in between;
+        // that race is #408's.
         let _ = state.events.send(event);
     }
 
@@ -704,6 +710,8 @@ pub(crate) async fn post_chat_message(
 
     // Broadcast the unredacted dto — per-connection redaction happens in
     // `stream_events`, not here (see the identical note in `start_game`).
+    // Sent after the guard is released, so a delete may land in between; that
+    // race is #408's.
     let _ = state
         .events
         .send(GameEventDto::StateUpdated { game: dto.clone() });
@@ -757,8 +765,9 @@ pub(crate) async fn preview_move(
 ) -> Result<Json<api::PreviewMoveResponse>, ApiProblem> {
     let caller_player_id = authenticated_player_id(&state, &headers).await;
     expire_overdue_turn(&state, &game_id).await;
+    // A read guard: a preview changes nothing.
     let game = state
-        .lock_game(&game_id)
+        .read_game(&game_id)
         .await
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
@@ -903,7 +912,7 @@ pub(crate) async fn run_engine_turns(
                 return Ok(EngineTurnsOutcome { announced });
             };
             let advanced = game
-                .maybe_run_engine_turn(&state.engines, ENGINE_TURN_TIMEOUT)
+                .maybe_run_engine_turn(&state.engines, &state.engine_limit, ENGINE_TURN_TIMEOUT)
                 .await
                 .map_err(ApiProblem::from)?;
             advanced.then(|| {
@@ -948,11 +957,16 @@ pub(crate) async fn run_engine_turns(
         // is one save on the finishing turn, not per turn, and the loop's
         // whole design is about not holding the game's lock for long.
         if finished {
-            if let Some(game) = state.lock_game(game_id).await {
-                persistence::save_game(&state.db, &game)
-                    .await
-                    .map_err(ApiProblem::from_sqlx)?;
-            }
+            let Some(game) = state.lock_game(game_id).await else {
+                // Deleted since the turn: there is no game to announce, and a
+                // `GameFinished` for it would reach a socket that is closing
+                // with 4404.
+                return Ok(EngineTurnsOutcome { announced });
+            };
+            persistence::save_game(&state.db, &game)
+                .await
+                .map_err(ApiProblem::from_sqlx)?;
+            drop(game);
             stats::attach_rating_deltas(&state.db, &mut dto)
                 .await
                 .map_err(ApiProblem::from_sqlx)?;
@@ -963,6 +977,8 @@ pub(crate) async fn run_engine_turns(
         } else {
             GameEventDto::StateUpdated { game: dto }
         };
+        // Sent after the guard is released, so a delete may land in between;
+        // that race is #408's.
         let _ = state.events.send(event);
         announced = true;
         if finished {

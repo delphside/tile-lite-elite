@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use sqlx::{Pool, Sqlite};
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, Semaphore, broadcast};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore, broadcast};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -60,6 +60,8 @@ mod tests;
 #[cfg(test)]
 mod tests_account_lifecycle;
 #[cfg(test)]
+mod tests_engine_limit;
+#[cfg(test)]
 mod tests_errors;
 #[cfg(test)]
 mod tests_game_lock;
@@ -87,12 +89,17 @@ use self::sweeps_game::*;
 pub use self::scheduler_jobs::spawn_scheduler;
 pub use self::support_mail::SupportMailConfig;
 
-/// One game, behind its own lock, shared by every task working on it.
-pub type GameHandle = Arc<Mutex<GameSession>>;
+/// One game, behind its own lock, shared by every task working on it. Many
+/// tasks may read it at once; a task that changes it has the game alone.
+pub type GameHandle = Arc<RwLock<GameSession>>;
 
-/// A game's lock, held. It owns its `Arc`, so it can outlive the map lookup
-/// that found it.
-pub type GameGuard = OwnedMutexGuard<GameSession>;
+/// A game's lock, held for writing: the one guard that may change the game.
+/// It owns its `Arc`, so it can outlive the map lookup that found it.
+pub type GameGuard = OwnedRwLockWriteGuard<GameSession>;
+
+/// A game's lock, held for reading. It shares the game with other readers and
+/// waits for a writer, so a path takes one only where it changes nothing.
+pub type GameReadGuard = OwnedRwLockReadGuard<GameSession>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -188,7 +195,7 @@ impl AppState {
         let mut games = HashMap::new();
         for id in persistence::list_game_ids(&db).await? {
             if let Some(game) = persistence::load_game(&db, &id).await? {
-                games.insert(id, Arc::new(Mutex::new(game)));
+                games.insert(id, Arc::new(RwLock::new(game)));
             }
         }
 
@@ -239,10 +246,16 @@ impl AppState {
         self.games.read().await.values().cloned().collect()
     }
 
-    /// Locks the game, or `None` where there is no such game: not in the map,
-    /// or deleted while this task waited for its lock.
+    /// Locks the game for writing, or `None` where there is no such game: not
+    /// in the map, or deleted while this task waited for its lock.
     pub(crate) async fn lock_game(&self, game_id: &str) -> Option<GameGuard> {
         lock_handle(self.game_handle(game_id).await?).await
+    }
+
+    /// Locks the game for reading, with the same answer as `lock_game` for a
+    /// game that is not there. For a path that changes nothing.
+    pub(crate) async fn read_game(&self, game_id: &str) -> Option<GameReadGuard> {
+        read_handle(self.game_handle(game_id).await?).await
     }
 
     /// Puts a new game in the map.
@@ -251,7 +264,7 @@ impl AppState {
         self.games
             .write()
             .await
-            .insert(id, Arc::new(Mutex::new(game)));
+            .insert(id, Arc::new(RwLock::new(game)));
     }
 
     /// Tells every open WebSocket the server is stopping: each closes with
@@ -275,12 +288,19 @@ impl AppState {
     }
 }
 
-/// Locks a game found earlier. `None` where the game was deleted meanwhile:
-/// the deleter holds the game's lock while it sets `deleted`, so a task that
-/// waited for the lock finds the flag, and answers as for a game that does
-/// not exist.
+/// Locks a game found earlier for writing. `None` where the game was deleted
+/// meanwhile: the deleter holds the game's write lock while it sets `deleted`,
+/// so a task that waited for the lock finds the flag, and answers as for a
+/// game that does not exist.
 pub(crate) async fn lock_handle(handle: GameHandle) -> Option<GameGuard> {
-    let guard = handle.lock_owned().await;
+    let guard = handle.write_owned().await;
+    (!guard.deleted).then_some(guard)
+}
+
+/// `lock_handle` for reading, with the same check of `deleted`: a reader of a
+/// deleted game answers as for one that does not exist.
+pub(crate) async fn read_handle(handle: GameHandle) -> Option<GameReadGuard> {
+    let guard = handle.read_owned().await;
     (!guard.deleted).then_some(guard)
 }
 
@@ -292,18 +312,24 @@ pub(crate) async fn retire_game(state: &AppState, game: &mut GameGuard) {
     state.games.write().await.remove(&game.id);
 }
 
-/// Deletes a game's rows, then retires it from memory, under the game's lock,
+/// The one way a game is deleted, shared by the admin route and the sweep.
+/// Deletes its rows, then retires it from memory, under the game's write lock,
 /// so a save already in progress finishes first and a later message finds the
-/// flag. `Ok(false)` where the database has no such game, which leaves the
-/// map as it was. A failed delete leaves the game live.
+/// flag. **It is also the one sender of the `deleted_games` notice**, sent once
+/// the game is gone, so a caller does not send it. `Ok(false)` where the
+/// database has no such game, which leaves the map as it was and sends
+/// nothing. A failed delete leaves the game live.
 pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool, sqlx::Error> {
     let mut guard = match state.game_handle(game_id).await {
-        Some(handle) => Some(handle.lock_owned().await),
+        Some(handle) => Some(handle.write_owned().await),
         None => None,
     };
     let deleted = persistence::delete_game(&state.db, game_id).await?;
     if deleted && let Some(guard) = guard.as_mut() {
         retire_game(state, guard).await;
+    }
+    if deleted {
+        let _ = state.deleted_games.send(game_id.to_string());
     }
     Ok(deleted)
 }

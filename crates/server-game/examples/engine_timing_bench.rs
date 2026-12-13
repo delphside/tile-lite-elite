@@ -287,6 +287,8 @@ async fn main() {
         .unwrap_or_else(|| panic!("unknown edition '{edition}' — see VariantRules::EDITION_NAMES"));
 
     let engines = EngineRegistry::default();
+    // One game at a time here, so a one-permit limit never makes it wait.
+    let engine_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let mut samples_ms: Vec<f64> = Vec::new();
     // The opening move of a game is a distinct population: an empty board
     // with no anchors, and the first turn to touch any lazily-built shared
@@ -356,7 +358,7 @@ async fn main() {
             let cpu_before = process_cpu_ms();
             let before = Instant::now();
             let advanced = game
-                .maybe_run_engine_turn(&engines, ENGINE_TURN_TIMEOUT)
+                .maybe_run_engine_turn(&engines, &engine_limit, ENGINE_TURN_TIMEOUT)
                 .await
                 .expect("engine turn should not error in a clean engine-vs-engine game");
             let elapsed_ms = before.elapsed().as_secs_f64() * 1000.0;

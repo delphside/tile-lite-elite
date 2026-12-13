@@ -27,7 +27,8 @@ pub(crate) async fn game_events(
     };
 
     let access = {
-        let Some(game) = state.lock_game(&game_id).await else {
+        // A read guard: the access check changes nothing.
+        let Some(game) = state.read_game(&game_id).await else {
             return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
         };
         resolve_viewer_access(&game, player_id.as_deref())

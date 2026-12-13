@@ -338,6 +338,8 @@ pub(crate) async fn force_resign_seat(
     } else {
         GameEventDto::StateUpdated { game: dto.clone() }
     };
+    // Sent after the guard is released, so a delete may land in between; that
+    // race is #408's.
     let _ = state.events.send(event);
 
     Ok(Json(redact_game_state(dto, &access)))

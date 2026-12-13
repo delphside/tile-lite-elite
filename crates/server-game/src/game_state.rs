@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use api::Reason;
 use api::{
@@ -1378,9 +1379,16 @@ impl GameSession {
     /// `spawn_blocking`, since move search is CPU-bound, not I/O-bound) and
     /// is subject to `engine_timeout`. If the engine hasn't responded by
     /// then, the seat auto-passes rather than stalling the game.
+    ///
+    /// **A search takes a permit of `engine_limit` first** (D62), waiting its
+    /// turn, and `engine_timeout` starts once the permit is held, so a queued
+    /// search loses none of its time. The permit moves into the blocking
+    /// thread and is released when the engine returns, not when the time runs
+    /// out: a search that overran and cannot be cancelled still counts.
     pub async fn maybe_run_engine_turn(
         &mut self,
         engines: &EngineRegistry,
+        engine_limit: &Arc<Semaphore>,
         engine_timeout: Duration,
     ) -> Result<bool, Refusal> {
         if self.status != GameStatus::Active {
@@ -1424,10 +1432,16 @@ impl GameSession {
         let rules_snapshot = self.rules.clone();
         let time_budget_ms = engine_timeout.as_millis() as u64;
 
+        let permit = engine_limit.clone().acquire_owned().await.map_err(|_| {
+            Refusal::defect(Reason::EngineFailed, "the engine limit has been closed")
+        })?;
+
         let compute_start = std::time::Instant::now();
         let outcome = tokio::time::timeout(
             engine_timeout,
             tokio::task::spawn_blocking(move || {
+                // Held until the engine returns, however long that is.
+                let _permit = permit;
                 engine.choose_action(EngineRequest {
                     state: &state_snapshot,
                     seat_number,

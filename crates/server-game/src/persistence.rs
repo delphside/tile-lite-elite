@@ -678,9 +678,10 @@ pub async fn delete_player(pool: &Pool<Sqlite>, player_id: &str) -> Result<bool,
 }
 
 /// Deletes a game and everything that belongs to it (participants, moves,
-/// chat, invitations). Doesn't touch player accounts. Caller is responsible
-/// for also dropping it from the in-memory `AppState.games` map — this only
-/// handles the database side.
+/// chat, invitations). Doesn't touch player accounts. This is the database
+/// side only: delete a game through `app::delete_game`, which takes the game's
+/// lock, retires it from the in-memory `AppState.games` map and sends the
+/// deleted notice.
 ///
 /// **`rating_history` survives.** A player's rating history belongs to the
 /// player rather than to the games that produced it (docs/1.0-rules.md,

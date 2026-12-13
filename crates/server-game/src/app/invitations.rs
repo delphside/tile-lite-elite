@@ -42,6 +42,8 @@ pub(crate) async fn announce_invitation_change(
             .map_err(ApiProblem::from_sqlx)?;
         game_dto_with_invitation_status(state, &game).await?
     };
+    // Sent after the guard is released, so a delete may land in between; that
+    // race is #408's.
     let _ = state.events.send(GameEventDto::StateUpdated { game: dto });
     Ok(())
 }
@@ -366,6 +368,8 @@ pub(crate) async fn accept_invitation(
 
     // Broadcast the unredacted dto — per-connection redaction happens in
     // `stream_events`, not here (see the identical note in `start_game`).
+    // Sent after the guard is released, so a delete may land in between; that
+    // race is #408's.
     let _ = state
         .events
         .send(GameEventDto::StateUpdated { game: dto.clone() });

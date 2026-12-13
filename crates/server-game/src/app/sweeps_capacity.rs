@@ -74,7 +74,6 @@ pub(crate) async fn expire_old_terminal_games(state: &AppState) {
     for game_id in stale_ids {
         match delete_game(state, &game_id).await {
             Ok(_) => {
-                let _ = state.deleted_games.send(game_id.clone());
                 tracing::info!(
                     game_id,
                     retention = %format_duration_days_hours(COMPLETED_GAME_RETENTION.as_secs()),
