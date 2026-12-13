@@ -2741,9 +2741,10 @@ fn parse_served_version(body: &str) -> Option<String> {
 }
 
 /// Whether a tab that has just become visible should start watching for a new
-/// bundle (4.4.1, *How a tab learns there is a new build*): the id `/version.txt` gave (already through `parse_served_version`,
-/// so `None` for an unreadable body or the SPA fallback's HTML) is valid and
-/// differs from the one compiled into this client.
+/// bundle (4.4.1, *How a tab learns there is a new build*): the id
+/// `/version.txt` gave (already through `parse_served_version`, so `None` for
+/// an unreadable body or the SPA fallback's HTML) is valid and differs from the
+/// one compiled into this client.
 ///
 /// This only says a different bundle is being served. Whether reloading would
 /// land on it, or on a half-deployed pair, is the watcher's call. "Cannot tell"
