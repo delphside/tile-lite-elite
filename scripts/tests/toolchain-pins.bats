@@ -64,20 +64,20 @@ broken_copy() {
   echo "$dir"
 }
 
-@test "a Dockerfile dx one patch version off the lock is refused" {
+@test "a Dockerfile dx off the lock is refused" {
   local dir
-  dir="$(broken_copy 's/(dioxus-cli --version )0\.7\.10/\10.7.9/')"
+  dir="$(broken_copy 's/(dioxus-cli --version )[0-9.]+/\10.0.1/')"
   PINS_ROOT="$dir" run pin_agrees dioxus-cli dioxus
   assert_failure
-  assert_output --partial "Dockerfile pins dioxus-cli 0.7.9"
+  assert_output --partial "Dockerfile pins dioxus-cli 0.0.1"
 }
 
 @test "a Dockerfile wasm-bindgen-cli off the lock is refused" {
   local dir
-  dir="$(broken_copy 's/(wasm-bindgen-cli --version )0\.2\.130/\10.2.129/')"
+  dir="$(broken_copy 's/(wasm-bindgen-cli --version )[0-9.]+/\10.0.1/')"
   PINS_ROOT="$dir" run pin_agrees wasm-bindgen-cli wasm-bindgen
   assert_failure
-  assert_output --partial "Dockerfile pins wasm-bindgen-cli 0.2.129"
+  assert_output --partial "Dockerfile pins wasm-bindgen-cli 0.0.1"
 }
 
 @test "a Dockerfile with no pin for the tool is refused, not passed" {

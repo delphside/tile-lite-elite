@@ -2585,8 +2585,9 @@ fn compare_api_version(server: api::ApiVersion, client: api::ApiVersion) -> Vers
     }
 }
 
-/// Checked once, at the start of bootstrap, before anything else talks to
-/// the server — see the call site in `RootApp`.
+/// Checked at the start of bootstrap, before anything else talks to the
+/// server, on reconnect, and when the page becomes visible: see the call
+/// sites in `RootApp`. Also keeps the answer in `SERVER_HEALTH`.
 async fn check_api_version(server_url: &str) -> VersionCheck {
     match get_json::<api::HealthDto>(&format!("{server_url}/health")).await {
         Ok(health) => {
@@ -2740,7 +2741,7 @@ fn parse_served_version(body: &str) -> Option<String> {
 }
 
 /// Whether a tab that has just become visible should start watching for a new
-/// bundle: the id `/version.txt` gave (already through `parse_served_version`,
+/// bundle (4.4.1, *How a tab learns there is a new build*): the id `/version.txt` gave (already through `parse_served_version`,
 /// so `None` for an unreadable body or the SPA fallback's HTML) is valid and
 /// differs from the one compiled into this client.
 ///
@@ -2826,8 +2827,12 @@ fn on_page_visible(mut counter: Signal<u32>) {
     };
     let watched = document.clone();
     let listener = Closure::<dyn FnMut()>::new(move || {
-        if watched.visibility_state() == web_sys::VisibilityState::Visible {
-            *counter.write() += 1;
+        // `try_write`: the listener outlives a remount of `RootApp` (dev
+        // hot-reload), after which the signal it holds is gone.
+        if watched.visibility_state() == web_sys::VisibilityState::Visible
+            && let Ok(mut count) = counter.try_write()
+        {
+            *count += 1;
         }
     });
     let _ = document
