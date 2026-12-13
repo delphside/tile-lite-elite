@@ -8,8 +8,8 @@
 use game_wire::{GameMessage, PlayerId, SeatId};
 use rules_shared::{MoveError, format_move_error};
 
-use super::{GameSession, MAX_CHAT_MESSAGE_LEN, Refusal};
-use api::game::InfoReason;
+use super::{GameSession, InvitationId, MAX_CHAT_MESSAGE_LEN, Refusal};
+use api::game::{GameEventDto, InfoReason};
 use api::{GameStatus, Reason};
 
 /// The end a change caused: the winner and the end-of-game rack adjustments.
@@ -86,7 +86,8 @@ pub struct Resolved {
 }
 
 /// What only the server issues, in `server-game` so no client can build one.
-/// The rename message joins with step 5.
+/// The rename message (`UpdateUserDetails`) is not built: a rename reaches no
+/// game yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemMessage {
     /// A followed link or a verified address names the account an invitation
@@ -105,11 +106,19 @@ pub enum SystemMessage {
     AdminForceEnd,
     /// A move-time reminder went out for the seat, so it is not sent twice.
     ReminderSent { seat: u8 },
+    /// The creator sent the invitation of a legacy seat nothing was sent for
+    /// (`/invite`): the seat takes `invitation`, the ID the row and the link
+    /// carry, in place of the one derived for it. Goes with `/invite` at step
+    /// 10.
+    InvitationSent {
+        seat: SeatId,
+        invitation: InvitationId,
+    },
 }
 
 /// What a change was, structured, for the log and for the client
 /// (71-03, *The message*). The server converts it to
-/// `api::game::GameEventDto` when it publishes (step 5).
+/// `api::game::GameEventDto` for the game log (`GameEvent::to_dto`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GameEvent {
     Placed {
@@ -178,6 +187,100 @@ pub enum GameEvent {
     KeepRequested,
     /// A deleted account was taken off the game's seats or its creator.
     PlayerReleased,
+    /// A legacy seat's invitation was sent (`SystemMessage::InvitationSent`).
+    /// The wire has no event for it: it goes with `/invite` at step 10.
+    InvitationSent {
+        seat: SeatId,
+    },
+}
+
+impl GameEvent {
+    /// The event's tag: the `kind` of its `GameEventDto`, which is the log's
+    /// `kind` column. The server's own `PlayerReleased` has no DTO and is
+    /// named here alone.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Placed { .. } => "placed",
+            Self::Passed { .. } => "passed",
+            Self::Exchanged { .. } => "exchanged",
+            Self::Resigned { .. } => "resigned",
+            Self::ForceResigned { .. } => "force_resigned",
+            Self::TimedOut { .. } => "timed_out",
+            Self::Started => "started",
+            Self::Aborted => "aborted",
+            Self::SeatAdded { .. } => "seat_added",
+            Self::SeatWithdrawn { .. } => "seat_withdrawn",
+            Self::SeatsSwapped { .. } => "seats_swapped",
+            Self::SeatHidden { .. } => "seat_hidden",
+            Self::Finished { .. } => "finished",
+            Self::ChatPosted { .. } => "chat_posted",
+            Self::ReminderSent { .. } => "reminder_sent",
+            Self::InvitationPassed { .. } => "invitation_passed",
+            Self::InvitationAccepted { .. } => "invitation_accepted",
+            Self::InvitationDeclined { .. } => "invitation_declined",
+            Self::KeepRequested => "keep_requested",
+            Self::PlayerReleased => "player_released",
+            Self::InvitationSent { .. } => "invitation_sent",
+        }
+    }
+
+    /// The event as the wire carries it, safe for any recipient (71-05b,
+    /// *Structured descriptions*). `game` is the game after the change: a chat
+    /// message names its author's seat, which the event does not. `None` for
+    /// `PlayerReleased`, which the wire has no event for.
+    pub fn to_dto(&self, game: &GameSession) -> Option<GameEventDto> {
+        use GameEventDto as Dto;
+        Some(match self {
+            Self::Placed {
+                seat,
+                main_word,
+                score,
+                ended,
+            } => Dto::Placed {
+                seat: *seat,
+                main_word: main_word.clone(),
+                score: *score,
+                ended: ended.clone(),
+            },
+            Self::Passed { seat, ended } => Dto::Passed {
+                seat: *seat,
+                ended: ended.clone(),
+            },
+            Self::Exchanged { seat, count, ended } => Dto::Exchanged {
+                seat: *seat,
+                count: *count,
+                ended: ended.clone(),
+            },
+            Self::Resigned { seat } => Dto::Resigned { seat: *seat },
+            Self::ForceResigned { seat } => Dto::ForceResigned { seat: *seat },
+            Self::TimedOut { seat } => Dto::TimedOut { seat: *seat },
+            Self::Started => Dto::Started,
+            Self::Aborted => Dto::Aborted,
+            Self::SeatAdded { seat } => Dto::SeatAdded { seat: seat.0 },
+            Self::SeatWithdrawn { seat } => Dto::SeatWithdrawn { seat: seat.0 },
+            Self::SeatsSwapped { a, b } => Dto::SeatsSwapped { a: a.0, b: b.0 },
+            Self::SeatHidden { seat } => Dto::SeatHidden {
+                seat: seat.map(|seat| seat.0),
+            },
+            Self::Finished { winner } => Dto::Finished { winner: *winner },
+            Self::ChatPosted { player } => Dto::ChatPosted {
+                // The author's seat by its id, which the start never changes;
+                // none for a creator who holds no seat.
+                seat: game
+                    .seats()
+                    .iter()
+                    .find(|seat| seat.player.as_ref() == Some(player))
+                    .map(|seat| seat.id.0),
+                player: player.0.clone(),
+            },
+            Self::ReminderSent { seat } => Dto::ReminderSent { seat: *seat },
+            Self::InvitationPassed { seat } => Dto::InvitationPassed { seat: seat.0 },
+            Self::InvitationAccepted { seat } => Dto::InvitationAccepted { seat: seat.0 },
+            Self::InvitationDeclined { seat } => Dto::InvitationDeclined { seat: seat.0 },
+            Self::KeepRequested => Dto::KeepRequested,
+            Self::PlayerReleased | Self::InvitationSent { .. } => return None,
+        })
+    }
 }
 
 /// The result of an accepted change.
@@ -439,9 +542,10 @@ impl GameSession {
     ///
     /// Who sent the message is checked before this, by the handler, except
     /// that an invitation's own addressee is checked here, so the one winner of
-    /// a race for it is decided in one place, under the game's lock. What it
-    /// does not yet do, because their models arrive later: save and publish
-    /// (step 5) and refuse a deleted game (step 5).
+    /// a race for it is decided in one place, under the game's lock. It
+    /// changes the game in memory only: the Game service
+    /// (`app/game_service.rs`) calls it, under the lock, then saves, logs and
+    /// publishes, and refuses a deleted game first.
     pub fn apply(&mut self, command: GameCommand, now: i64) -> Result<Applied, ApplyError> {
         self.apply_measured(command, now, None)
     }
@@ -449,7 +553,7 @@ impl GameSession {
     /// `apply` for a move whose duration the caller measured, an engine's
     /// compute time, in microseconds. A human's move records its turn's wall
     /// clock instead.
-    pub(super) fn apply_measured(
+    pub(crate) fn apply_measured(
         &mut self,
         command: GameCommand,
         now: i64,
@@ -559,6 +663,9 @@ impl GameSession {
                     GameEvent::TimedOut { seat }
                 }
                 SystemMessage::AdminForceEnd => self.admin_force_finish(now)?,
+                SystemMessage::InvitationSent { seat, invitation } => {
+                    self.mark_invitation_sent(seat, invitation)?
+                }
                 SystemMessage::ReminderSent { seat } => {
                     if self.status != GameStatus::Active {
                         return Err(ApplyError::GameNotActive);

@@ -12,6 +12,8 @@ use crate::game_state::{
 use game_wire::SeatId;
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
 
+#[cfg(test)]
+mod game_log_tests;
 mod snapshot_seats;
 use snapshot_seats::{
     LegacyGame, LegacyParticipant, PersistedSeat, SCHEMA_VERSION, seats_from_legacy,
@@ -266,7 +268,35 @@ pub(crate) fn snapshot_json(session: &GameSession) -> String {
     .expect("game session should serialize")
 }
 
+/// One row of the game log (`game_events`, 71-08, *Database*), as the Game
+/// service builds it: what a change was and who made it. The game's id and the
+/// row's place in the game's sequence are the save's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameLogRow {
+    /// The game's version once the change was made.
+    pub version: i64,
+    /// The event's tag, which is `GameEventDto`'s `kind`.
+    pub kind: String,
+    /// The account that sent the message, the administrator for an
+    /// administrator's, `None` for the server's own.
+    pub actor_id: Option<String>,
+    /// The event as `GameEventDto` serialises it.
+    pub payload_json: String,
+}
+
+/// A game's state, saved on its own: for a game that has no change to log.
 pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(), sqlx::Error> {
+    save_game_logged(pool, session, None).await
+}
+
+/// Saves a game and, in the same transaction, appends the change that led to
+/// this state to its log, so a game and its log never disagree. `log` is
+/// `None` where nothing is to be recorded.
+pub async fn save_game_logged(
+    pool: &Pool<Sqlite>,
+    session: &GameSession,
+    log: Option<&GameLogRow>,
+) -> Result<(), sqlx::Error> {
     let now = now_unix_seconds();
     let mut tx = pool.begin().await?;
 
@@ -423,8 +453,64 @@ pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(),
             .await?;
     }
 
+    if let Some(row) = log {
+        // `seq` is the log's own per-game sequence, 1 for the first row. The
+        // game's lock serialises the saves of one game, and the primary key
+        // refuses a second row of the same `seq` where it did not.
+        sqlx::query(
+            "insert into game_events (
+                game_id, seq, version, kind, actor_id, payload_json, created_at
+            ) select ?1, coalesce(max(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6
+            from game_events where game_id = ?1",
+        )
+        .bind(&session.id)
+        .bind(row.version)
+        .bind(&row.kind)
+        .bind(&row.actor_id)
+        .bind(&row.payload_json)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     tx.commit().await?;
     Ok(())
+}
+
+/// One stored row of a game's log, read back.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoggedEvent {
+    pub seq: i64,
+    pub version: i64,
+    pub kind: String,
+    pub actor_id: Option<String>,
+    pub payload_json: String,
+}
+
+/// A game's log in the order it happened.
+#[cfg(test)]
+pub async fn list_game_events(
+    pool: &Pool<Sqlite>,
+    game_id: &str,
+) -> Result<Vec<LoggedEvent>, sqlx::Error> {
+    let rows = sqlx::query(
+        "select seq, version, kind, actor_id, payload_json from game_events
+        where game_id = ?1 order by seq",
+    )
+    .bind(game_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(|row| LoggedEvent {
+            seq: row.get(0),
+            version: row.get(1),
+            kind: row.get(2),
+            actor_id: row.get(3),
+            payload_json: row.get(4),
+        })
+        .collect())
 }
 
 pub async fn load_game(pool: &Pool<Sqlite>, id: &str) -> Result<Option<GameSession>, sqlx::Error> {
@@ -444,7 +530,21 @@ pub async fn load_game(pool: &Pool<Sqlite>, id: &str) -> Result<Option<GameSessi
     } else {
         Vec::new()
     };
-    session_from_snapshot_json_with(&json, &invitations).map(Some)
+    // What each player who said no is called, to tell a row that is a seat's
+    // from one left under its number by a seat that was removed.
+    let mut names = std::collections::HashMap::new();
+    for player in invitations
+        .iter()
+        .filter(|row| row.status == "rejected")
+        .filter_map(|row| row.invited_player_id.as_ref())
+    {
+        if !names.contains_key(player)
+            && let Some(record) = get_player_by_id(pool, player).await?
+        {
+            names.insert(player.clone(), record.display_name);
+        }
+    }
+    session_from_snapshot_json_with(&json, &invitations, &names).map(Some)
 }
 
 fn snapshot_is_legacy(json: &str) -> bool {
@@ -461,7 +561,7 @@ fn snapshot_is_legacy(json: &str) -> bool {
 /// is an error naming it, not a missing field.
 #[cfg(test)]
 pub(crate) fn session_from_snapshot_json(json: &str) -> Result<GameSession, sqlx::Error> {
-    session_from_snapshot_json_with(json, &[])
+    session_from_snapshot_json_with(json, &[], &std::collections::HashMap::new())
 }
 
 /// [`session_from_snapshot_json`], given the game's `game_invitations` rows
@@ -469,14 +569,16 @@ pub(crate) fn session_from_snapshot_json(json: &str) -> Result<GameSession, sqlx
 fn session_from_snapshot_json_with(
     json: &str,
     invitations: &[InvitationRecord],
+    player_names: &std::collections::HashMap<String, String>,
 ) -> Result<GameSession, sqlx::Error> {
     #[derive(Deserialize)]
     struct Versioned {
         #[serde(default)]
         schema_version: u32,
     }
+    // An error, not a panic: a reload under a game's lock reads this (D69).
     let Versioned { schema_version } =
-        serde_json::from_str(json).expect("persisted game should parse");
+        serde_json::from_str(json).map_err(|error| sqlx::Error::Decode(error.into()))?;
     if schema_version > SCHEMA_VERSION {
         return Err(sqlx::Error::Decode(
             format!("a game snapshot has schema_version {schema_version}, which this server does not know")
@@ -484,8 +586,8 @@ fn session_from_snapshot_json_with(
         ));
     }
 
-    let persisted =
-        serde_json::from_str::<PersistedGame>(json).expect("persisted game should parse");
+    let persisted = serde_json::from_str::<PersistedGame>(json)
+        .map_err(|error| sqlx::Error::Decode(error.into()))?;
     let seats = match schema_version {
         0 => seats_from_legacy(
             &LegacyGame {
@@ -494,6 +596,7 @@ fn session_from_snapshot_json_with(
                 turn: persisted.turn_number,
                 moves: &persisted.moves,
                 invitations,
+                player_names,
             },
             persisted.participants,
         ),
@@ -521,7 +624,7 @@ fn session_from_snapshot_json_with(
         removed_by_creator: persisted.removed_by_creator,
         random_seed: persisted.random_seed,
         rules,
-        state,
+        state: Box::new(state),
         bag: persisted.bag,
         seats,
         moves: persisted.moves,
@@ -802,6 +905,12 @@ pub async fn delete_game(pool: &Pool<Sqlite>, game_id: &str) -> Result<bool, sql
         .execute(&mut *tx)
         .await?;
     sqlx::query("delete from game_invitations where game_id = ?1")
+        .bind(game_id)
+        .execute(&mut *tx)
+        .await?;
+    // By hand until the rebuild declares the foreign key (migration 0008 has
+    // none).
+    sqlx::query("delete from game_events where game_id = ?1")
         .bind(game_id)
         .execute(&mut *tx)
         .await?;

@@ -293,9 +293,8 @@ pub(crate) async fn create_game(
     );
     let access = resolve_viewer_access(&game, Some(&creator_player_id));
 
-    persistence::save_game(&state.db, &game)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
+    // Saved at version 1 with `Created` as the first row of its log.
+    game_service::create(&state, &game, &creator_player_id).await?;
 
     // Every invited seat's invitation goes out with the game (71-04, *Adding
     // an invited seat sends its invitation*): a row under the ID the seat was
@@ -386,92 +385,73 @@ pub(crate) async fn start_game(
 ) -> Result<Json<api::GameStateDto>, ApiProblem> {
     let caller_player_id = require_session(&state, &headers, "Sign in to start a game").await?;
 
-    // Whether this request started the game. A second start, or one for an
-    // aborted game, changes nothing, so it saves and publishes nothing
-    // (71-03; design authority ruling 4).
-    let started_now = {
-        let mut game = state
-            .lock_game(&game_id)
-            .await
-            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-
-        if !caller_may_manage_game(&game, Some(&caller_player_id)) {
+    // `apply` checks the roster as the start drops the spent seats (GAME-3: at
+    // least two seats left, none still pending). A game that has started
+    // already is answered with the game as it stands, as it always has been:
+    // `apply` answers a second start with a success that changes nothing, which
+    // saves and publishes nothing (71-03; design authority ruling 4), and an
+    // aborted game's refusal leaves nothing to undo.
+    match submit_with(&state, &game_id, |game| {
+        if !caller_may_manage_game(game, Some(&caller_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
                 "Only the game's creator can start it",
             ));
         }
+        Ok(Submission::new(GameCommand::sent_by(
+            Some(PlayerId(caller_player_id.clone())),
+            GameMessage::Start,
+        ))
+        .without_state())
+    })
+    .await
+    {
+        Ok(_) | Err(SubmitError::Refused(ApplyError::GameNotWaiting)) => {}
+        Err(error) => return Err(error.into()),
+    }
 
-        // `apply` checks the roster as the start drops the spent seats
-        // (GAME-3: at least two seats left, none still pending). A game that
-        // has started already is answered with the game as it stands, as it
-        // always has been: `apply` answers a second start with a success that
-        // changes nothing, and an aborted game's refusal leaves nothing to
-        // undo.
-        match game.apply(GameCommand::player(GameMessage::Start), now_unix_seconds()) {
-            Ok(applied) => applied.event.is_some(),
-            Err(ApplyError::GameNotWaiting) => false,
-            Err(error) => return Err(ApiProblem::from(Refusal::from(error))),
-        }
-    };
+    // The game's lock is let go before the engines play: see
+    // `run_engine_turns`'s own doc comment for why holding it across the whole
+    // multi-turn loop would starve the game's other requests for the entire
+    // duration of an all-engine game.
+    run_engine_turns(&state, &game_id).await?;
 
-    // Deliberately released before this — see `run_engine_turns`'s own doc
-    // comment for why holding the lock across the whole multi-turn loop
-    // would starve the game's other requests for the entire duration of an
-    // all-engine game.
-    let engine_turns = run_engine_turns(&state, &game_id).await?;
+    let dto = current_state_for(&state, &game_id, &caller_player_id).await?;
+    tracing::info!(game_id = %game_id, status = ?dto.status, "game started");
+    Ok(Json(dto))
+}
 
+/// The game as it stands, for the caller to see, with the ratings a client
+/// shows. For a route whose answer is the game after the engines have played,
+/// which is later than the change the caller made.
+///
+/// `resolve_viewer_access` may resolve a caller who is tied to the game not at
+/// all (any signed-in user may start an all-engine game) to `Rejected`, and
+/// `redact_game_state` treats `Rejected` as `Creator`: no racks, no chat.
+async fn current_state_for(
+    state: &AppState,
+    game_id: &str,
+    caller_player_id: &str,
+) -> Result<api::GameStateDto, ApiProblem> {
+    // A read guard: this changes nothing.
     let (mut dto, access) = {
         let game = state
-            .lock_game(&game_id)
+            .read_game(game_id)
             .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-        let dto = game.to_dto();
-        if started_now {
-            persistence::save_game(&state.db, &game)
-                .await
-                .map_err(ApiProblem::from_sqlx)?;
-        }
-        // For an all-engine game, `caller_player_id` may belong to nobody
-        // tied to this game at all (any signed-in user may start it, per
-        // the check above) — `resolve_viewer_access` correctly resolves
-        // that case to `Rejected`, and `redact_game_state` already treats
-        // `Rejected` the same as `Creator` (no racks, no chat) rather than
-        // panicking, so this is safe to call unconditionally here.
-        let access = resolve_viewer_access(&game, Some(&caller_player_id));
-        (dto, access)
+        let access = resolve_viewer_access(&game, Some(caller_player_id));
+        (game.to_dto(), access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    // An all-engine game (e.g. Bot Showdown) can finish entirely within
-    // `run_engine_turns` above, before this handler ever gets to broadcast
-    // anything — so `dto.status` may already be `Finished` here, and a
-    // seated participant's rating may have just moved.
+    // An all-engine game can finish entirely within `run_engine_turns`, so
+    // `dto.status` may already be `Finished` here, and a seated participant's
+    // rating may have just moved.
     stats::attach_rating_deltas(&state.db, &mut dto)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-
-    tracing::info!(game_id = %dto.id, status = ?dto.status, "game started");
-
-    // Broadcast the *unredacted* dto — each connected socket redacts it to
-    // its own viewer's tier in `stream_events`, right before sending. A
-    // pre-redacted broadcast would mean every other connection's own
-    // redaction step operates on already-stripped data (e.g. losing their
-    // own rack because *this* caller's tier didn't include it).
-    // Skipped when an engine already advanced: `run_engine_turns` has
-    // broadcast the resulting state, and this would repeat it at the same
-    // `version` only to be discarded by the client. The loop's events carry
-    // the started game just as this one would — an all-engine game simply
-    // announces itself through those instead.
-    // (Sent after the guard is released, so a delete may land in between; that
-    // race is #408's.)
-    if started_now && !engine_turns.announced {
-        let _ = state
-            .events
-            .send(GameEventDto::GameStarted { game: dto.clone() });
-    }
-    Ok(Json(redact_game_state(dto, &access)))
+    Ok(redact_game_state(dto, &access))
 }
 
 /// The one rule for acting as a seat, shared by `submit_action` and
@@ -522,14 +502,9 @@ pub(crate) async fn submit_action(
 
     expire_overdue_turn(&state, &game_id).await;
 
-    {
-        let mut game = state
-            .lock_game(&game_id)
-            .await
-            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-
+    submit_with(&state, &game_id, |game| {
         require_own_seat(
-            &game,
+            game,
             request.seat_number,
             caller_player_id.as_deref(),
             &headers,
@@ -557,59 +532,26 @@ pub(crate) async fn submit_action(
             },
             PlayerActionDto::Resign => GameMessage::Resign { seat },
         };
-        game.apply(
-            GameCommand::sent_by(caller_player_id.clone().map(PlayerId), message),
-            now_unix_seconds(),
-        )
-        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
+        Ok(Submission::new(GameCommand::sent_by(
+            caller_player_id.clone().map(PlayerId),
+            message,
+        ))
+        .without_state())
+    })
+    .await?;
+
+    // Deliberately released before this: see `run_engine_turns`'s own doc
+    // comment for why holding the lock across the whole multi-turn loop would
+    // starve the game's other requests.
+    run_engine_turns(&state, &game_id).await?;
+
+    // `require_own_seat` has refused a caller with no session, so there is one.
+    let caller = caller_player_id.ok_or_else(ApiProblem::internal)?;
+    let dto = current_state_for(&state, &game_id, &caller).await?;
+    if dto.status == api::GameStatus::Finished {
+        tracing::info!(game_id = %dto.id, winner_seat = ?dto.winner_seat, "game finished");
     }
-
-    // Deliberately released before this — see `run_engine_turns`'s own doc
-    // comment for why holding the lock across the whole multi-turn loop
-    // would starve the game's other requests.
-    let engine_turns = run_engine_turns(&state, &game_id).await?;
-
-    let (mut dto, access) = {
-        let game = state
-            .lock_game(&game_id)
-            .await
-            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-        let dto = game.to_dto();
-        persistence::save_game(&state.db, &game)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(&game, caller_player_id.as_deref());
-        (dto, access)
-    };
-    stats::attach_current_ratings(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    // A no-op unless this move (or a follow-on engine turn triggered by
-    // `run_engine_turns` above) just finished the game via a normal
-    // ending or a voluntary resignation — the only endings that move
-    // rating (see `stats::settle_ratings`).
-    stats::attach_rating_deltas(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-
-    // Broadcast the unredacted dto — per-connection redaction happens in
-    // `stream_events`, not here (see the identical note in `start_game`).
-    // Only when no engine advanced. Otherwise `run_engine_turns` has
-    // already announced this exact state, and repeating it at the same
-    // `version` is a message the client is guaranteed to drop.
-    if !engine_turns.announced {
-        let event = if dto.status == api::GameStatus::Finished {
-            tracing::info!(game_id = %dto.id, winner_seat = ?dto.winner_seat, "game finished");
-            GameEventDto::GameFinished { game: dto.clone() }
-        } else {
-            GameEventDto::StateUpdated { game: dto.clone() }
-        };
-        // Sent after the guard is released, so a delete may land in between;
-        // that race is #408's.
-        let _ = state.events.send(event);
-    }
-
-    Ok(Json(redact_game_state(dto, &access)))
+    Ok(Json(dto))
 }
 
 /// Not routed through `submit_action`/`PlayerActionDto` — that pipeline
@@ -625,40 +567,17 @@ pub(crate) async fn post_chat_message(
 ) -> Result<Json<api::GameStateDto>, ApiProblem> {
     let caller_player_id = require_session(&state, &headers, "Sign in to chat").await?;
 
-    let (mut dto, access) = {
-        let mut game = state
-            .lock_game(&game_id)
-            .await
-            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-
-        game.apply(
-            GameCommand::sent_by(
-                Some(PlayerId(caller_player_id.clone())),
-                GameMessage::ChatPosted { body: request.body },
-            ),
-            now_unix_seconds(),
-        )
-        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
-
-        let dto = game.to_dto();
-        persistence::save_game(&state.db, &game)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(&game, Some(&caller_player_id));
-        (dto, access)
-    };
-    stats::attach_current_ratings(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-
-    // Broadcast the unredacted dto — per-connection redaction happens in
-    // `stream_events`, not here (see the identical note in `start_game`).
-    // Sent after the guard is released, so a delete may land in between; that
-    // race is #408's.
-    let _ = state
-        .events
-        .send(GameEventDto::StateUpdated { game: dto.clone() });
-    Ok(Json(redact_game_state(dto, &access)))
+    let accepted = submit(
+        &state,
+        &game_id,
+        Submission::new(GameCommand::sent_by(
+            Some(PlayerId(caller_player_id.clone())),
+            GameMessage::ChatPosted { body: request.body },
+        ))
+        .viewed_by(Some(&caller_player_id)),
+    )
+    .await?;
+    Ok(Json(accepted.answer()?))
 }
 
 /// Hides a finished game from the caller's own games list — see
@@ -678,56 +597,48 @@ pub(crate) async fn remove_game_for_player(
     )
     .await?;
 
-    let mut game = state
-        .lock_game(&game_id)
-        .await
-        .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
+    submit_with(&state, &game_id, |game| {
+        // A seat the caller declined or withdrew from holds nobody but still
+        // names them, and is theirs to hide (71-03, `Hide`).
+        let spent_seat = game
+            .seats()
+            .iter()
+            .find(|seat| {
+                seat.is_spent()
+                    && seat.player.as_ref().map(|p| p.0.as_str()) == Some(&caller_player_id)
+            })
+            .map(|seat| seat.id);
+        if spent_seat.is_none()
+            && resolve_viewer_access(game, Some(&caller_player_id)) == ViewerAccess::Rejected
+        {
+            return Err(ApiProblem::new(
+                Reason::NotInGame,
+                "You are not part of this game",
+            ));
+        }
 
-    // A seat the caller declined or withdrew from holds nobody but still names
-    // them, and is theirs to hide (71-03, `Hide`).
-    let spent_seat = game
-        .seats()
-        .iter()
-        .find(|seat| {
-            seat.is_spent() && seat.player.as_ref().map(|p| p.0.as_str()) == Some(&caller_player_id)
-        })
-        .map(|seat| seat.id);
-    if spent_seat.is_none()
-        && resolve_viewer_access(&game, Some(&caller_player_id)) == ViewerAccess::Rejected
-    {
-        return Err(ApiProblem::new(
-            Reason::NotInGame,
-            "You are not part of this game",
-        ));
-    }
-
-    // The caller's own seat carries the hide, checked first as
-    // `resolve_viewer_access` prefers a seat to the creator; only a creator
-    // who holds none hides on the game.
-    let seat = game
-        .seats()
-        .iter()
-        .find(|seat| seat.holder() == Some(caller_player_id.as_str()))
-        .map(|seat| seat.id)
-        .or(spent_seat);
-    if seat.is_none() && game.creator_player_id.as_deref() != Some(caller_player_id.as_str()) {
-        return Err(ApiProblem::new(
-            Reason::NotParticipant,
-            "You are not a participant in this game",
-        ));
-    }
-    game.apply(
-        GameCommand::sent_by(
+        // The caller's own seat carries the hide, checked first as
+        // `resolve_viewer_access` prefers a seat to the creator; only a creator
+        // who holds none hides on the game.
+        let seat = game
+            .seats()
+            .iter()
+            .find(|seat| seat.holder() == Some(caller_player_id.as_str()))
+            .map(|seat| seat.id)
+            .or(spent_seat);
+        if seat.is_none() && game.creator_player_id.as_deref() != Some(caller_player_id.as_str()) {
+            return Err(ApiProblem::new(
+                Reason::NotParticipant,
+                "You are not a participant in this game",
+            ));
+        }
+        Ok(Submission::new(GameCommand::sent_by(
             Some(PlayerId(caller_player_id.clone())),
             GameMessage::Hide { seat },
-        ),
-        now_unix_seconds(),
-    )
-    .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
-
-    persistence::save_game(&state.db, &game)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
+        ))
+        .without_state())
+    })
+    .await?;
 
     Ok(Json(serde_json::json!({"status": "removed"})))
 }
@@ -836,62 +747,24 @@ pub(crate) const MAX_ENGINE_TURNS_PER_TRIGGER: usize = 400;
 /// `MAX_ENGINE_TURNS_PER_TRIGGER`) still finishes in a few seconds.
 pub(crate) const ENGINE_TURN_BROADCAST_DELAY: Duration = Duration::from_millis(120);
 
-/// Broadcasts a `StateUpdated`/`GameFinished` event after every individual
-/// engine turn, not just once when the whole loop finishes. Without this, an
-/// all-engine game (nothing left to block on a human) runs start-to-finish
-/// inside a single `/start` (or `/actions`) request, and a client watching
-/// it live never sees anything but the final state — the moves happen too
-/// fast to be visible in the one HTTP response, but the WebSocket is a
-/// separate connection, so a caller subscribed to this game *before*
-/// issuing that request still receives every intermediate move as it's
-/// computed, even though the request itself won't resolve until the whole
-/// game is done.
-///
-/// Takes `&AppState`/`game_id` and reacquires the game's lock fresh each
-/// turn, rather than taking an already-locked `&mut GameSession` and holding
-/// that one lock for the whole loop — holding it continuously starved every
-/// other request needing this game (most importantly a WebSocket
-/// connection's own lock in `game_events`) for the entire multi-turn
-/// duration, silently defeating the "subscribe before triggering" design
-/// above: the socket's `state.lock_game` would block until the whole game had
-/// already finished and every broadcast already sent to nobody. A turn is
-/// single-digit milliseconds against the 120ms pacing gap below, so releasing
-/// the lock between turns (before that sleep and before the broadcast send,
-/// both lock-free) still leaves plenty of room for a pending reader to get
-/// in. Other games' requests never wait on it: the lock is the game's own.
-/// What `run_engine_turns` did, so its caller knows whether the current
-/// state has already been announced.
-///
-/// Without this both the loop and its caller broadcast the same state, at
-/// the same `version` — and since the client applies only a strictly
-/// greater version, the caller's event was always discarded. Harmless while
-/// the two payloads matched, and a silent bug the moment they didn't: it is
-/// how both the missing rating change and the blanked-out `current_rating`
-/// reached the UI.
-pub(crate) struct EngineTurnsOutcome {
-    /// An engine advanced, so the loop has already broadcast the resulting
-    /// state. The caller should not broadcast it again.
-    pub(crate) announced: bool,
-}
-
-/// One engine turn, if an engine is on turn: the new state and whether the
-/// game has finished, or `None` where nothing was played (no engine on turn,
-/// the game gone, or the position moved on while the engine searched).
+/// One engine turn, if an engine is on turn: the change the Game service
+/// accepted, or `None` where nothing was played (no engine on turn, the game
+/// gone, or the position moved on while the engine searched).
 ///
 /// **The order is the permit, then the map, then the game, and no game's lock
 /// is held while the search waits or runs** (71-03, *How the version uses
 /// Tokio*; 71-06). The turn is read under a read guard that is dropped; the
 /// permit of `engine_limit` is awaited with nothing held, so a game queued for
 /// it blocks nobody's reads, listings or sweeps; the search runs on the
-/// blocking pool from a copy of the position; and only then is the game
-/// locked for writing, the engine's seat and turn checked again, and the
-/// choice applied through `apply`. A choice for a position that moved on is
-/// dropped, and its permit was released when the search returned.
+/// blocking pool from a copy of the position; and only then is the choice
+/// submitted like any other change, the engine's seat and turn checked again
+/// under the game's lock. A choice for a position that moved on is dropped, and
+/// its permit was released when the search returned.
 pub(crate) async fn run_engine_turn(
     state: &AppState,
     game_id: &str,
     engine_timeout: Duration,
-) -> Result<Option<(api::GameStateDto, bool)>, ApiProblem> {
+) -> Result<Option<Accepted>, ApiProblem> {
     let job = {
         let Some(game) = state.read_game(game_id).await else {
             // Game vanished from under us (e.g. deleted concurrently).
@@ -917,26 +790,35 @@ pub(crate) async fn run_engine_turn(
         .await
         .map_err(ApiProblem::from)?;
 
-    let Some(mut game) = state.lock_game(game_id).await else {
-        return Ok(None);
-    };
-    if game.engine_on_turn() != Some((job.seat, job.turn)) {
-        return Ok(None);
-    }
-    game.apply_engine_outcome(&job, outcome)
-        .map_err(ApiProblem::from)?;
-    let finished = game.status == api::GameStatus::Finished;
-    Ok(Some((game.to_dto(), finished)))
+    submit_if(state, game_id, |game| {
+        if game.engine_on_turn() != Some((job.seat, job.turn)) {
+            return Ok(None);
+        }
+        let (command, compute_us) = game.engine_command(&job, outcome);
+        Ok(Some(
+            Submission::new(command)
+                .measured(compute_us)
+                .without_state(),
+        ))
+    })
+    .await
+    .map_err(ApiProblem::from)
 }
 
-pub(crate) async fn run_engine_turns(
-    state: &AppState,
-    game_id: &str,
-) -> Result<EngineTurnsOutcome, ApiProblem> {
-    let mut announced = false;
+/// Plays every engine turn the game is waiting on, one at a time, each its own
+/// change: saved, logged and published by the Game service before the next is
+/// searched, so a client watching sees every move as it is made and an
+/// all-engine game does not run start to finish in one announcement.
+///
+/// The game's lock is taken fresh each turn, rather than held for the loop:
+/// holding it continuously starved every other request needing the game for the
+/// entire multi-turn duration (a WebSocket connection's own read among them). A
+/// turn is single-digit milliseconds against the pacing gap below, so releasing
+/// the lock between turns leaves plenty of room for a pending reader to get in.
+/// Other games' requests never wait on it: the lock is the game's own.
+pub(crate) async fn run_engine_turns(state: &AppState, game_id: &str) -> Result<(), ApiProblem> {
     for _ in 0..MAX_ENGINE_TURNS_PER_TRIGGER {
-        let outcome = run_engine_turn(state, game_id, ENGINE_TURN_TIMEOUT).await?;
-        let Some((mut dto, finished)) = outcome else {
+        let Some(turn) = run_engine_turn(state, game_id, ENGINE_TURN_TIMEOUT).await? else {
             // Nothing was played. If the position moved on while the engine
             // searched, its answer was dropped, and whoever is on turn now
             // may be an engine too: read again and go on. Where no engine is
@@ -950,67 +832,10 @@ pub(crate) async fn run_engine_turns(
             }
             break;
         };
-
-        // Every broadcast from here must be a *complete* dto, because it is
-        // the one the client keeps: the calling handler re-broadcasts the
-        // same state afterwards, but at the same `version`, and the client
-        // applies an update only on a strictly greater one
-        // (`should_apply_update`). A field left unattached here is therefore
-        // a field the client never sees. `current_rating` was exactly that
-        // — `to_dto()` leaves it `None`, so opponent ratings blanked out of
-        // the panel after every engine move.
-        stats::attach_current_ratings(&state.db, &mut dto)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-
-        // Persist *before* announcing the finish, so the event carries the
-        // rating change. `settle_ratings` runs inside `save_game` (gated on
-        // `stats_settled_at`, so it fires exactly once), and
-        // `attach_rating_deltas` reads what it wrote — announcing first
-        // meant broadcasting a finished game whose deltas were still None.
-        //
-        // The caller saves and broadcasts again straight after this loop,
-        // but that second event carries the *same* `version`, and the
-        // client applies an update only on a strictly greater one
-        // (`should_apply_update`). So the delta-less event was the one that
-        // stuck: the end-of-game panel showed the result with no rating
-        // change until you navigated away and back, which refetched via
-        // `get_game`. Only games whose final move was an engine's were
-        // affected — a human's last move is broadcast by `submit_action`,
-        // which already attaches deltas.
-        //
-        // A second, brief lock rather than saving inside the one above: this
-        // is one save on the finishing turn, not per turn, and the loop's
-        // whole design is about not holding the game's lock for long.
-        if finished {
-            let Some(game) = state.lock_game(game_id).await else {
-                // Deleted since the turn: there is no game to announce, and a
-                // `GameFinished` for it would reach a socket that is closing
-                // with 4404.
-                return Ok(EngineTurnsOutcome { announced });
-            };
-            persistence::save_game(&state.db, &game)
-                .await
-                .map_err(ApiProblem::from_sqlx)?;
-            drop(game);
-            stats::attach_rating_deltas(&state.db, &mut dto)
-                .await
-                .map_err(ApiProblem::from_sqlx)?;
-        }
-
-        let event = if finished {
-            GameEventDto::GameFinished { game: dto }
-        } else {
-            GameEventDto::StateUpdated { game: dto }
-        };
-        // Sent after the guard is released, so a delete may land in between;
-        // that race is #408's.
-        let _ = state.events.send(event);
-        announced = true;
-        if finished {
+        if turn.applied.finished.is_some() {
             break;
         }
         tokio::time::sleep(ENGINE_TURN_BROADCAST_DELAY).await;
     }
-    Ok(EngineTurnsOutcome { announced })
+    Ok(())
 }

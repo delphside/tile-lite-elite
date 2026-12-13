@@ -88,7 +88,7 @@ pub use apply::{
     Applied, ApplyError, Finish, GameCommand, GameEnd, GameEvent, Resolved, SeatChange,
     SystemMessage,
 };
-pub use seat::{Invitation, InvitationId, Seat, SeatState};
+pub use seat::{Invitation, InvitationId, Seat, SeatState, unsent_invitation_id};
 
 /// The fewest seats a game may have. Below this the finish rule — one seat or
 /// fewer still playing means the last one standing has won — is true before
@@ -278,7 +278,7 @@ pub struct GameSnapshot {
     pub removed_by_creator: bool,
     pub random_seed: u64,
     pub rules: VariantRules,
-    pub state: GameState,
+    pub state: Box<GameState>,
     pub bag: Vec<Tile>,
     pub seats: Vec<Seat>,
     pub moves: Vec<MoveRecord>,
@@ -335,7 +335,11 @@ pub struct GameSession {
     pub rules: VariantRules,
     /// The board and its rules state. Private: only `apply` changes a game's
     /// play; read through [`GameSession::state`].
-    state: GameState,
+    ///
+    /// Boxed: the board's arrays make it most of a session's 70 KB, and a
+    /// session is moved when a game is reloaded or built; a debug build's
+    /// stack holds several copies of each move.
+    state: Box<GameState>,
     /// The tiles left to draw. Private for the same reason; read through
     /// [`GameSession::bag`].
     bag: Vec<Tile>,
@@ -371,6 +375,12 @@ pub struct GameSession {
     /// a game that does not exist, saving nothing (`AppState::lock_game`).
     /// Never persisted: a game loaded from its row is not deleted.
     pub deleted: bool,
+    /// Set while a change is applied in memory and not yet in the database,
+    /// under the game's lock, and cleared once it is saved or reloaded away
+    /// (71-03, *One version, moved in one place*; D69). A flag still set when
+    /// the lock is next taken means a failed save left memory ahead of the
+    /// database and the reload failed too. Never persisted.
+    unsaved: bool,
 }
 
 impl GameSession {
@@ -406,7 +416,7 @@ impl GameSession {
             removed_by_creator: false,
             random_seed,
             rules,
-            state,
+            state: Box::new(state),
             bag,
             seats: number_seats(seats),
             moves: Vec::new(),
@@ -416,8 +426,11 @@ impl GameSession {
             turn_started_at: now_unix_seconds(),
             started_at: None,
             ended_at: None,
-            version: 0,
+            // A new game is at version 1: its creation is the first change,
+            // logged as `Created` (71-03, *One version, moved in one place*).
+            version: 1,
             deleted: false,
+            unsaved: false,
         }
     }
 
@@ -480,7 +493,19 @@ impl GameSession {
             ended_at,
             version,
             deleted: false,
+            unsaved: false,
         }
+    }
+
+    /// Whether a change is applied in memory that the database has not got.
+    pub(crate) fn is_unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    /// The Game service's marks around a save: set before a change is applied,
+    /// cleared once it is saved, refused, or the game is reloaded.
+    pub(crate) fn set_unsaved(&mut self, unsaved: bool) {
+        self.unsaved = unsaved;
     }
 
     /// The version: every change a client can see, and never less than it
@@ -700,7 +725,10 @@ impl GameSession {
                 // spent seat says so.
                 .map(|seat| {
                     let mut participant = self.participant_dto(seat);
-                    if participant.invitation_status == Some(SeatInvitationStatus::Pending) {
+                    if matches!(
+                        participant.invitation_status,
+                        Some(SeatInvitationStatus::Pending | SeatInvitationStatus::NotSent)
+                    ) {
                         participant.invitation_status = None;
                     }
                     participant
@@ -736,6 +764,7 @@ impl GameSession {
     ///   withdrawn shows nobody, as an unclaimed seat always did.
     /// - `invitation_status` is the seat's own state: `Pending` while it is
     ///   `Invited` (every invited seat's invitation is sent when it is added),
+    ///   or `NotSent` for a legacy seat nothing was sent for,
     ///   `Rejected` once spent, and `None` for a seat nobody is waiting on.
     /// - `resigned` is a seat that left, and every seat of an aborted game,
     ///   which the old abort marked and the seat no longer says.
@@ -752,8 +781,14 @@ impl GameSession {
             engine_id: seat.engine_id.clone(),
             score: seat.score(),
             invitation_status: match seat.state {
+                // A legacy seat the creator staged and never sent shows as
+                // such, so the client offers to send it (`/invite`).
                 SeatState::Invited { .. } if seat.kind == SeatKind::Human => {
-                    Some(SeatInvitationStatus::Pending)
+                    Some(if seat.is_unsent(&self.id) {
+                        SeatInvitationStatus::NotSent
+                    } else {
+                        SeatInvitationStatus::Pending
+                    })
                 }
                 SeatState::Declined | SeatState::Withdrawn => Some(SeatInvitationStatus::Rejected),
                 _ => None,
@@ -1314,7 +1349,7 @@ impl GameSession {
             turn: self.turn,
             sender: current.player.clone(),
             rack: current.rack(),
-            state: self.state.clone(),
+            state: (*self.state).clone(),
             rules: self.rules.clone(),
         })))
     }
@@ -1351,6 +1386,14 @@ impl GameSession {
         job: &EngineJob,
         outcome: EngineOutcome,
     ) -> Result<(), Refusal> {
+        let (command, compute_us) = self.engine_command(job, outcome);
+        self.apply_measured(command, now_unix_seconds(), Some(compute_us))?;
+        Ok(())
+    }
+
+    /// The command an engine's answer is, with the microseconds the search
+    /// took, which `apply_measured` records as the move's `elapsed_us`.
+    pub fn engine_command(&self, job: &EngineJob, outcome: EngineOutcome) -> (GameCommand, u64) {
         let (message, compute_us) = match outcome {
             EngineOutcome::Overran {
                 budget_ms,
@@ -1381,12 +1424,10 @@ impl GameSession {
                 compute_us,
             ),
         };
-        self.apply_measured(
+        (
             GameCommand::sent_by(job.sender.clone(), message),
-            now_unix_seconds(),
-            Some(compute_us),
-        )?;
-        Ok(())
+            compute_us,
+        )
     }
 
     /// Ends the game via the standard endgame scoring adjustment: every

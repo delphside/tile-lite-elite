@@ -217,30 +217,18 @@ pub(crate) async fn admin_delete_user(
     // reach it at all. `apply` of `AccountDeleted` does both, bumps the version so
     // clients actually see the seat become unclaimed, and reports whether
     // anything changed so only affected games are written and announced.
-    let mut touched = Vec::new();
     for handle in state.game_handles().await {
-        let Some(mut game) = lock_handle(handle).await else {
-            continue;
-        };
-        let applied = game.apply(
-            GameCommand::System(SystemMessage::AccountDeleted {
-                player: PlayerId(player_id.clone()),
-            }),
-            now_unix_seconds(),
-        );
-        if matches!(applied, Ok(ref applied) if applied.event.is_some()) {
-            if let Err(error) = persistence::save_game(&state.db, &game).await {
-                tracing::error!(game_id = %game.id, %error, "failed to persist user deletion");
-            }
-            touched.push(game.to_dto());
-        }
-    }
-    // Sent after each guard is released, so a delete may land in between; that
-    // race is #408's.
-    for dto in touched {
-        let _ = state
-            .events
-            .send(api::GameEventDto::StateUpdated { game: dto });
+        // Saved, logged and published by the Game service for each game it
+        // changes; a game the account is not in answers with nothing applied.
+        let _ = submit_if_handle(&state, handle, |_| {
+            Ok(Some(
+                Submission::new(GameCommand::System(SystemMessage::AccountDeleted {
+                    player: PlayerId(player_id.clone()),
+                }))
+                .without_state(),
+            ))
+        })
+        .await;
     }
 
     tracing::warn!(player_id, "admin: user deleted");
@@ -400,37 +388,14 @@ pub(crate) async fn admin_force_end_game(
     State(state): State<AppState>,
     Path(game_id): Path<String>,
 ) -> Result<Json<api::GameStateDto>, ApiProblem> {
-    let mut dto = {
-        let mut game = state
-            .lock_game(&game_id)
-            .await
-            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-        game.apply(
-            GameCommand::System(SystemMessage::AdminForceEnd),
-            now_unix_seconds(),
-        )
-        .map_err(|error| ApiProblem::from(Refusal::from(error)))?;
-        let dto = game.to_dto();
-        persistence::save_game(&state.db, &game)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        dto
-    };
-    stats::attach_current_ratings(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-    // Always a no-op in practice — an admin force-end never moves rating
-    // (see `stats::settle_ratings`) — but calling it anyway keeps this
-    // handler consistent with every other place a Finished game's DTO
-    // goes out, rather than being a special case someone has to remember.
-    stats::attach_rating_deltas(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
+    // The administrator is the change's actor in the game log (GAME-11).
+    let accepted = submit(
+        &state,
+        &game_id,
+        Submission::new(GameCommand::System(SystemMessage::AdminForceEnd)),
+    )
+    .await?;
+    let dto = accepted.state()?;
     tracing::warn!(game_id, "admin: game force-ended");
-    // Sent after the guard is released, so a delete may land in between; that
-    // race is #408's.
-    let _ = state
-        .events
-        .send(GameEventDto::GameFinished { game: dto.clone() });
     Ok(Json(dto))
 }

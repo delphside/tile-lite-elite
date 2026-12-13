@@ -84,6 +84,20 @@ pub struct ApiProblem {
     retry_after: Option<u32>,
 }
 
+/// Whether a database error is load rather than a fault: the one rule for
+/// answering 503 (`ApiProblem::from_sqlx`) and for retrying a save in place
+/// (`game_service`).
+pub(crate) fn is_transient_database_error(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => true,
+        sqlx::Error::Database(db) => matches!(
+            db.code().as_deref(),
+            Some(code) if code.starts_with('5') || code.starts_with('6')
+        ),
+        _ => false,
+    }
+}
+
 impl ApiProblem {
     /// **A refusal names its reason, and the reason decides the status**, the
     /// type and the log level: a rule's refusal has no way to answer 401.
@@ -162,14 +176,7 @@ impl ApiProblem {
     /// rather than on equality — `517` is `SQLITE_BUSY_SNAPSHOT` and is the
     /// same answer.
     fn is_transient(error: &sqlx::Error) -> bool {
-        match error {
-            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => true,
-            sqlx::Error::Database(db) => matches!(
-                db.code().as_deref(),
-                Some(code) if code.starts_with('5') || code.starts_with('6')
-            ),
-            _ => false,
-        }
+        is_transient_database_error(error)
     }
 
     /// A write that races a check-then-insert. #380 R5.

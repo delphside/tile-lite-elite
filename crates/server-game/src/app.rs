@@ -26,9 +26,10 @@ use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
 use crate::game_state::{
-    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, MINIMUM_SEATS,
-    Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess, move_candidate_from_dto,
-    now_unix_seconds, redact_game_state, resolve_viewer_access, search_engine, tile_from_dto,
+    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, InvitationId,
+    MINIMUM_SEATS, Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess,
+    move_candidate_from_dto, now_unix_seconds, redact_game_state, resolve_viewer_access,
+    search_engine, tile_from_dto,
 };
 use crate::persistence;
 use crate::stats;
@@ -45,6 +46,7 @@ mod catalog;
 mod common;
 pub(crate) mod error;
 mod events;
+mod game_service;
 mod games;
 mod invitations;
 mod metrics;
@@ -67,6 +69,8 @@ mod tests_errors;
 #[cfg(test)]
 mod tests_game_lock;
 #[cfg(test)]
+mod tests_game_service;
+#[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
 mod tests_metrics;
@@ -80,6 +84,7 @@ use self::catalog::*;
 use self::common::*;
 use self::error::*;
 use self::events::*;
+use self::game_service::*;
 use self::games::*;
 use self::invitations::*;
 use self::ratings::*;
@@ -168,6 +173,10 @@ pub struct AppState {
     /// `admin_metrics`. In the state and not a `static`, so each test has its
     /// own.
     pub(crate) metrics: Arc<metrics::Metrics>,
+    /// Errors the next saves fail with, one for each, in order: a test's way
+    /// to fail a save the database would not (D69).
+    #[cfg(test)]
+    pub(crate) save_failures: Arc<std::sync::Mutex<std::collections::VecDeque<sqlx::Error>>>,
 }
 
 /// Read a concurrency limit from the environment, falling back to a default
@@ -232,6 +241,8 @@ impl AppState {
             scheduler_health: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             support_mail: None,
             metrics: Arc::new(metrics::Metrics::new()),
+            #[cfg(test)]
+            save_failures: Arc::default(),
         })
     }
 
@@ -249,14 +260,32 @@ impl AppState {
 
     /// Locks the game for writing, or `None` where there is no such game: not
     /// in the map, or deleted while this task waited for its lock.
+    #[cfg(test)]
     pub(crate) async fn lock_game(&self, game_id: &str) -> Option<GameGuard> {
         lock_handle(self.game_handle(game_id).await?).await
     }
 
     /// Locks the game for reading, with the same answer as `lock_game` for a
     /// game that is not there. For a path that changes nothing.
+    ///
+    /// A game a failed save left `unsaved` is reloaded first, under its write
+    /// lock (71-03, D69): a reader sees the stored game, never a change that
+    /// did not happen. If the reload fails too, the reader gets the game as it
+    /// is, and the game's next message answers 503 until a reload succeeds.
     pub(crate) async fn read_game(&self, game_id: &str) -> Option<GameReadGuard> {
-        read_handle(self.game_handle(game_id).await?).await
+        let handle = self.game_handle(game_id).await?;
+        let guard = read_handle(handle.clone()).await?;
+        if !guard.is_unsaved() {
+            return Some(guard);
+        }
+        drop(guard);
+        if let Some(mut writer) = lock_handle(handle.clone()).await
+            && writer.is_unsaved()
+            && let Err(error) = game_service::reload(self, &mut writer).await
+        {
+            tracing::error!(game_id, %error, "an unsaved game could not be reloaded for a reader");
+        }
+        read_handle(handle).await
     }
 
     /// Puts a new game in the map.

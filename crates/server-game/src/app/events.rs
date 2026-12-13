@@ -1,4 +1,28 @@
 use super::*;
+use crate::game_state::Applied;
+
+/// Sends a change to every open socket, as today's broadcasts do: the whole
+/// game, unredacted, which each socket redacts to its own viewer (see
+/// `stream_events`). **It publishes only what moved the version**; the Game
+/// service calls it once a change is in the database, and never for an answer
+/// that changed nothing or for a hide or a reminder, which no client is shown.
+///
+/// Step 6 replaces the transport with a watch channel for each game; the
+/// event's type here is the old envelope's: `GameFinished` where the change
+/// ended the game (an abort too), `GameStarted` for the start, otherwise
+/// `StateUpdated`.
+pub(crate) fn publish(state: &AppState, applied: &Applied, game: &api::GameStateDto) {
+    let ended = applied.finished.is_some() || matches!(applied.event, Some(GameEvent::Aborted));
+    let game = game.clone();
+    let event = if ended {
+        GameEventDto::GameFinished { game }
+    } else if matches!(applied.event, Some(GameEvent::Started)) {
+        GameEventDto::GameStarted { game }
+    } else {
+        GameEventDto::StateUpdated { game }
+    };
+    let _ = state.events.send(event);
+}
 
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct EventsQuery {

@@ -157,8 +157,12 @@ impl GameSession {
     ///
     /// A seat that was held or was waiting on the account becomes `Withdrawn`
     /// and names nobody, which is what "unclaimed" means now that a seat is
-    /// never put back; a seat already spent or in play keeps its state and
-    /// loses the name.
+    /// never put back; a seat already spent keeps its state and loses the name.
+    ///
+    /// **A seat in play, or one that has left, keeps its player** (71-04: every
+    /// state from `Claimed` on names one). The account may go, but the seat
+    /// keeps the ID it was played under, so a game in play has no seat nobody
+    /// holds, and the result a finished one shows still says whose it was.
     ///
     /// **Clearing the creator matters.** `caller_may_manage_game` matches
     /// `caller_player_id == Some(creator_id)`, so a creator id pointing at a
@@ -176,6 +180,12 @@ impl GameSession {
     pub(super) fn release_player(&mut self, player_id: &str) -> bool {
         let mut changed = false;
         for seat in &mut self.seats {
+            if matches!(
+                seat.state,
+                SeatState::Playing { .. } | SeatState::Departed { .. }
+            ) {
+                continue;
+            }
             let names_them = seat.player.as_ref().is_some_and(|p| p.0 == player_id);
             let addressed = matches!(
                 &seat.state,
@@ -973,6 +983,7 @@ mod tests {
     fn releasing_a_held_or_addressed_seat_spends_it_and_forgets_the_name() {
         let mut game = creators_game();
         let named = add_named(&mut game, "bob");
+        let before = game.version();
         let changed = game
             .apply(
                 GameCommand::System(SystemMessage::AccountDeleted {
@@ -994,7 +1005,7 @@ mod tests {
             "an invitation by name names nobody once the account is gone"
         );
         // A version moved, once; a second deletion changes nothing.
-        assert_eq!(game.version(), 2);
+        assert_eq!(game.version(), before + 1);
         let again = game
             .apply(
                 GameCommand::System(SystemMessage::AccountDeleted {
@@ -1003,6 +1014,58 @@ mod tests {
                 NOW,
             )
             .unwrap();
-        assert_eq!((again.event, game.version()), (None, 2));
+        assert_eq!((again.event, game.version()), (None, before + 1));
+    }
+
+    /// 71-04: every state from `Claimed` on names a player. The account may go;
+    /// the seat keeps who it was played under.
+    #[test]
+    fn a_seat_in_play_or_departed_keeps_its_player_when_the_account_goes() {
+        let mut game = creators_game();
+        add_named(&mut game, "bob");
+        add_named(&mut game, "carol");
+        // Bob and Carol take their seats, then the game starts.
+        for who in ["bob", "carol"] {
+            let seat = game
+                .seats()
+                .iter()
+                .find(|seat| seat.player.as_ref() == Some(&PlayerId(who.into())))
+                .unwrap()
+                .id;
+            game.apply(
+                GameCommand::sent_by(
+                    Some(PlayerId(who.into())),
+                    GameMessage::InvitationAccepted { seat },
+                ),
+                NOW,
+            )
+            .unwrap();
+        }
+        game.apply(GameCommand::player(GameMessage::Start), NOW)
+            .unwrap();
+        let carols = game.seats()[2].id;
+        game.apply(GameCommand::player(GameMessage::Resign { seat: 2 }), NOW)
+            .unwrap();
+        assert!(matches!(
+            game.seat(carols).unwrap().state,
+            SeatState::Departed { .. }
+        ));
+        let before = game.seats().to_vec();
+
+        for who in ["bob", "carol"] {
+            let applied = game
+                .apply(
+                    GameCommand::System(SystemMessage::AccountDeleted {
+                        player: PlayerId(who.into()),
+                    }),
+                    NOW,
+                )
+                .unwrap();
+            assert_eq!(applied.event, None, "{who}: nothing about the seat changes");
+        }
+
+        assert_eq!(game.seats(), before);
+        assert_eq!(game.seats()[1].holder(), Some("bob"));
+        assert_eq!(game.seats()[2].player, Some(PlayerId("carol".into())));
     }
 }
