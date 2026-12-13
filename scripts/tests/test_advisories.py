@@ -133,7 +133,8 @@ class Advisories(Cases):
 
     def test_every_pinned_action_is_one_dependabot_can_actually_move(self):
         """every pinned action is one Dependabot can actually move"""
-        pins = sorted(set(re.findall(r"uses: (\S+)", " ".join(
+        # `uses:` as a key of its own, so `statuses: read` in a permissions block is not one.
+        pins = sorted(set(re.findall(r"(?m)^\s*(?:-\s+)?uses: (\S+)", "\n".join(
             p.read_text() for p in (ROOT / ".github/workflows").glob("*.yml")))))
         floating = [p for p in pins if not re.search(r"@v?\d", p)]
         # **No floating refs at all, since 2026-09-20.** This used to allow exactly one,

@@ -179,9 +179,10 @@ judge() {  # $1 = what, $2 = run spec, $3 = sha
 # --allow-missing-run; anything else but `success` refuses outright.
 judge_tip() {  # $1 = sha
   local sha="$1" required=() out status=0 bad missing
-  mapfile -t required < <("$BOARD_PROFILE" get release.required_checks)
-  (( ${#required[@]} )) || { echo "error: the profile names no required_checks" >&2; return 1; }
-  out="$("$BOARD_RELEASE" checks "$sha" --require "${required[@]}")" || status=$?
+  mapfile -t required < <("$BOARD_PROFILE" get release.required_checks || true)
+  (( ${#required[@]} )) || { echo "error: the profile's required_checks could not be read" >&2; return 1; }
+  # The repository gh is asked about, so the verdict is read from the same one.
+  out="$(TURPIN_GH_REPO="$REPO_NWO" "$BOARD_RELEASE" checks "$sha" --require "${required[@]}")" || status=$?
   if (( status == 0 )); then
     echo "==> the tip of $BASE_REF: its CI verdict passed"
     return 0

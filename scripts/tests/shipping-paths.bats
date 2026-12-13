@@ -93,6 +93,13 @@ commit_file() {   # <path> <message>
   assert_equal "$status" 1
 }
 
+@test "a push that does not descend from the previous tip (a force push back) is taken to ship" {
+  commit_file docs/b.md "docs only"
+  local ahead; ahead="$(git -C "$REPO_DIR" rev-parse HEAD)"
+  run ships_since "$ahead" "$BASE_SHA"
+  assert_success
+}
+
 @test "a push with no previous tip to compare from is taken to ship" {
   commit_file docs/b.md "docs only"
   for before in "" 0000000000000000000000000000000000000000 1234567890123456789012345678901234567890; do
