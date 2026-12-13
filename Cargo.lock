@@ -2028,6 +2028,7 @@ dependencies = [
  "rules-shared",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

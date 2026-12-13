@@ -35,9 +35,11 @@ pub struct Accepted {
 /// The subscription ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkError {
+    /// The link closed: the connection or the server's side of it ended.
     Closed,
 }
 
+/// Why a submitted message did not change the game.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SubmitError {
     /// Valid but not allowed: overtaken, illegal, not this caller's to send,

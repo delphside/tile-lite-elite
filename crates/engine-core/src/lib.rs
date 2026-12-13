@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rules_shared::{
     GameState, MoveCandidate, MoveGenerator, Rack, RulesEngine, Score, VariantRules,
     dictionary_by_name,
@@ -31,6 +33,10 @@ pub struct EngineRequest<'a> {
     /// silently misplay any edition other than whatever it was built for.
     pub rules: &'a VariantRules,
     pub time_budget_ms: Option<u64>,
+    /// Set when the turn's time runs out: an engine checks it as it searches
+    /// and returns its best so far (71-06, *How the engine uses the blocking
+    /// pool*).
+    pub stop: &'a AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +209,9 @@ impl GreedyEngine {
         let mut candidate_count = 0;
 
         for candidate in engine.enumerate_legal_moves(request.state, request.rack) {
+            if request.stop.load(Ordering::Relaxed) {
+                break;
+            }
             candidate_count += 1;
             if let Ok(validated) =
                 engine.validate_game_move(request.state, Some(request.rack), &candidate)
@@ -272,35 +281,37 @@ impl EnginePlayer for GreedyPlayer {
 }
 
 fn greedy_choice(request: EngineRequest<'_>) -> EngineResponse {
-    {
-        let (best, candidate_count) = GreedyEngine::best_move(&request, &|word| {
-            rules_shared::wordlists::is_avoided_by_engines(word)
-        });
+    let (best, candidate_count) = GreedyEngine::best_move(&request, &|word| {
+        rules_shared::wordlists::is_avoided_by_engines(word)
+    });
 
-        match best {
-            Some((candidate, score)) => EngineResponse {
-                action: EngineAction::Place(candidate),
-                diagnostics: EngineDiagnostics {
-                    explanation: Some("selected best legal move by score".to_string()),
-                    candidate_count,
-                    chosen_score: Some(score),
-                },
+    match best {
+        Some((candidate, score)) => EngineResponse {
+            action: EngineAction::Place(candidate),
+            diagnostics: EngineDiagnostics {
+                explanation: Some("selected best legal move by score".to_string()),
+                candidate_count,
+                chosen_score: Some(score),
             },
-            None => EngineResponse {
-                action: EngineAction::Pass,
-                diagnostics: EngineDiagnostics {
-                    explanation: Some("no legal move available".to_string()),
-                    candidate_count,
-                    chosen_score: None,
-                },
+        },
+        None => EngineResponse {
+            action: EngineAction::Pass,
+            diagnostics: EngineDiagnostics {
+                explanation: Some("no legal move available".to_string()),
+                candidate_count,
+                chosen_score: None,
             },
-        }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{EngineAction, EngineRequest, GameEngine, GreedyEngine};
+    use std::sync::atomic::AtomicBool;
+
+    /// A stop flag that is never set, for requests built in closures.
+    static NEVER: AtomicBool = AtomicBool::new(false);
     use rules_shared::{GERMAN, GameState, Letter, Rack, SOWPODS, VariantRules};
 
     /// A word the engine should decline is declined — including when it is a
@@ -379,6 +390,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &AtomicBool::new(false),
         });
         assert!(
             matches!(response.action, EngineAction::Place(_)),
@@ -414,6 +426,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &NEVER,
         };
 
         let (best, _) = GreedyEngine::best_move(&request(), &|_| false);
@@ -487,6 +500,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &NEVER,
         };
         let engine = RulesEngine {
             rules: &rules,
@@ -545,6 +559,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &AtomicBool::new(false),
         });
 
         assert!(matches!(response.action, EngineAction::Place(_)));
@@ -575,8 +590,28 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &AtomicBool::new(false),
         });
 
         assert!(matches!(response.action, EngineAction::Place(_)));
+    }
+
+    #[test]
+    fn a_search_asked_to_stop_before_it_starts_considers_nothing_and_passes() {
+        let rules = VariantRules::official();
+        let state = GameState::new(&rules, &*SOWPODS);
+        let mut rack = Rack::default();
+        rack.add_letter(Letter::from('A'));
+        rack.add_letter(Letter::from('T'));
+        let response = GreedyEngine::new().choose_action(EngineRequest {
+            state: &state,
+            seat_number: 0,
+            rack: &rack,
+            rules: &rules,
+            time_budget_ms: None,
+            stop: &AtomicBool::new(true),
+        });
+        assert!(matches!(response.action, EngineAction::Pass));
+        assert_eq!(response.diagnostics.candidate_count, 0);
     }
 }

@@ -102,7 +102,7 @@ pub enum NewSeatDto {
 /// knows the change landed (71-03, *Closed by the client waiting*). `reason`
 /// is an information reason, its `outcome` `ok`, as for a keep after the
 /// start.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AcceptedDto {
     pub game: GameStateDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,7 +178,7 @@ pub enum SeatRackDto {
 // ----- the game -----------------------------------------------------------
 
 /// The game as one viewer may see it (71-05b, *The game, on the wire*).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GameStateDto {
     pub id: String,
     pub version: i64,
@@ -191,6 +191,11 @@ pub struct GameStateDto {
     pub board_layout: String,
     pub current_seat: u8,
     pub winner_seat: Option<u8>,
+    /// Set only when the game ended because someone went out: the seat that
+    /// received the end-of-game rack bonus, and how many points it was. Both
+    /// or neither.
+    pub final_bonus_seat: Option<u8>,
+    pub final_bonus_points: Option<i32>,
     pub bag_count: u16,
     pub move_time_limit_seconds: u64,
     /// Seconds since the Unix epoch when `current_seat`'s turn began.
@@ -213,8 +218,6 @@ pub struct PlayerRefDto {
     pub display_name: String,
     pub current_rating: Option<f64>,
 }
-
-impl Eq for PlayerRefDto {}
 
 /// One record of the move history. Every change to a score is one, the
 /// end-of-game rack adjustments included (71-05b, *Every score change is a
@@ -368,7 +371,7 @@ pub struct RackAdjustmentDto {
 
 /// One WebSocket frame: one variant per `GameUpdate` variant. A refused
 /// message is the HTTP answer's error, so there is no frame for it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 // A frame is built, sent and dropped, never held in bulk, so the size of its
 // largest variant costs nothing worth a box.
@@ -420,6 +423,222 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&seat).unwrap(),
             r#"{"kind":"by_email","email":"a@example.org"}"#
+        );
+    }
+
+    fn kind_of<T: Serialize>(value: &T) -> String {
+        serde_json::to_value(value).unwrap()["kind"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Checks each example's tag, that no two share one and that every
+    /// variant has one.
+    fn pin<T: Serialize>(examples: &[(T, &str)], variants: usize) {
+        let mut seen = std::collections::BTreeSet::new();
+        for (value, tag) in examples {
+            assert_eq!(kind_of(value), *tag);
+            assert!(seen.insert(*tag), "{tag} twice");
+        }
+        assert_eq!(seen.len(), variants, "a variant has no example");
+    }
+
+    /// Fails to compile when a variant is added, so it reaches the pins below.
+    #[allow(dead_code)]
+    fn every_variant_is_counted(m: &GameMessageDto, e: &GameEventDto, s: &SeatStateDto) {
+        use GameEventDto as E;
+        use GameMessageDto as M;
+        match m {
+            M::Place { .. } | M::Pass { .. } | M::Exchange { .. } | M::Resign { .. } => {}
+            M::ForceResign { .. } | M::Abort | M::SeatAdded { .. } => {}
+            M::InvitationAccepted { .. } | M::InvitationDeclined { .. } => {}
+            M::SeatWithdrawn { .. } | M::KeepRequested | M::Start => {}
+            M::SeatsSwapped { .. } | M::ChatPosted { .. } | M::Hide { .. } => {}
+        }
+        match e {
+            E::Placed { .. } | E::Passed { .. } | E::Exchanged { .. } | E::Resigned { .. } => {}
+            E::ForceResigned { .. } | E::TimedOut { .. } | E::Created => {}
+            E::InvitationPassed { .. } | E::InvitationAccepted { .. } => {}
+            E::InvitationDeclined { .. } | E::SeatWithdrawn { .. } | E::SeatAdded { .. } => {}
+            E::SeatsSwapped { .. } | E::KeepRequested | E::SeatHidden { .. } => {}
+            E::ReminderSent { .. } | E::Started | E::Aborted | E::Finished { .. } => {}
+            E::UserDetailsUpdated { .. } | E::ChatPosted { .. } => {}
+        }
+        match s {
+            SeatStateDto::Invited { .. } | SeatStateDto::Claimed | SeatStateDto::Declined => {}
+            SeatStateDto::Withdrawn | SeatStateDto::Playing | SeatStateDto::Departed { .. } => {}
+        }
+    }
+
+    /// Every tag a client reads, variant by variant, with the number of
+    /// variants each enum has: `every_variant_is_counted` stops a new one
+    /// compiling until it is listed there, and so here.
+    #[test]
+    fn every_variant_s_tag_is_pinned() {
+        use GameMessageDto as M;
+        let candidate = MoveCandidateDto {
+            start: crate::PositionDto { x: 7, y: 7 },
+            direction: crate::DirectionDto::Horizontal,
+            tiles: vec![],
+        };
+        pin(
+            &[
+                (M::Place { seat: 0, candidate }, "place"),
+                (M::Pass { seat: 0 }, "pass"),
+                (
+                    M::Exchange {
+                        seat: 0,
+                        tiles: vec![],
+                    },
+                    "exchange",
+                ),
+                (M::Resign { seat: 0 }, "resign"),
+                (M::ForceResign { seat: 0 }, "force_resign"),
+                (M::Abort, "abort"),
+                (
+                    M::SeatAdded {
+                        seat: NewSeatDto::Open,
+                    },
+                    "seat_added",
+                ),
+                (M::InvitationAccepted { seat: 1 }, "invitation_accepted"),
+                (M::InvitationDeclined { seat: 1 }, "invitation_declined"),
+                (M::SeatWithdrawn { seat: 1 }, "seat_withdrawn"),
+                (M::KeepRequested, "keep_requested"),
+                (M::Start, "start"),
+                (M::SeatsSwapped { a: 1, b: 2 }, "seats_swapped"),
+                (M::ChatPosted { body: "hi".into() }, "chat_posted"),
+                (M::Hide { seat: None }, "hide"),
+            ],
+            15,
+        );
+        pin(
+            &[
+                (NewSeatDto::Own, "own"),
+                (
+                    NewSeatDto::Bot {
+                        player_id: "b".into(),
+                    },
+                    "bot",
+                ),
+                (
+                    NewSeatDto::ByName {
+                        display_name: "n".into(),
+                    },
+                    "by_name",
+                ),
+                (NewSeatDto::ByEmail { email: "e".into() }, "by_email"),
+                (NewSeatDto::Open, "open"),
+            ],
+            5,
+        );
+        pin(
+            &[
+                (
+                    SeatStateDto::Invited {
+                        invitation: InvitationKindDto::Open,
+                        addressee_id: None,
+                        address: None,
+                    },
+                    "invited",
+                ),
+                (SeatStateDto::Claimed, "claimed"),
+                (SeatStateDto::Declined, "declined"),
+                (SeatStateDto::Withdrawn, "withdrawn"),
+                (SeatStateDto::Playing, "playing"),
+                (
+                    SeatStateDto::Departed {
+                        how: DepartureDto::TimedOut,
+                    },
+                    "departed",
+                ),
+            ],
+            6,
+        );
+        pin(
+            &[
+                (
+                    SeatRackDto::Visible {
+                        tiles: crate::RackDto {
+                            counts: vec![],
+                            blanks: 0,
+                        },
+                    },
+                    "visible",
+                ),
+                (SeatRackDto::Hidden { count: 7 }, "hidden"),
+            ],
+            2,
+        );
+        use GameEventDto as E;
+        pin(
+            &[
+                (
+                    E::Placed {
+                        seat: 0,
+                        main_word: "CAT".into(),
+                        score: 5,
+                        ended: None,
+                    },
+                    "placed",
+                ),
+                (
+                    E::Passed {
+                        seat: 0,
+                        ended: None,
+                    },
+                    "passed",
+                ),
+                (
+                    E::Exchanged {
+                        seat: 0,
+                        count: 2,
+                        ended: None,
+                    },
+                    "exchanged",
+                ),
+                (E::Resigned { seat: 0 }, "resigned"),
+                (E::ForceResigned { seat: 0 }, "force_resigned"),
+                (E::TimedOut { seat: 0 }, "timed_out"),
+                (E::Created, "created"),
+                (E::InvitationPassed { seat: 1 }, "invitation_passed"),
+                (E::InvitationAccepted { seat: 1 }, "invitation_accepted"),
+                (E::InvitationDeclined { seat: 1 }, "invitation_declined"),
+                (E::SeatWithdrawn { seat: 1 }, "seat_withdrawn"),
+                (E::SeatAdded { seat: 1 }, "seat_added"),
+                (E::SeatsSwapped { a: 1, b: 2 }, "seats_swapped"),
+                (E::KeepRequested, "keep_requested"),
+                (E::SeatHidden { seat: None }, "seat_hidden"),
+                (E::ReminderSent { seat: 0 }, "reminder_sent"),
+                (E::Started, "started"),
+                (E::Aborted, "aborted"),
+                (E::Finished { winner: None }, "finished"),
+                (
+                    E::UserDetailsUpdated { player: "p".into() },
+                    "user_details_updated",
+                ),
+                (
+                    E::ChatPosted {
+                        seat: None,
+                        player: "p".into(),
+                    },
+                    "chat_posted",
+                ),
+            ],
+            21,
+        );
+        pin(
+            &[
+                (ServerMessageDto::Seats { seats: vec![] }, "seats"),
+                (
+                    ServerMessageDto::GameRemoved {
+                        game_id: "g".into(),
+                    },
+                    "game_removed",
+                ),
+            ],
+            2,
         );
     }
 

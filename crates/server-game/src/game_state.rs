@@ -1427,6 +1427,9 @@ impl GameSession {
                     rack: &rack,
                     rules: &rules_snapshot,
                     time_budget_ms: Some(time_budget_ms),
+                    // The as-is call is bounded by the timeout above, not
+                    // asked to stop; WP A's bot sets this.
+                    stop: &std::sync::atomic::AtomicBool::new(false),
                 })
             }),
         )

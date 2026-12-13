@@ -22,10 +22,11 @@ fn letter_in(rules: &VariantRules) -> impl Strategy<Value = Letter> + use<> {
     (0..rules.alphabet.len() as u8).prop_map(Letter)
 }
 
-fn tile_in(rules: &VariantRules) -> impl Strategy<Value = Tile> + use<> {
+/// A tile as it sits on a rack: a blank stands for nothing yet.
+fn rack_tile_in(rules: &VariantRules) -> impl Strategy<Value = Tile> + use<> {
     prop_oneof![
         letter_in(rules).prop_map(Tile::Letter),
-        proptest::option::of(letter_in(rules)).prop_map(|acting_as| Tile::Blank { acting_as }),
+        Just(Tile::Blank { acting_as: None }),
     ]
 }
 
@@ -42,11 +43,11 @@ fn player() -> impl Strategy<Value = PlayerId> {
     "[a-z0-9-]{1,12}".prop_map(PlayerId)
 }
 
-/// A rating to two places. serde_json's default parser can land one unit
-/// in the last place away from a 17-digit float, so an arbitrary `f64` does
-/// not survive JSON exactly; a rating shown to two places does.
+/// Any rating a float can hold. Exact through JSON only with serde_json's
+/// `float_roundtrip`, which this test turns on: without it the parser can
+/// land one unit in the last place away from a 17-digit float.
 fn rating() -> impl Strategy<Value = f64> {
-    (-100_000i32..400_000).prop_map(|hundredths| f64::from(hundredths) / 100.0)
+    proptest::num::f64::NORMAL | proptest::num::f64::SUBNORMAL | proptest::num::f64::ZERO
 }
 
 fn seat_state() -> impl Strategy<Value = SeatState> {
@@ -182,12 +183,13 @@ fn view() -> impl Strategy<Value = GameView> {
                     (player(), ".{1,20}", proptest::option::of(rating())),
                     0..5,
                 ),
+                proptest::option::of((0u8..4, -200i32..200)),
             ),
         )
             .prop_map(
                 move |(
                     (id, version, turn, status, creator, current_seat, winner_seat, bag_count),
-                    (limit, started, seats, board, moves, messages, players),
+                    (limit, started, seats, board, moves, messages, players, bonus),
                 )| GameView {
                     game_id: GameId(id),
                     version,
@@ -199,6 +201,7 @@ fn view() -> impl Strategy<Value = GameView> {
                     board_layout: "standard".into(),
                     current_seat,
                     winner_seat,
+                    final_bonus: bonus.map(|(seat, points)| FinalBonus { seat, points }),
                     bag_count,
                     move_time_limit_seconds: limit,
                     turn_started_at: started,
@@ -267,7 +270,7 @@ fn message(rules: &VariantRules) -> impl Strategy<Value = GameMessage> + use<> {
     prop_oneof![
         (0u8..4, placed).prop_map(|(seat, candidate)| GameMessage::Place { seat, candidate }),
         (0u8..4).prop_map(|seat| GameMessage::Pass { seat }),
-        (0u8..4, proptest::collection::vec(tile_in(rules), 1..7))
+        (0u8..4, proptest::collection::vec(rack_tile_in(rules), 1..7))
             .prop_map(|(seat, tiles)| GameMessage::Exchange { seat, tiles }),
         (0u8..4).prop_map(|seat| GameMessage::Resign { seat }),
         (0u8..4).prop_map(|seat| GameMessage::ForceResign { seat }),
@@ -290,9 +293,52 @@ fn message(rules: &VariantRules) -> impl Strategy<Value = GameMessage> + use<> {
     ]
 }
 
+/// A spread of events: each kind of seat reference, and an end with its
+/// adjustments.
+fn events() -> Vec<GameEventDto> {
+    let ended = Some(api::game::GameEndDto {
+        winner: Some(1),
+        adjustments: vec![
+            api::game::RackAdjustmentDto {
+                seat: 0,
+                score_delta: -7,
+            },
+            api::game::RackAdjustmentDto {
+                seat: 1,
+                score_delta: 7,
+            },
+        ],
+    });
+    vec![
+        GameEventDto::Placed {
+            seat: 1,
+            main_word: "QUA".into(),
+            score: 31,
+            ended: ended.clone(),
+        },
+        GameEventDto::Passed { seat: 0, ended },
+        GameEventDto::Exchanged {
+            seat: 2,
+            count: 3,
+            ended: None,
+        },
+        GameEventDto::SeatsSwapped { a: 4, b: 9 },
+        GameEventDto::SeatHidden { seat: None },
+        GameEventDto::Finished { winner: None },
+        GameEventDto::ChatPosted {
+            seat: Some(4),
+            player: "p4".into(),
+        },
+        GameEventDto::Started,
+    ]
+}
+
 proptest! {
     #[test]
-    fn a_view_survives_the_wire(view in view()) {
+    fn a_view_survives_the_wire(
+        view in view(),
+        reason in proptest::option::of(proptest::sample::select(api::Reason::ALL.to_vec())),
+    ) {
         let dto = game_to_dto(&view);
         prop_assert_eq!(game_from_dto(&dto), Ok(view.clone()));
 
@@ -300,21 +346,23 @@ proptest! {
         let received: GameStateDto = serde_json::from_str(&json).unwrap();
         prop_assert_eq!(game_from_dto(&received), Ok(view.clone()));
 
-        let accepted = Accepted { view, reason: None };
+        let accepted = Accepted { view, reason };
         let json = serde_json::to_string(&accepted_to_dto(&accepted)).unwrap();
         let received: api::game::AcceptedDto = serde_json::from_str(&json).unwrap();
         prop_assert_eq!(accepted_from_dto(&received), Ok(accepted));
     }
 
     #[test]
-    fn a_frame_survives_the_wire(view in view(), seats in proptest::collection::vec((("[a-z]{1,6}"), 1u32..9), 0..4)) {
+    fn a_frame_survives_the_wire(
+        view in view(),
+        because in proptest::option::of(proptest::sample::select(events())),
+        seats in proptest::collection::vec((("[a-z]{1,6}"), 1u32..9), 0..4)) {
         let seats: Vec<SeatRef> = seats
             .into_iter()
             .map(|(g, s)| SeatRef { game_id: GameId(g), seat: SeatId(s) })
             .collect();
         for update in [
-            GameUpdate::Game { view: view.clone(), because: Some(GameEventDto::Started) },
-            GameUpdate::Game { view: view.clone(), because: None },
+            GameUpdate::Game { view: view.clone(), because },
             GameUpdate::Seats(seats.clone()),
             GameUpdate::GameRemoved(view.game_id.clone()),
         ] {

@@ -27,6 +27,8 @@ fn game_with(seats: Vec<SeatDto>, variant: &str, board_cells: usize) -> GameStat
         board_layout: "standard".into(),
         current_seat: 0,
         winner_seat: None,
+        final_bonus_seat: None,
+        final_bonus_points: None,
         bag_count: 0,
         move_time_limit_seconds: 60,
         turn_started_at: 0,
@@ -53,6 +55,17 @@ fn a_seat_whose_rack_or_score_does_not_fit_its_state_is_refused() {
         seat(SeatStateDto::Playing, hidden.clone(), None),
         seat(SeatStateDto::Claimed, hidden.clone(), None),
         seat(SeatStateDto::Claimed, None, Some(3)),
+        seat(SeatStateDto::Declined, None, Some(3)),
+        seat(SeatStateDto::Withdrawn, None, Some(3)),
+        seat(
+            SeatStateDto::Invited {
+                invitation: InvitationKindDto::Open,
+                addressee_id: None,
+                address: None,
+            },
+            None,
+            Some(3),
+        ),
         seat(
             SeatStateDto::Departed {
                 how: DepartureDto::Resigned,
@@ -123,6 +136,17 @@ fn a_move_the_board_or_the_alphabet_cannot_address_is_refused_naming_the_value()
                 .collect(),
         },
     };
+    let down = |x, y, offsets: Vec<(u8, TileDto)>| GameMessageDto::Place {
+        seat: 0,
+        candidate: MoveCandidateDto {
+            start: PositionDto { x, y },
+            direction: DirectionDto::Vertical,
+            tiles: offsets
+                .into_iter()
+                .map(|(offset, tile)| TilePlacementDto { offset, tile })
+                .collect(),
+        },
+    };
     let a = || TileDto::Letter { letter: "A".into() };
     let cases = [
         (
@@ -155,9 +179,38 @@ fn a_move_the_board_or_the_alphabet_cannot_address_is_refused_naming_the_value()
             place(0, 7, (0..8).map(|o| (o, a())).collect()),
             "A move places at most 7 tiles, not 8",
         ),
+        (
+            down(7, 10, vec![(5, a())]),
+            "Offset 5 from (7, 10) runs off the board",
+        ),
     ];
     for (message, sentence) in cases {
         let refused = message_from_dto(message, &rules).unwrap_err();
         assert_eq!(refused.to_string(), sentence);
     }
+}
+
+#[test]
+fn a_blank_named_in_an_exchange_is_refused() {
+    let rules = VariantRules::official();
+    let exchange = GameMessageDto::Exchange {
+        seat: 0,
+        tiles: vec![TileDto::Blank {
+            acting_as: Some("A".into()),
+        }],
+    };
+    assert_eq!(
+        message_from_dto(exchange, &rules),
+        Err(WireError::BlankNamedInExchange)
+    );
+}
+
+#[test]
+fn an_empty_square_marked_as_a_blank_is_refused_naming_the_square() {
+    let mut game = game_with(vec![], "official", 225);
+    game.board[3 * 15 + 2].is_blank = true;
+    assert_eq!(
+        game_from_dto(&game),
+        Err(WireError::BlankOnEmptySquare { x: 2, y: 3 })
+    );
 }

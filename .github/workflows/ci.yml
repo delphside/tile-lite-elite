@@ -204,6 +204,11 @@ jobs:
       - name: Wasm build (web client)
         run: cargo build -p tile-lite-elite-ui --target wasm32-unknown-unknown
 
+      # game-wire without its `bot` feature is what the web client will
+      # build on, so it must stay wasm32-clean before the client uses it.
+      - name: Wasm build (game-wire, no bot)
+        run: cargo build -p game-wire --target wasm32-unknown-unknown
+
   # End-to-end UI tests: build + run the preview Docker stack (the same images
   # scripts/deliver/deploy.sh ships — so the fragile dx/wasm-bindgen packaging is done
   # inside the Dockerfile, not reproduced on the runner) and drive the real

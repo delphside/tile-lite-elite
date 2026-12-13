@@ -4,6 +4,7 @@ use rules_shared::{BoardState, Position, Rack, VariantRules};
 
 use crate::GameEventDto;
 
+/// A game, for as long as it exists.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GameId(pub String);
 
@@ -27,16 +28,19 @@ impl Variant {
         VariantRules::by_name_including_retired(name).map(|_| Self(name.to_string()))
     }
 
+    /// The edition's registry name.
     pub fn name(&self) -> &str {
         &self.0
     }
 
+    /// The edition's rules.
     pub fn rules(&self) -> VariantRules {
         VariantRules::by_name_including_retired(&self.0)
             .expect("a Variant is made only from a known edition's name")
     }
 }
 
+/// Where a game has got to: waiting for its start, in play, or over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameStatus {
     Waiting,
@@ -46,6 +50,7 @@ pub enum GameStatus {
 }
 
 impl GameStatus {
+    /// Finished or aborted: nothing more happens in it.
     pub fn is_over(self) -> bool {
         matches!(self, Self::Finished | Self::Aborted)
     }
@@ -69,6 +74,8 @@ pub struct GameView {
     /// The turn-order number of the seat on turn.
     pub current_seat: u8,
     pub winner_seat: Option<u8>,
+    /// Set only when the game ended because someone went out.
+    pub final_bonus: Option<FinalBonus>,
     pub bag_count: u16,
     pub move_time_limit_seconds: u64,
     pub turn_started_at: i64,
@@ -88,10 +95,12 @@ impl GameView {
         self.seats.iter().find(|s| s.id == id).map(|s| s.number)
     }
 
+    /// The seat with this id, if the game has it.
     pub fn seat(&self, id: SeatId) -> Option<&SeatView> {
         self.seats.iter().find(|s| s.id == id)
     }
 
+    /// What the view shows of an account it mentions.
     pub fn player(&self, id: &PlayerId) -> Option<&PlayerRef> {
         self.players.iter().find(|p| &p.id == id)
     }
@@ -147,6 +156,7 @@ pub enum InvitationKind {
     Open,
 }
 
+/// How a seat left a game in play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Departure {
     Resigned,
@@ -174,6 +184,7 @@ pub struct MoveRecord {
     pub elapsed_us: Option<u64>,
 }
 
+/// What one record of the move history records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveKind {
     Place,
@@ -195,12 +206,22 @@ impl MoveKind {
     }
 }
 
+/// One chat message in a game, with the account that posted it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: String,
     pub player: PlayerId,
     pub body: String,
     pub created_at: i64,
+}
+
+/// The end-of-game rack bonus, when someone went out: the seat that received
+/// everyone else's remaining rack value, and how many points that was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalBonus {
+    /// The turn-order number of the seat that went out.
+    pub seat: u8,
+    pub points: i32,
 }
 
 /// What a game shows of a person it mentions but does not own. Looked up

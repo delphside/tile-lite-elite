@@ -18,9 +18,9 @@ use rules_shared::{
 };
 
 use crate::{
-    Accepted, ChatMessage, Departure, GameId, GameMessage, GameStatus, GameUpdate, GameView,
-    InvitationKind, MoveKind, MoveRecord, NewSeat, PlayerId, PlayerRef, SeatId, SeatRack, SeatRef,
-    SeatState, SeatView, Variant,
+    Accepted, ChatMessage, Departure, FinalBonus, GameId, GameMessage, GameStatus, GameUpdate,
+    GameView, InvitationKind, MoveKind, MoveRecord, NewSeat, PlayerId, PlayerRef, SeatId, SeatRack,
+    SeatRef, SeatState, SeatView, Variant,
 };
 
 /// Why something from the wire is not an object the game can hold. Each
@@ -57,6 +57,16 @@ pub enum WireError {
     SeatShape {
         seat: u32,
     },
+    /// A final bonus with a seat and no points, or points and no seat.
+    FinalBonusHalf,
+    /// A blank offered for exchange that says what it stands for: only a
+    /// placed blank does.
+    BlankNamedInExchange,
+    /// An empty square marked as holding a blank.
+    BlankOnEmptySquare {
+        x: u8,
+        y: u8,
+    },
 }
 
 impl fmt::Display for WireError {
@@ -87,6 +97,13 @@ impl fmt::Display for WireError {
             Self::SeatShape { seat } => {
                 write!(f, "Seat {seat}'s rack or score does not fit its state")
             }
+            Self::FinalBonusHalf => f.write_str("A final bonus needs both its seat and its points"),
+            Self::BlankNamedInExchange => {
+                f.write_str("A blank in an exchange stands for no letter")
+            }
+            Self::BlankOnEmptySquare { x, y } => {
+                write!(f, "Square ({x}, {y}) is empty but marked as a blank")
+            }
         }
     }
 }
@@ -101,6 +118,8 @@ fn letter_from_dto(s: &str, alphabet: &Alphabet) -> Result<Letter, WireError> {
         .ok_or_else(|| WireError::NotALetter(s.to_string()))
 }
 
+/// Panics on a letter outside `alphabet`: an object holds only its own
+/// game's letters, so that is a defect, not something the wire can send.
 fn letter_to_dto(letter: Letter, alphabet: &Alphabet) -> String {
     alphabet
         .to_grapheme(letter)
@@ -108,6 +127,7 @@ fn letter_to_dto(letter: Letter, alphabet: &Alphabet) -> String {
         .to_string()
 }
 
+/// Panics on a letter outside `alphabet`, as `letter_to_dto` does.
 pub fn tile_to_dto(tile: Tile, alphabet: &Alphabet) -> TileDto {
     match tile {
         Tile::Letter(letter) => TileDto::Letter {
@@ -119,6 +139,7 @@ pub fn tile_to_dto(tile: Tile, alphabet: &Alphabet) -> TileDto {
     }
 }
 
+/// A tile from the wire, its letters read in the game's alphabet.
 pub fn tile_from_dto(tile: TileDto, alphabet: &Alphabet) -> Result<Tile, WireError> {
     Ok(match tile {
         TileDto::Letter { letter } => Tile::Letter(letter_from_dto(&letter, alphabet)?),
@@ -213,6 +234,12 @@ pub fn board_from_dto(
                 letter: letter_from_dto(letter, alphabet)?,
                 is_blank: cell.is_blank,
             }),
+            None if cell.is_blank => {
+                return Err(WireError::BlankOnEmptySquare {
+                    x: position.x,
+                    y: position.y,
+                });
+            }
             None => BoardCell::Empty(EmptyCell {
                 premium: premium_from_dto(&cell.premium),
             }),
@@ -222,6 +249,7 @@ pub fn board_from_dto(
     Ok(board)
 }
 
+/// A placement for the wire, its letters as the game's alphabet writes them.
 pub fn move_candidate_to_dto(candidate: &MoveCandidate, alphabet: &Alphabet) -> MoveCandidateDto {
     MoveCandidateDto {
         start: position_to_dto(candidate.start),
@@ -309,6 +337,7 @@ fn position_to_dto(position: Position) -> PositionDto {
 
 // ----- the message ------------------------------------------------------------
 
+/// A message for the wire, as a client sends it.
 pub fn message_to_dto(message: &GameMessage, alphabet: &Alphabet) -> GameMessageDto {
     match message {
         GameMessage::Place { seat, candidate } => GameMessageDto::Place {
@@ -371,7 +400,10 @@ pub fn message_from_dto(
             seat,
             tiles: tiles
                 .into_iter()
-                .map(|t| tile_from_dto(t, &rules.alphabet))
+                .map(|t| match t {
+                    TileDto::Blank { acting_as: Some(_) } => Err(WireError::BlankNamedInExchange),
+                    t => tile_from_dto(t, &rules.alphabet),
+                })
                 .collect::<Result<_, _>>()?,
         },
         GameMessageDto::Resign { seat } => GameMessage::Resign { seat },
@@ -562,6 +594,7 @@ fn move_kind_from_dto(kind: MoveTypeDto) -> MoveKind {
     }
 }
 
+/// A view for the wire. `game_from_dto` gives the same view back.
 pub fn game_to_dto(view: &GameView) -> GameStateDto {
     let alphabet = view.variant.rules().alphabet;
     GameStateDto {
@@ -575,6 +608,8 @@ pub fn game_to_dto(view: &GameView) -> GameStateDto {
         board_layout: view.board_layout.clone(),
         current_seat: view.current_seat,
         winner_seat: view.winner_seat,
+        final_bonus_seat: view.final_bonus.map(|b| b.seat),
+        final_bonus_points: view.final_bonus.map(|b| b.points),
         bag_count: view.bag_count,
         move_time_limit_seconds: view.move_time_limit_seconds,
         turn_started_at: view.turn_started_at,
@@ -615,6 +650,9 @@ pub fn game_to_dto(view: &GameView) -> GameStateDto {
     }
 }
 
+/// A view from the wire. Refuses an edition this build does not know, a
+/// board of the wrong size and a seat whose rack or score does not fit its
+/// state.
 pub fn game_from_dto(dto: &GameStateDto) -> Result<GameView, WireError> {
     let variant =
         Variant::new(&dto.variant).ok_or_else(|| WireError::UnknownVariant(dto.variant.clone()))?;
@@ -631,6 +669,11 @@ pub fn game_from_dto(dto: &GameStateDto) -> Result<GameView, WireError> {
         board_layout: dto.board_layout.clone(),
         current_seat: dto.current_seat,
         winner_seat: dto.winner_seat,
+        final_bonus: match (dto.final_bonus_seat, dto.final_bonus_points) {
+            (Some(seat), Some(points)) => Some(FinalBonus { seat, points }),
+            (None, None) => None,
+            _ => return Err(WireError::FinalBonusHalf),
+        },
         bag_count: dto.bag_count,
         move_time_limit_seconds: dto.move_time_limit_seconds,
         turn_started_at: dto.turn_started_at,
@@ -686,6 +729,7 @@ pub fn accepted_to_dto(accepted: &Accepted) -> AcceptedDto {
     }
 }
 
+/// An accepted message's answer from the wire.
 pub fn accepted_from_dto(accepted: &AcceptedDto) -> Result<Accepted, WireError> {
     Ok(Accepted {
         view: game_from_dto(&accepted.game)?,
@@ -695,6 +739,7 @@ pub fn accepted_from_dto(accepted: &AcceptedDto) -> Result<Accepted, WireError> 
 
 // ----- the envelope -------------------------------------------------------------
 
+/// An account's list of seats for the wire.
 pub fn seat_refs_to_dto(seats: &[SeatRef]) -> Vec<SeatRefDto> {
     seats
         .iter()
@@ -705,6 +750,7 @@ pub fn seat_refs_to_dto(seats: &[SeatRef]) -> Vec<SeatRefDto> {
         .collect()
 }
 
+/// An account's list of seats from the wire.
 pub fn seat_refs_from_dto(seats: Vec<SeatRefDto>) -> Vec<SeatRef> {
     seats
         .into_iter()
@@ -731,6 +777,7 @@ pub fn update_to_dto(update: &GameUpdate) -> ServerMessageDto {
     }
 }
 
+/// A frame from the wire, as a client receives it.
 pub fn update_from_dto(frame: ServerMessageDto) -> Result<GameUpdate, WireError> {
     Ok(match frame {
         ServerMessageDto::State { game, because } => GameUpdate::Game {
