@@ -121,14 +121,19 @@ check_ci() {
   if ! command -v gh > /dev/null; then
     fail ci "CI not asked — no 'gh' on PATH"; return
   fi
-  local out
-  # Deliberately without --wait. A verification that blocks for twenty minutes
-  # is not one anybody types.
-  if out="$(./scripts/deliver/ci-status.sh --run "push:$(git rev-parse --abbrev-ref HEAD)" \
-        "$(git rev-parse HEAD)" 2>&1)"; then
-    pass ci "push run passed for $(git rev-parse --short HEAD)"
+  # HEAD's CI verdict, the one answer every gate and report asks for
+  # (delphside/programme#348): each required check from the run the technical
+  # profile's `[release.verdict]` names, as Turpin's `ci-passed` reads it. A
+  # branch the profile does not name has no verdict, so every check is missing.
+  # Deliberately no wait: a verification that blocks is not one anybody types.
+  local out required=()
+  mapfile -t required < <(./programme/scripts/board/board-profile.py get release.required_checks)
+  if out="$(./programme/scripts/board/board-release.py checks "$(git rev-parse HEAD)" \
+        --require "${required[@]}" 2>&1)"; then
+    pass ci "CI verdict passed for $(git rev-parse --short HEAD)"
   else
-    fail ci "push run has not passed for HEAD" "$(printf '%s' "$out" | tail -3)"
+    fail ci "CI verdict has not passed for HEAD" \
+      "$(printf '%s' "$out" | jq -r '.failures[]? // .refused? // empty' 2>/dev/null || printf '%s' "$out" | tail -3)"
   fi
 }
 

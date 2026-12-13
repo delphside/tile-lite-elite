@@ -1,6 +1,6 @@
 #!/usr/bin/env bats
 
-# merge-to-release.sh (#344 R4, R5). gh and ci-status.sh are both stubbed,
+# merge-to-release.sh (#344 R4, R5). gh, ci-status.sh and the board are stubbed,
 # because the whole point of the script is which questions it asks and what it
 # does with the answers. The merge itself is GitHub's and is not under test;
 # that it is not reached when a check fails is the thing that matters.
@@ -36,6 +36,22 @@ echo "$spec" >> "$STUB_DIR/ASKED"
 for bad in ${CI_FAIL:-}; do [[ "$spec" == "$bad" ]] && exit 1; done
 exit 0
 STUB
+  # The tip's CI verdict (delphside/programme#348): records what it was asked,
+  # and answers as TIP says: green (default), red or missing.
+  cat > "$BIN/board-release.py" <<'STUB'
+#!/usr/bin/env bash
+echo "verdict $*" >> "$STUB_DIR/ASKED"
+case "${TIP:-green}" in
+  green)   echo '{"passed":true,"checks":{"check":"success","e2e":"success"},"failures":[]}'; exit 0 ;;
+  red)     echo '{"passed":false,"checks":{"check":"success","e2e":"failure"},"failures":["check e2e is failure"]}'; exit 1 ;;
+  missing) echo '{"passed":false,"checks":{"check":"missing","e2e":"missing"},"failures":["x"]}'; exit 1 ;;
+esac
+STUB
+  cat > "$BIN/board-profile.py" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == "get release.required_checks" ]] || { echo "unexpected board-profile: $*" >&2; exit 9; }
+printf 'check\ne2e\n'
+STUB
   # The board correction: asserted to be triggered, not what it does. SYNC_FAIL
   # makes it fail, which is the case that must not fail the merge.
   cat > "$BIN/board-pr-state.py" <<'STUB'
@@ -45,7 +61,8 @@ echo "ran" > "$STUB_DIR/SYNCED"
 exit 0
 STUB
   chmod +x "$BIN"/*
-  export PATH="$BIN:$PATH" CI_STATUS="$BIN/ci-status.sh" SYNC_PR_STATE="$BIN/board-pr-state.py"
+  export PATH="$BIN:$PATH" CI_STATUS="$BIN/ci-status.sh" SYNC_PR_STATE="$BIN/board-pr-state.py" \
+    BOARD_RELEASE="$BIN/board-release.py" BOARD_PROFILE="$BIN/board-profile.py"
   : > "$STUB_DIR/ASKED"
   pr '"baseRefName":"release/0.7.3","state":"OPEN","isDraft":false'
   printf 'bbbbbbbbbbbb\n' > "$STUB_DIR/baseref"
@@ -62,7 +79,7 @@ merged() { [ -f "$STUB_DIR/MERGED" ]; }
   assert merged
   run grep -qx pull_request "$STUB_DIR/ASKED"
   assert_success
-  run grep -qx push:release/0.7.3 "$STUB_DIR/ASKED"
+  run grep -qx "verdict checks bbbbbbbbbbbb --require check e2e" "$STUB_DIR/ASKED"
   assert_success
 }
 
@@ -75,7 +92,7 @@ merged() { [ -f "$STUB_DIR/MERGED" ]; }
 
 # The case a blunt implementation misses.
 @test "a green pull request onto a red tip is refused, and nothing is merged" {
-  export CI_FAIL=push:release/0.7.3
+  export TIP=red
   merge 9
   assert_equal "$status" 1
   refute merged
@@ -91,10 +108,18 @@ merged() { [ -f "$STUB_DIR/MERGED" ]; }
 }
 
 @test "a missing run for the tip refuses, and nothing is merged" {
-  printf 'pull_request\t301-x\n' > "$STUB_DIR/runs"
+  export TIP=missing
   merge 9
   assert_equal "$status" 1
+  assert_output --partial "No result for the tip"
   refute merged
+}
+
+@test "--allow-missing-run passes a tip with no result, never a red one" {
+  TIP=missing merge 9 --allow-missing-run
+  assert_success
+  TIP=red merge 9 --allow-missing-run
+  assert_equal "$status" 1
 }
 
 @test "--allow-missing-run proceeds, and still says the run was absent" {
@@ -102,12 +127,6 @@ merged() { [ -f "$STUB_DIR/MERGED" ]; }
   merge 9 --allow-missing-run
   assert_success
   assert_output --regexp 'No .* run for'
-}
-
-@test "a push run on main is not the tip's run" {
-  printf 'pull_request\t301-x\npush\tmain\n' > "$STUB_DIR/runs"
-  merge 9
-  assert_equal "$status" 1
 }
 
 # Refused for that reason, before CI is asked: without a run for main the
