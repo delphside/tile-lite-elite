@@ -59,9 +59,7 @@ fn a_seat_whose_rack_or_score_does_not_fit_its_state_is_refused() {
         seat(SeatStateDto::Withdrawn, None, Some(3)),
         seat(
             SeatStateDto::Invited {
-                invitation: InvitationKindDto::Open,
-                addressee_id: None,
-                address: None,
+                invitation: InvitationDto::Open,
             },
             None,
             Some(3),
@@ -213,4 +211,14 @@ fn an_empty_square_marked_as_a_blank_is_refused_naming_the_square() {
         game_from_dto(&game),
         Err(WireError::BlankOnEmptySquare { x: 2, y: 3 })
     );
+}
+
+#[test]
+fn a_final_bonus_with_only_its_seat_or_only_its_points_is_refused() {
+    for (seat, points) in [(Some(1), None), (None, Some(12))] {
+        let mut game = game_with(vec![], "official", 225);
+        game.final_bonus_seat = seat;
+        game.final_bonus_points = points;
+        assert_eq!(game_from_dto(&game), Err(WireError::FinalBonusHalf));
+    }
 }

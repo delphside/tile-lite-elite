@@ -25,6 +25,18 @@ pub struct SearchLimit {
     pub turn_timeout: Duration,
 }
 
+/// Why a view gives a seat no turn to decide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoTurn {
+    /// The game is not in play, or another seat is on turn.
+    NotOnTurn,
+    /// The view does not show this seat's rack: it is not this viewer's.
+    RackHidden,
+    /// The game's dictionary is not one this build has, so no engine here
+    /// can play it. A bot logs it; the move time limit retires the seat.
+    UnknownDictionary(String),
+}
+
 /// One turn to decide, owned, so it can move to a blocking thread.
 pub struct Turn {
     seat: u8,
@@ -34,12 +46,10 @@ pub struct Turn {
 }
 
 impl Turn {
-    /// The turn the view puts this seat on. `None` when the seat is not on
-    /// turn, or the view does not show this seat's rack, or the game's
-    /// dictionary is not one this build has.
-    pub fn from_view(view: &GameView, seat: u8) -> Option<Turn> {
+    /// The turn the view puts this seat on, or why there is none.
+    pub fn from_view(view: &GameView, seat: u8) -> Result<Turn, NoTurn> {
         if view.status != GameStatus::Active || view.current_seat != seat {
-            return None;
+            return Err(NoTurn::NotOnTurn);
         }
         let rack = view
             .seats
@@ -51,11 +61,13 @@ impl Turn {
                     ..
                 } => Some(*rack),
                 _ => None,
-            })?;
+            })
+            .ok_or(NoTurn::RackHidden)?;
         let rules = view.variant.rules();
-        let dictionary = dictionary_by_name(&view.language)?;
+        let dictionary = dictionary_by_name(&view.language)
+            .ok_or_else(|| NoTurn::UnknownDictionary(view.language.clone()))?;
         let state = GameState::from_board(view.board, &rules, dictionary);
-        Some(Turn {
+        Ok(Turn {
             seat,
             state,
             rack,
@@ -91,7 +103,8 @@ impl Turn {
 
 /// Given a view of a game and the seat's engine player, decide whether it is
 /// this seat's turn and what to do about it (71-06b, *What changes: who calls
-/// it*), on the calling thread. `None` as for [`Turn::from_view`]. A bot
+/// it*), on the calling thread. `None` where [`Turn::from_view`] finds no
+/// turn. A bot
 /// runs the same decision on the blocking pool instead; see [`Bot::run`].
 pub fn take_turn(
     player: &mut dyn EnginePlayer,
@@ -100,7 +113,9 @@ pub fn take_turn(
     budget: Option<Duration>,
     stop: &AtomicBool,
 ) -> Option<GameMessage> {
-    Turn::from_view(view, seat).map(|turn| turn.decide(player, budget, stop))
+    Turn::from_view(view, seat)
+        .ok()
+        .map(|turn| turn.decide(player, budget, stop))
 }
 
 /// One bot in one seat. Generic over the link, so the same code is the
@@ -140,6 +155,10 @@ impl<L: GameLink> Bot<L> {
     /// the permits are closed.
     pub async fn run(self) {
         let mut link = self.link;
+        // A search that ran out of time and has not yet returned. While it
+        // holds its permit and the player, the bot starts no other: one
+        // broken engine keeps one permit, never more (71-06).
+        let mut overrun: Option<Overrun> = None;
         while let Ok(update) = link.on_event().await {
             match update {
                 GameUpdate::Game { view, .. } => {
@@ -149,14 +168,30 @@ impl<L: GameLink> Bot<L> {
                     let Some(number) = view.number_of(self.seat.seat) else {
                         continue;
                     };
-                    let Some(turn) = Turn::from_view(&view, number) else {
-                        continue;
+                    let turn = match Turn::from_view(&view, number) {
+                        Ok(turn) => turn,
+                        Err(NoTurn::UnknownDictionary(language)) => {
+                            tracing::warn!(
+                                game_id = %self.seat.game_id.0,
+                                seat_id = self.seat.seat.0,
+                                language,
+                                "no dictionary in this build for the game; the seat stays on turn"
+                            );
+                            continue;
+                        }
+                        Err(_) => continue,
                     };
+                    if let Some(running) = &mut overrun {
+                        if running.still_running(&self.seat, self.limit.turn_timeout) {
+                            continue;
+                        }
+                        overrun = None;
+                    }
                     let Ok(permit) = self.limit.permits.clone().acquire_owned().await else {
                         return;
                     };
-                    // None was logged, and the seat stays on turn.
-                    if let Some(message) = search(
+                    // A failure was logged, and the seat stays on turn.
+                    match search(
                         &self.player,
                         turn,
                         &self.seat,
@@ -165,7 +200,11 @@ impl<L: GameLink> Bot<L> {
                     )
                     .await
                     {
-                        send(&link, view.game_id.clone(), message).await;
+                        Searched::Chose(message) => {
+                            send(&link, view.game_id.clone(), message).await;
+                        }
+                        Searched::Failed => {}
+                        Searched::Overran(running) => overrun = Some(running),
                     }
                 }
                 GameUpdate::GameRemoved(_) => return,
@@ -175,23 +214,76 @@ impl<L: GameLink> Bot<L> {
     }
 }
 
+/// What one search came to.
+enum Searched {
+    Chose(GameMessage),
+    /// The engine panicked; logged.
+    Failed,
+    /// Its time ran out and the engine was asked to stop; logged. Its
+    /// thread may still be running.
+    Overran(Overrun),
+}
+
+/// A search whose time ran out, until its thread returns.
+struct Overrun {
+    /// Set by the search's thread as it ends, however it ends.
+    returned: Arc<AtomicBool>,
+    timed_out_at: Instant,
+    alerted: bool,
+}
+
+impl Overrun {
+    /// Whether the overrun search still holds its permit. Once it has held
+    /// it a whole further turn's time past its own, logs it as an alert,
+    /// once (71-06: a permit held well past its time).
+    fn still_running(&mut self, seat: &SeatRef, timeout: Duration) -> bool {
+        if self.returned.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.alerted && self.timed_out_at.elapsed() >= timeout {
+            self.alerted = true;
+            tracing::error!(
+                game_id = %seat.game_id.0,
+                seat_id = seat.seat.0,
+                overrun_ms = u64::try_from(self.timed_out_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                "engine still holds its search permit well past its time; this bot searches no more until it returns"
+            );
+        }
+        true
+    }
+}
+
+/// Sets its flag when dropped, so a search's end is seen even after a panic.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Runs one search on the blocking pool under `timeout`, the permit moved in
 /// so it is held until the engine returns (71-06). A panic or a search past
-/// its time is logged and gives `None`, leaving the seat on turn for the
-/// move time limit to retire.
+/// its time is logged, leaving the seat on turn for the move time limit to
+/// retire.
 async fn search(
     player: &Arc<Mutex<Box<dyn EnginePlayer>>>,
     turn: Turn,
     seat: &SeatRef,
     timeout: Duration,
     permit: tokio::sync::OwnedSemaphorePermit,
-) -> Option<GameMessage> {
+) -> Searched {
     let stop = Arc::new(AtomicBool::new(false));
+    let returned = Arc::new(AtomicBool::new(false));
     let task = tokio::task::spawn_blocking({
         let player = player.clone();
         let stop = stop.clone();
-        let game_id = seat.game_id.clone();
+        let returned = SetOnDrop(returned.clone());
+        let seat = seat.clone();
         move || {
+            // Dropped last: the permit goes back, then the end is marked.
+            let _returned = returned;
             let _permit = permit;
             let started = Instant::now();
             // A panic in an earlier search poisons the lock; the player is
@@ -202,7 +294,8 @@ async fn search(
             let message = turn.decide(&mut **player, Some(timeout), &stop);
             if stop.load(Ordering::Relaxed) {
                 tracing::warn!(
-                    game_id = %game_id.0,
+                    game_id = %seat.game_id.0,
+                    seat_id = seat.seat.0,
                     held_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     budget_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                     "engine returned its search permit after its time ran out"
@@ -212,7 +305,7 @@ async fn search(
         }
     });
     match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(message)) => Some(message),
+        Ok(Ok(message)) => Searched::Chose(message),
         Ok(Err(join_error)) => {
             tracing::error!(
                 game_id = %seat.game_id.0,
@@ -220,7 +313,7 @@ async fn search(
                 %join_error,
                 "engine panicked while choosing a move; the seat stays on turn"
             );
-            None
+            Searched::Failed
         }
         Err(_elapsed) => {
             stop.store(true, Ordering::Relaxed);
@@ -230,7 +323,11 @@ async fn search(
                 budget_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
                 "engine exceeded its move budget; the seat stays on turn"
             );
-            None
+            Searched::Overran(Overrun {
+                returned,
+                timed_out_at: Instant::now(),
+                alerted: false,
+            })
         }
     }
 }

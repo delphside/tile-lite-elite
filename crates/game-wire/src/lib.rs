@@ -30,13 +30,13 @@ pub use convert::{
 pub use link::{Accepted, GameLink, LinkError, SubmitError};
 pub use message::{GameMessage, NewSeat};
 pub use view::{
-    ChatMessage, Departure, FinalBonus, GameId, GameStatus, GameUpdate, GameView, InvitationKind,
+    ChatMessage, Departure, FinalBonus, GameId, GameStatus, GameUpdate, GameView, Invitation,
     MoveKind, MoveRecord, PlayerId, PlayerRef, SeatId, SeatRack, SeatRef, SeatState, SeatView,
     Variant,
 };
 
 #[cfg(feature = "bot")]
-pub use bot::{Bot, SearchLimit, Turn, take_turn};
+pub use bot::{Bot, NoTurn, SearchLimit, Turn, take_turn};
 
 /// The structured event a change produced, safe for any recipient: seat ids
 /// or numbers, player ids, words and scores, nothing hidden from any player.
@@ -45,7 +45,7 @@ pub use bot::{Bot, SearchLimit, Turn, take_turn};
 pub use api::game::{ChangeCategory, GameEndDto, GameEventDto, RackAdjustmentDto};
 
 /// The error body every refusal carries (#402's), and its reason.
-pub use api::game::{ErrorDto, Reason};
+pub use api::game::{ErrorDto, InfoReason, Reason};
 
 #[cfg(feature = "bot")]
 pub use engine_core::{EnginePlayer, GameEngine, Level, LevelError};

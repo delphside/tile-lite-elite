@@ -100,13 +100,30 @@ pub enum NewSeatDto {
 
 /// The answer to an accepted message: the state it produced, so the sender
 /// knows the change landed (71-03, *Closed by the client waiting*). `reason`
-/// is an information reason, its `outcome` `ok`, as for a keep after the
+/// informs the caller of something about a success, as for a keep after the
 /// start.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AcceptedDto {
     pub game: GameStateDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<Reason>,
+    pub reason: Option<InfoReason>,
+}
+
+/// A reason that informs on a success, its `outcome` `ok`. It is no error,
+/// so it has no error type, status or blip and is not a [`Reason`]
+/// (docs/1.10, *The severity of an error*). Stable and never reused, as a
+/// `Reason` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum InfoReason {
+    /// A keep sent after the start: the game had already started, so the
+    /// keep did nothing.
+    GameAlreadyStarted,
+    /// A reason a newer server sends, which this build does not know. The
+    /// server never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 // ----- the seat -----------------------------------------------------------
@@ -131,15 +148,9 @@ pub struct SeatDto {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SeatStateDto {
-    /// Pending. Filled per viewer by the server's `view_for`: `invitation`
-    /// for everybody; `addressee_id` for everybody on a seat by name and for
-    /// the addressee alone on an email seat (INV-6), never on an open seat;
-    /// `address`, the typed email, for the creator alone. The invitation's
-    /// id is never here: a link claims with it.
+    /// Pending. The invitation's id is never here: a link claims with it.
     Invited {
-        invitation: InvitationKindDto,
-        addressee_id: Option<String>,
-        address: Option<String>,
+        invitation: InvitationDto,
     },
     Claimed,
     Declined,
@@ -150,12 +161,22 @@ pub enum SeatStateDto {
     },
 }
 
-/// How an invited seat is to be filled, fixed when the seat is added.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InvitationKindDto {
-    ByName,
-    Email,
+/// How an invited seat is to be filled, fixed when the seat is added, as one
+/// viewer may see it: the server's `view_for` leaves out what the viewer may
+/// not see, and no kind can carry what it never shows (DA ruling,
+/// 2026-12-13).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InvitationDto {
+    /// A player by display name, shown to everybody.
+    ByName { addressee_id: String },
+    /// An email: the addressee once resolved, shown to the addressee alone
+    /// (INV-6); the typed address, shown to the creator alone.
+    Email {
+        addressee_id: Option<String>,
+        address: Option<String>,
+    },
+    /// Anybody with the link: no addressee and no address.
     Open,
 }
 
@@ -446,7 +467,12 @@ mod tests {
 
     /// Fails to compile when a variant is added, so it reaches the pins below.
     #[allow(dead_code)]
-    fn every_variant_is_counted(m: &GameMessageDto, e: &GameEventDto, s: &SeatStateDto) {
+    fn every_variant_is_counted(
+        m: &GameMessageDto,
+        e: &GameEventDto,
+        s: &SeatStateDto,
+        (n, i, r, f): (&NewSeatDto, &InvitationDto, &SeatRackDto, &ServerMessageDto),
+    ) {
         use GameEventDto as E;
         use GameMessageDto as M;
         match m {
@@ -468,6 +494,21 @@ mod tests {
         match s {
             SeatStateDto::Invited { .. } | SeatStateDto::Claimed | SeatStateDto::Declined => {}
             SeatStateDto::Withdrawn | SeatStateDto::Playing | SeatStateDto::Departed { .. } => {}
+        }
+        match n {
+            NewSeatDto::Own | NewSeatDto::Bot { .. } | NewSeatDto::ByName { .. } => {}
+            NewSeatDto::ByEmail { .. } | NewSeatDto::Open => {}
+        }
+        match i {
+            InvitationDto::ByName { .. } | InvitationDto::Email { .. } | InvitationDto::Open => {}
+        }
+        match r {
+            SeatRackDto::Visible { .. } | SeatRackDto::Hidden { .. } => {}
+        }
+        match f {
+            ServerMessageDto::State { .. }
+            | ServerMessageDto::Seats { .. }
+            | ServerMessageDto::GameRemoved { .. } => {}
         }
     }
 
@@ -537,9 +578,7 @@ mod tests {
             &[
                 (
                     SeatStateDto::Invited {
-                        invitation: InvitationKindDto::Open,
-                        addressee_id: None,
-                        address: None,
+                        invitation: InvitationDto::Open,
                     },
                     "invited",
                 ),
@@ -630,6 +669,13 @@ mod tests {
         );
         pin(
             &[
+                (
+                    ServerMessageDto::State {
+                        game: empty_game(),
+                        because: None,
+                    },
+                    "state",
+                ),
                 (ServerMessageDto::Seats { seats: vec![] }, "seats"),
                 (
                     ServerMessageDto::GameRemoved {
@@ -638,8 +684,84 @@ mod tests {
                     "game_removed",
                 ),
             ],
-            2,
+            3,
         );
+        pin(
+            &[
+                (
+                    InvitationDto::ByName {
+                        addressee_id: "p".into(),
+                    },
+                    "by_name",
+                ),
+                (
+                    InvitationDto::Email {
+                        addressee_id: None,
+                        address: None,
+                    },
+                    "email",
+                ),
+                (InvitationDto::Open, "open"),
+            ],
+            3,
+        );
+    }
+
+    /// The enums written as plain strings, value by value.
+    #[test]
+    fn every_string_enum_s_values_are_pinned() {
+        let text = |v: serde_json::Value| v.as_str().unwrap().to_string();
+        let departures = [
+            (DepartureDto::Resigned, "resigned"),
+            (DepartureDto::ForceResigned, "force_resigned"),
+            (DepartureDto::TimedOut, "timed_out"),
+        ];
+        for (value, written) in departures {
+            assert_eq!(text(serde_json::to_value(value).unwrap()), written);
+        }
+        let moves = [
+            (MoveTypeDto::Place, "place"),
+            (MoveTypeDto::Pass, "pass"),
+            (MoveTypeDto::Exchange, "exchange"),
+            (MoveTypeDto::Resign, "resign"),
+            (MoveTypeDto::ForceResign, "force_resign"),
+            (MoveTypeDto::Timeout, "timeout"),
+            (MoveTypeDto::RackAdjustment, "rack_adjustment"),
+        ];
+        for (value, written) in moves {
+            assert_eq!(text(serde_json::to_value(value).unwrap()), written);
+        }
+        assert_eq!(
+            text(serde_json::to_value(InfoReason::GameAlreadyStarted).unwrap()),
+            "GAME_ALREADY_STARTED"
+        );
+        let unknown: InfoReason = serde_json::from_str(r#""SOMETHING_NEWER""#).unwrap();
+        assert_eq!(unknown, InfoReason::Unknown);
+    }
+
+    fn empty_game() -> GameStateDto {
+        GameStateDto {
+            id: "g".into(),
+            version: 1,
+            turn: 0,
+            status: GameStatus::Waiting,
+            creator_player_id: "p".into(),
+            variant: "official".into(),
+            language: "sowpods".into(),
+            board_layout: "standard".into(),
+            current_seat: 0,
+            winner_seat: None,
+            final_bonus_seat: None,
+            final_bonus_points: None,
+            bag_count: 0,
+            move_time_limit_seconds: 60,
+            turn_started_at: 0,
+            seats: vec![],
+            board: vec![],
+            moves: vec![],
+            messages: vec![],
+            players: vec![],
+        }
     }
 
     #[test]

@@ -123,16 +123,8 @@ pub struct SeatView {
 /// departed seat no rack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeatState {
-    /// Pending. The server's `view_for` decides what each viewer is shown:
-    /// `addressee` to everybody on a seat by name and to the addressee alone
-    /// on an email seat (INV-6), never on an open seat; `address`, the typed
-    /// email, to the creator alone. Never the invitation's id, which a link
-    /// claims with.
-    Invited {
-        invitation: InvitationKind,
-        addressee: Option<PlayerId>,
-        address: Option<String>,
-    },
+    /// Pending. Never the invitation's id, which a link claims with.
+    Invited(Invitation),
     Claimed,
     /// Terminal.
     Declined,
@@ -148,11 +140,21 @@ pub enum SeatState {
     },
 }
 
-/// How an invited seat is to be filled, fixed when the seat is added.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InvitationKind {
-    ByName,
-    Email,
+/// How an invited seat is to be filled, fixed when the seat is added, as one
+/// viewer may see it. Each kind holds only what it can ever show, so the
+/// server's `view_for` only leaves things out and never has a shape to
+/// refuse (DA ruling, 2026-12-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Invitation {
+    /// A player by display name, shown to everybody.
+    ByName { addressee: PlayerId },
+    /// An email: `addressee`, once resolved, for the addressee alone
+    /// (INV-6); `address`, the typed email, for the creator alone.
+    Email {
+        addressee: Option<PlayerId>,
+        address: Option<String>,
+    },
+    /// Anybody with the link: no addressee and no address.
     Open,
 }
 

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use crate::{ErrorDto, GameId, GameMessage, GameUpdate, GameView, Reason};
+use crate::{ErrorDto, GameId, GameMessage, GameUpdate, GameView, InfoReason};
 
 /// Every client, the web client, the test client, an external harness and
 /// the server's own bots, calls these two and sees only the two enums. Two
@@ -27,9 +27,9 @@ pub trait GameLink {
 pub struct Accepted {
     /// The state the message produced, for this sender.
     pub view: GameView,
-    /// An information reason, as for a keep after the start; `None` for
-    /// every other message.
-    pub reason: Option<Reason>,
+    /// A reason that informs on the success, as for a keep after the start;
+    /// `None` for every other message.
+    pub reason: Option<InfoReason>,
 }
 
 /// The subscription ended.

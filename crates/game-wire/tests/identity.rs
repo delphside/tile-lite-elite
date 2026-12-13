@@ -52,9 +52,13 @@ fn rating() -> impl Strategy<Value = f64> {
 
 fn seat_state() -> impl Strategy<Value = SeatState> {
     let invitation = prop_oneof![
-        Just(InvitationKind::ByName),
-        Just(InvitationKind::Email),
-        Just(InvitationKind::Open)
+        player().prop_map(|addressee| Invitation::ByName { addressee }),
+        (
+            proptest::option::of(player()),
+            proptest::option::of("[a-z]{1,8}@example\\.org")
+        )
+            .prop_map(|(addressee, address)| Invitation::Email { addressee, address }),
+        Just(Invitation::Open)
     ];
     let seat_rack = prop_oneof![
         rack().prop_map(SeatRack::Visible),
@@ -66,16 +70,7 @@ fn seat_state() -> impl Strategy<Value = SeatState> {
         Just(Departure::TimedOut)
     ];
     prop_oneof![
-        (
-            invitation,
-            proptest::option::of(player()),
-            proptest::option::of("[a-z]{1,8}@example\\.org")
-        )
-            .prop_map(|(invitation, addressee, address)| SeatState::Invited {
-                invitation,
-                addressee,
-                address
-            }),
+        invitation.prop_map(SeatState::Invited),
         Just(SeatState::Claimed),
         Just(SeatState::Declined),
         Just(SeatState::Withdrawn),
@@ -337,7 +332,7 @@ proptest! {
     #[test]
     fn a_view_survives_the_wire(
         view in view(),
-        reason in proptest::option::of(proptest::sample::select(api::Reason::ALL.to_vec())),
+        reason in proptest::option::of(proptest::sample::select(vec![InfoReason::GameAlreadyStarted, InfoReason::Unknown])),
     ) {
         let dto = game_to_dto(&view);
         prop_assert_eq!(game_from_dto(&dto), Ok(view.clone()));

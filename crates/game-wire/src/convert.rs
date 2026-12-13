@@ -8,7 +8,7 @@ use std::fmt;
 
 use api::game::{
     AcceptedDto, BoardCellDto, ChatMessageDto, DepartureDto, DirectionDto, GameMessageDto,
-    GameStateDto, GameStatus as GameStatusDto, InvitationKindDto, MoveCandidateDto, MoveRecordDto,
+    GameStateDto, GameStatus as GameStatusDto, InvitationDto, MoveCandidateDto, MoveRecordDto,
     MoveTypeDto, NewSeatDto, PlayerRefDto, PositionDto, PremiumDto, RackDto, SeatDto, SeatRackDto,
     SeatRefDto, SeatStateDto, ServerMessageDto, TileDto, TilePlacementDto,
 };
@@ -19,7 +19,7 @@ use rules_shared::{
 
 use crate::{
     Accepted, ChatMessage, Departure, FinalBonus, GameId, GameMessage, GameStatus, GameUpdate,
-    GameView, InvitationKind, MoveKind, MoveRecord, NewSeat, PlayerId, PlayerRef, SeatId, SeatRack,
+    GameView, Invitation, MoveKind, MoveRecord, NewSeat, PlayerId, PlayerRef, SeatId, SeatRack,
     SeatRef, SeatState, SeatView, Variant,
 };
 
@@ -478,19 +478,18 @@ fn departure_from_dto(how: DepartureDto) -> Departure {
 
 fn seat_to_dto(seat: &SeatView) -> SeatDto {
     let (state, rack, score) = match &seat.state {
-        SeatState::Invited {
-            invitation,
-            addressee,
-            address,
-        } => (
+        SeatState::Invited(invitation) => (
             SeatStateDto::Invited {
                 invitation: match invitation {
-                    InvitationKind::ByName => InvitationKindDto::ByName,
-                    InvitationKind::Email => InvitationKindDto::Email,
-                    InvitationKind::Open => InvitationKindDto::Open,
+                    Invitation::ByName { addressee } => InvitationDto::ByName {
+                        addressee_id: addressee.0.clone(),
+                    },
+                    Invitation::Email { addressee, address } => InvitationDto::Email {
+                        addressee_id: addressee.as_ref().map(|p| p.0.clone()),
+                        address: address.clone(),
+                    },
+                    Invitation::Open => InvitationDto::Open,
                 },
-                addressee_id: addressee.as_ref().map(|p| p.0.clone()),
-                address: address.clone(),
             },
             None,
             None,
@@ -529,23 +528,21 @@ fn seat_to_dto(seat: &SeatView) -> SeatDto {
 fn seat_from_dto(seat: &SeatDto) -> Result<SeatView, WireError> {
     let shape = WireError::SeatShape { seat: seat.id };
     let state = match (&seat.state, &seat.rack, seat.score) {
-        (
-            SeatStateDto::Invited {
-                invitation,
-                addressee_id,
-                address,
-            },
-            None,
-            None,
-        ) => SeatState::Invited {
-            invitation: match invitation {
-                InvitationKindDto::ByName => InvitationKind::ByName,
-                InvitationKindDto::Email => InvitationKind::Email,
-                InvitationKindDto::Open => InvitationKind::Open,
-            },
-            addressee: addressee_id.clone().map(PlayerId),
-            address: address.clone(),
-        },
+        (SeatStateDto::Invited { invitation }, None, None) => {
+            SeatState::Invited(match invitation {
+                InvitationDto::ByName { addressee_id } => Invitation::ByName {
+                    addressee: PlayerId(addressee_id.clone()),
+                },
+                InvitationDto::Email {
+                    addressee_id,
+                    address,
+                } => Invitation::Email {
+                    addressee: addressee_id.clone().map(PlayerId),
+                    address: address.clone(),
+                },
+                InvitationDto::Open => Invitation::Open,
+            })
+        }
         (SeatStateDto::Claimed, None, None) => SeatState::Claimed,
         (SeatStateDto::Declined, None, None) => SeatState::Declined,
         (SeatStateDto::Withdrawn, None, None) => SeatState::Withdrawn,

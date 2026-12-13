@@ -387,3 +387,38 @@ async fn a_search_holds_a_permit_while_it_runs() {
         "the search's answer is sent"
     );
 }
+
+#[tokio::test]
+async fn an_engine_that_ignores_stop_holds_one_permit_however_many_views_come() {
+    let engine = TestEngine::new(|_| {
+        // ignores its stop flag
+        std::thread::sleep(Duration::from_millis(600));
+        EngineAction::Pass
+    });
+    let limit = limit(3, Duration::from_millis(30));
+    let permits = limit.permits.clone();
+    let h = start_with(vec![], &engine, limit);
+    for _ in 0..3 {
+        h.updates
+            .send(update(opening(1, GameStatus::Active)))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert_eq!(
+        permits.available_permits(),
+        2,
+        "one permit, not one per view"
+    );
+    h.updates
+        .send(GameUpdate::GameRemoved(GameId("g1".into())))
+        .unwrap();
+    h.bot.await.unwrap();
+    let _all = tokio::time::timeout(Duration::from_secs(5), permits.acquire_many(3))
+        .await
+        .expect("the permit comes back once the engine returns")
+        .unwrap();
+    assert!(
+        h.sent.lock().unwrap().is_empty(),
+        "the late pass is not sent"
+    );
+}
