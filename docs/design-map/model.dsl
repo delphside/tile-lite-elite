@@ -164,7 +164,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
         tle.server.api -> tle.server.ratings "routes statistics reads"
 
         tle.server.games -> tle.server.session "applies the move to the GameSession"
-        tle.server.games -> tle.server.rules "previews and suggests MoveCandidate with"
+        tle.server.games -> tle.server.rules "previews MoveCandidate with"
         tle.server.games -> tle.server.proxy "runs engine turns with"
         tle.server.roster -> tle.server.session "changes the seats of the GameSession"
         tle.server.invitations -> tle.server.session "fills a seat of the GameSession"

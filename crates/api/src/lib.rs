@@ -94,7 +94,7 @@ pub mod settings;
 // 2.17 — an error answers RFC 9457 Problem Details, `application/problem+json`,
 // with `message` kept beside `detail` and a `reason` that classifies it; every
 // response carries `x-request-id`; nine refusals by the application's own rules
-// answer 403 rather than 401, and starting a game or asking for a suggestion
+// answer 403 rather than 401, and starting a game
 // without a session answers 401 rather than 403 (docs/4.4.3's *401 against
 // 403*). #606.
 // 2.18 — `GET /admin/metrics` joins the admin surface, for #402's R3 (the
@@ -618,7 +618,6 @@ pub enum Reason {
     ChatEmpty,
     ChatTooLong,
     EngineFailed,
-    NoSeatToSuggestFor,
     InvitationTargetAmbiguous,
     SeatNotInvitable,
     SeatInvitationPending,
@@ -693,7 +692,6 @@ impl Reason {
         Self::ChatEmpty,
         Self::ChatTooLong,
         Self::EngineFailed,
-        Self::NoSeatToSuggestFor,
         Self::InvitationTargetAmbiguous,
         Self::SeatNotInvitable,
         Self::SeatInvitationPending,
@@ -764,7 +762,6 @@ impl Reason {
             Self::ChatEmpty => (400, ErrorType::Business, false),
             Self::ChatTooLong => (400, ErrorType::Business, false),
             Self::EngineFailed => (500, ErrorType::Unexpected, false),
-            Self::NoSeatToSuggestFor => (400, ErrorType::Business, false),
             Self::InvitationTargetAmbiguous => (400, ErrorType::Business, false),
             Self::SeatNotInvitable => (400, ErrorType::Business, false),
             Self::SeatInvitationPending => (400, ErrorType::Business, false),

@@ -842,11 +842,10 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 }
 
-/// Starting a game, asking for a suggestion and reordering seats answer 401
-/// to a caller with no session, which the first two answered 403 and the third
-/// did not check.
+/// Starting a game and reordering seats answer 401 to a caller with no
+/// session, which starting answered 403 and reordering did not check.
 #[tokio::test]
-async fn start_suggest_and_reorder_without_a_session_are_401_and_succeed_with_one() {
+async fn start_and_reorder_without_a_session_are_401_and_succeed_with_one() {
     let (app, _state) = fresh_app().await;
     let g = create_two_human_game_waiting(app.clone()).await;
     let (alice, gid) = (&g.alice.session_token, &g.game.id);
@@ -893,34 +892,33 @@ async fn start_suggest_and_reorder_without_a_session_are_401_and_succeed_with_on
     )
     .await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+}
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/suggest"),
-        None,
-        None,
-    )
-    .await;
-    assert_problem(&refused, Reason::SignInRequired);
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/suggest"),
-        Some(&g.bob.session_token),
-        None,
-    )
-    .await;
-    assert_problem(&refused, Reason::NotYourSeat);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/suggest"),
-        Some(alice),
-        None,
-    )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+/// Hints wait for #585: the route that played the move against RATE-4 is gone,
+/// so a call to its old path finds nothing, whoever makes it.
+#[tokio::test]
+async fn the_old_suggest_path_answers_404() {
+    let (app, _state) = fresh_app().await;
+    let g = create_two_human_game_waiting(app.clone()).await;
+    let (alice, gid) = (&g.alice.session_token, &g.game.id);
+    let path = format!("/games/{gid}/suggest");
+
+    for verb in [Method::POST, Method::GET] {
+        let signed_in = call(&app, verb.clone(), &path, Some(alice), None).await;
+        assert_eq!(
+            signed_in.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            signed_in.text
+        );
+        let anonymous = call(&app, verb, &path, None, None).await;
+        assert_eq!(
+            anonymous.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            anonymous.text
+        );
+    }
 }
 
 // --- T13: violations ---------------------------------------------------------

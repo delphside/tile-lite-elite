@@ -111,7 +111,6 @@ impl World {
                 "/auth/logout"
                 | "/games/{game_id}/abort"
                 | "/games/{game_id}/remove"
-                | "/games/{game_id}/suggest"
                 | "/games/{game_id}/seats/{seat_number}/remove"
                 | "/games/{game_id}/seats/{seat_number}/withdraw"
                 | "/games/{game_id}/seats/{seat_number}/force-resign"

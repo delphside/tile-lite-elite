@@ -3305,46 +3305,6 @@ async fn claimed_seat_preview_rejects_a_different_player() {
     assert_eq!(accepted.status(), StatusCode::OK);
 }
 
-#[tokio::test]
-async fn claimed_seat_suggest_move_rejects_a_different_player() {
-    let database_url = test_database_url();
-    let state = create_test_state(&database_url).await;
-    let app = build_router(state);
-
-    let (alice, mallory, created) =
-        create_claimed_game_and_second_player(app.clone(), SeatKind::Engine).await;
-
-    send_json_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/games/{}/start", created.id),
-        Some(&alice.session_token),
-        &StartGameRequest::default(),
-    )
-    .await;
-
-    let rejected = send_empty_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/games/{}/suggest", created.id),
-        Some(&mallory.session_token),
-    )
-    .await;
-    // 403 since #379: the caller is authenticated and not allowed. This
-    // asserted 401 and was asserting the defect -- a client that retries a
-    // 401 by refreshing its session refreshes, retries and gets 401 forever.
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-
-    let accepted = send_empty_auth(
-        app,
-        Method::POST,
-        &format!("/games/{}/suggest", created.id),
-        Some(&alice.session_token),
-    )
-    .await;
-    assert_eq!(accepted.status(), StatusCode::OK);
-}
-
 #[test]
 fn event_belongs_to_game_filters_by_id() {
     // Regression test for the bug this fixed: a socket subscribed to

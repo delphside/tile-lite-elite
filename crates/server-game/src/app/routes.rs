@@ -138,7 +138,6 @@ pub(super) fn all() -> Vec<Route> {
         row(Post, "/games/{game_id}/chat",     Game, Authenticated, post_chat_message),
         row(Post, "/games/{game_id}/remove",   Game, Authenticated, remove_game_for_player),
         row(Post, "/games/{game_id}/preview",  Game, Authenticated, preview_move),
-        row(Post, "/games/{game_id}/suggest",  Game, Authenticated, suggest_move),
         // The token comes from the query: a browser cannot set headers on a
         // WebSocket handshake.
         row(Get,  EVENTS_PATH,                 Game, Authenticated, game_events),
