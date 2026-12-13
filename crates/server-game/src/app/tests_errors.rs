@@ -1579,7 +1579,7 @@ mod websocket {
         );
         let mut socket = connect(addr, &path).await;
         assert_eq!(socket.status, 101);
-        let dto = state.games.read().await.get(&g.game.id).unwrap().to_dto();
+        let dto = state.lock_game(&g.game.id).await.unwrap().to_dto();
         for _ in 0..200 {
             let _ = state
                 .events
@@ -1664,8 +1664,10 @@ async fn engine_to_move(panicking: bool) -> (AppState, String) {
     )
     .await;
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&game_id).expect("the game is in memory");
+        let mut game = state
+            .lock_game(&game_id)
+            .await
+            .expect("the game is in memory");
         assert_eq!(game.status, api::GameStatus::Active);
         game.current_seat = 1;
     }

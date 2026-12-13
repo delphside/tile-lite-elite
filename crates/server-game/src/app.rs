@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use sqlx::{Pool, Sqlite};
-use tokio::sync::{RwLock, Semaphore, broadcast};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, Semaphore, broadcast};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -62,6 +62,8 @@ mod tests_account_lifecycle;
 #[cfg(test)]
 mod tests_errors;
 #[cfg(test)]
+mod tests_game_lock;
+#[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
 mod tests_metrics;
@@ -85,10 +87,26 @@ use self::sweeps_game::*;
 pub use self::scheduler_jobs::spawn_scheduler;
 pub use self::support_mail::SupportMailConfig;
 
+/// One game, behind its own lock, shared by every task working on it.
+pub type GameHandle = Arc<Mutex<GameSession>>;
+
+/// A game's lock, held. It owns its `Arc`, so it can outlive the map lookup
+/// that found it.
+pub type GameGuard = OwnedMutexGuard<GameSession>;
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Pool<Sqlite>,
-    pub games: Arc<RwLock<HashMap<String, GameSession>>>,
+    /// Every game in memory, each behind its own lock.
+    ///
+    /// **Lock order is map, then game.** The map's lock is held only to find,
+    /// insert or remove an entry (`game_handle`, `insert_game`,
+    /// `retire_game`) and never across an `.await` on a game, so no task can
+    /// wait on a game while holding the map. That is what lets the deleter
+    /// remove an entry while it holds the game's lock (`retire_game`), the one
+    /// place a game's lock is held when the map's is taken. No task holds two
+    /// games' locks at once.
+    pub games: Arc<RwLock<HashMap<String, GameHandle>>>,
     pub events: broadcast::Sender<GameEventDto>,
     /// The id of each game deleted, by the admin or the sweep, so a WebSocket
     /// open on it can close with 4404 rather than sit silent for a game that
@@ -170,7 +188,7 @@ impl AppState {
         let mut games = HashMap::new();
         for id in persistence::list_game_ids(&db).await? {
             if let Some(game) = persistence::load_game(&db, &id).await? {
-                games.insert(id, game);
+                games.insert(id, Arc::new(Mutex::new(game)));
             }
         }
 
@@ -209,6 +227,33 @@ impl AppState {
         })
     }
 
+    /// The game's handle, found under the map's lock and returned with the
+    /// lock released. The game is not locked, and may be deleted before it
+    /// is: take it through `lock_handle`.
+    pub(crate) async fn game_handle(&self, game_id: &str) -> Option<GameHandle> {
+        self.games.read().await.get(game_id).cloned()
+    }
+
+    /// Every game's handle, for a pass that visits the games one at a time.
+    pub(crate) async fn game_handles(&self) -> Vec<GameHandle> {
+        self.games.read().await.values().cloned().collect()
+    }
+
+    /// Locks the game, or `None` where there is no such game: not in the map,
+    /// or deleted while this task waited for its lock.
+    pub(crate) async fn lock_game(&self, game_id: &str) -> Option<GameGuard> {
+        lock_handle(self.game_handle(game_id).await?).await
+    }
+
+    /// Puts a new game in the map.
+    pub(crate) async fn insert_game(&self, game: GameSession) {
+        let id = game.id.clone();
+        self.games
+            .write()
+            .await
+            .insert(id, Arc::new(Mutex::new(game)));
+    }
+
     /// Tells every open WebSocket the server is stopping: each closes with
     /// 1001, *going away*, which a client reads as "reconnect", not as a
     /// failure. `main` calls it when the stop signal arrives. **It then waits
@@ -228,6 +273,39 @@ impl AppState {
         self.support_mail = config.map(|config| Arc::new(support_mail::SupportMail::new(config)));
         self
     }
+}
+
+/// Locks a game found earlier. `None` where the game was deleted meanwhile:
+/// the deleter holds the game's lock while it sets `deleted`, so a task that
+/// waited for the lock finds the flag, and answers as for a game that does
+/// not exist.
+pub(crate) async fn lock_handle(handle: GameHandle) -> Option<GameGuard> {
+    let guard = handle.lock_owned().await;
+    (!guard.deleted).then_some(guard)
+}
+
+/// The deleter's last step, with the game's lock held: marks the game
+/// `deleted` and removes it from the map. Any task already holding its handle
+/// finds the flag when it gets the lock (`lock_handle`) and saves nothing.
+pub(crate) async fn retire_game(state: &AppState, game: &mut GameGuard) {
+    game.deleted = true;
+    state.games.write().await.remove(&game.id);
+}
+
+/// Deletes a game's rows, then retires it from memory, under the game's lock,
+/// so a save already in progress finishes first and a later message finds the
+/// flag. `Ok(false)` where the database has no such game, which leaves the
+/// map as it was. A failed delete leaves the game live.
+pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool, sqlx::Error> {
+    let mut guard = match state.game_handle(game_id).await {
+        Some(handle) => Some(handle.lock_owned().await),
+        None => None,
+    };
+    let deleted = persistence::delete_game(&state.db, game_id).await?;
+    if deleted && let Some(guard) = guard.as_mut() {
+        retire_game(state, guard).await;
+    }
+    Ok(deleted)
 }
 
 pub fn build_router(state: AppState) -> Router {

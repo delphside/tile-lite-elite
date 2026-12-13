@@ -12,12 +12,12 @@ pub(crate) async fn swap_seats(
     let caller_player_id = require_session(&state, &headers, "Sign in to reorder seats").await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-        if !caller_may_manage_game(game, Some(&caller_player_id)) {
+        if !caller_may_manage_game(&game, Some(&caller_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
                 "Only the game's creator can reorder seats",
@@ -27,10 +27,10 @@ pub(crate) async fn swap_seats(
         game.swap_seats(request.seat_a, request.seat_b)
             .map_err(ApiProblem::from)?;
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -72,12 +72,12 @@ pub(crate) async fn add_seat_to_game(
     }
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-        if !caller_may_manage_game(game, Some(&caller_player_id)) {
+        if !caller_may_manage_game(&game, Some(&caller_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
                 "Only the game's creator can add a seat",
@@ -137,11 +137,11 @@ pub(crate) async fn add_seat_to_game(
         };
         game.add_seat(participant).map_err(ApiProblem::from)?;
 
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let dto = game_dto_with_invitation_status(&state, game).await?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let dto = game_dto_with_invitation_status(&state, &game).await?;
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -170,12 +170,12 @@ pub(crate) async fn remove_seat_from_game(
     let caller_player_id = require_session(&state, &headers, "Sign in to remove a seat").await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-        if !caller_may_manage_game(game, Some(&caller_player_id)) {
+        if !caller_may_manage_game(&game, Some(&caller_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
                 "Only the game's creator can remove a seat",
@@ -197,11 +197,11 @@ pub(crate) async fn remove_seat_from_game(
             .await
             .map_err(ApiProblem::from_sqlx)?;
 
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let dto = game_dto_with_invitation_status(&state, game).await?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let dto = game_dto_with_invitation_status(&state, &game).await?;
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -232,9 +232,9 @@ pub(crate) async fn withdraw_from_seat(
         require_session(&state, &headers, "Sign in to withdraw from a seat").await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
         let holds_seat = game
@@ -265,11 +265,11 @@ pub(crate) async fn withdraw_from_seat(
                 .map_err(ApiProblem::from_sqlx)?;
         }
 
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let dto = game_dto_with_invitation_status(&state, game).await?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let dto = game_dto_with_invitation_status(&state, &game).await?;
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -297,12 +297,12 @@ pub(crate) async fn force_resign_seat(
         require_session(&state, &headers, "Sign in to force-resign a seat").await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-        if !caller_may_manage_game(game, Some(&caller_player_id)) {
+        if !caller_may_manage_game(&game, Some(&caller_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
                 "Only the game's creator can force-resign a seat",
@@ -311,10 +311,10 @@ pub(crate) async fn force_resign_seat(
 
         game.force_resign(seat_number).map_err(ApiProblem::from)?;
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -357,12 +357,12 @@ pub(crate) async fn abort_game(
     let caller_player_id = require_session(&state, &headers, "Sign in to abort a game").await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-        if !caller_may_manage_game(game, Some(&caller_player_id)) {
+        if !caller_may_manage_game(&game, Some(&caller_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
                 "Only the game's creator can abort a game",
@@ -371,10 +371,10 @@ pub(crate) async fn abort_game(
 
         game.abort().map_err(ApiProblem::from)?;
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)

@@ -30,18 +30,17 @@ pub(crate) async fn announce_invitation_change(
     game_id: &str,
 ) -> Result<(), ApiProblem> {
     let dto = {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(game_id) else {
+        let Some(mut game) = state.lock_game(game_id).await else {
             // A game that has gone since the write is not an error worth
             // failing the caller's action over — there is simply nobody left
             // to tell.
             return Ok(());
         };
         game.touch();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        game_dto_with_invitation_status(state, game).await?
+        game_dto_with_invitation_status(state, &game).await?
     };
     let _ = state.events.send(GameEventDto::StateUpdated { game: dto });
     Ok(())
@@ -55,12 +54,12 @@ pub(crate) async fn invite_player_to_game(
 ) -> Result<Json<GameInvitationDto>, ApiProblem> {
     let inviting_player_id = require_session(&state, &headers, "Sign in to invite players").await?;
 
-    let games = state.games.read().await;
-    let game = games
-        .get(&game_id)
+    let game = state
+        .lock_game(&game_id)
+        .await
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-    if !caller_may_manage_game(game, Some(&inviting_player_id)) {
+    if !caller_may_manage_game(&game, Some(&inviting_player_id)) {
         return Err(ApiProblem::new(
             Reason::NotGameCreator,
             "Only the game's creator can invite players",
@@ -157,11 +156,12 @@ pub(crate) async fn invite_player_to_game(
     );
 
     // `game`/`seat` (borrowed from this guard) aren't needed past this
-    // point — released explicitly rather than held across the email send
+    // point — released explicitly: `announce_invitation_change` locks the
+    // same game, which would wait on this guard forever, and the email send
     // below, which talks to an external service and could be much slower
     // than the local DB awaits this guard was already (pre-existing
     // pattern) held across.
-    drop(games);
+    drop(game);
 
     announce_invitation_change(&state, &game_id).await?;
 
@@ -333,9 +333,9 @@ pub(crate) async fn accept_invitation(
         })?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&record.game_id)
+        let mut game = state
+            .lock_game(&record.game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
         // Through the method, not inline: `claim_seat` bumps `version`, and
         // without that the state change reaches no client at all — not by
@@ -346,10 +346,10 @@ pub(crate) async fn accept_invitation(
             claimant.display_name.clone(),
         );
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)

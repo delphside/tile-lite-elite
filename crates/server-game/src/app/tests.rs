@@ -656,9 +656,9 @@ async fn human_move_endpoint_advances_state_and_triggers_engine_reply() {
     assert_eq!(started.status, api::GameStatus::Active);
 
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&created.id)
+        let mut game = state
+            .lock_game(&created.id)
+            .await
             .expect("created game should exist in memory");
         // Leave plenty of filler tiles in the bag so neither seat's rack
         // can go fully empty after refilling (rack refills top up to
@@ -724,9 +724,9 @@ async fn placed_move_records_the_board_positions_it_used() {
     let created_id = started.game.id.clone();
 
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&created_id)
+        let mut game = state
+            .lock_game(&created_id)
+            .await
             .expect("created game should exist in memory");
         game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
         game.participants[0].rack = rack_with_letters(&['A', 'T']);
@@ -807,9 +807,9 @@ async fn human_going_out_with_empty_bag_finishes_game_with_rack_penalty() {
     // rack-penalty adjustment — Bob loses the value of his leftover
     // rack, Alice gains it.
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&created_id)
+        let mut game = state
+            .lock_game(&created_id)
+            .await
             .expect("created game should exist in memory");
         game.bag.clear();
         game.participants[0].rack = rack_with_letters(&['A', 'T']);
@@ -928,9 +928,9 @@ async fn persisted_games_reload_into_new_app_state() {
     .await;
 
     let reloaded = create_test_state(&database_url).await;
-    let games = reloaded.games.read().await;
-    let restored = games
-        .get(&created.id)
+    let restored = reloaded
+        .lock_game(&created.id)
+        .await
         .expect("game should reload from sqlite snapshot");
     assert_eq!(restored.id, created.id);
     assert_eq!(restored.status, api::GameStatus::Active);
@@ -1201,9 +1201,9 @@ async fn german_game_scores_the_same_move_differently_and_persists_its_own_rules
     // same technique `human_move_endpoint_advances_state_and_triggers_engine_reply`
     // uses.
     for game_id in [&official_game.id, &german_game.id] {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(game_id)
+        let mut game = state
+            .lock_game(game_id)
+            .await
             .expect("created game should exist in memory");
         game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
         game.participants[0].rack = rack;
@@ -1257,9 +1257,9 @@ async fn german_game_scores_the_same_move_differently_and_persists_its_own_rules
     // reconstruct the german game with german's rules, not silently
     // default back to official.
     let reloaded = create_test_state(&database_url).await;
-    let games = reloaded.games.read().await;
-    let restored = games
-        .get(&german_game.id)
+    let restored = reloaded
+        .lock_game(&german_game.id)
+        .await
         .expect("german game should reload from its sqlite snapshot");
     assert_eq!(restored.variant, "german");
     assert_eq!(restored.rules.bingo_bonus, german_rules.bingo_bonus);
@@ -1327,9 +1327,9 @@ async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
     .await;
 
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&created.id)
+        let mut game = state
+            .lock_game(&created.id)
+            .await
             .expect("created game should exist in memory");
         game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
         game.participants[0].rack = rack_with_letters(&['A', 'T']);
@@ -1374,9 +1374,9 @@ async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
     assert_eq!(updated.moves[1].seat_number, 1);
 
     let reloaded = create_test_state(&database_url).await;
-    let games = reloaded.games.read().await;
-    let restored = games
-        .get(&created.id)
+    let restored = reloaded
+        .lock_game(&created.id)
+        .await
         .expect("north_american game should reload from its sqlite snapshot");
     assert_eq!(restored.variant, "north_american");
     assert_eq!(restored.language, "enable2k");
@@ -1457,9 +1457,9 @@ async fn german_game_plays_a_move_with_an_umlaut_tile_and_persists_it() {
         rack
     };
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&created.id)
+        let mut game = state
+            .lock_game(&created.id)
+            .await
             .expect("created game should exist in memory");
         game.bag = vec![rules_shared::Tile::Letter(Letter::from('X')); 20];
         game.participants[0].rack = umlaut_rack;
@@ -1504,9 +1504,9 @@ async fn german_game_plays_a_move_with_an_umlaut_tile_and_persists_it() {
     );
 
     let reloaded = create_test_state(&database_url).await;
-    let games = reloaded.games.read().await;
-    let restored = games
-        .get(&created.id)
+    let restored = reloaded
+        .lock_game(&created.id)
+        .await
         .expect("german game should reload from its sqlite snapshot");
     assert_eq!(restored.variant, "german");
     assert_eq!(restored.language, "german");
@@ -1566,9 +1566,9 @@ async fn create_and_start_spanish_game(
     )
     .await;
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&created.id)
+        let mut game = state
+            .lock_game(&created.id)
+            .await
             .expect("created game should exist in memory");
         game.bag = vec![Tile::Letter(Letter::from('X')); 20];
     }
@@ -1613,9 +1613,9 @@ async fn spanish_game_plays_carro_with_the_rr_digraph_tile() {
     };
 
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&started.id)
+        let mut game = state
+            .lock_game(&started.id)
+            .await
             .expect("created game should exist in memory");
         let mut rack = Rack::default();
         for letter in ["C", "A", "RR", "O"] {
@@ -1702,9 +1702,9 @@ async fn spanish_game_plays_carro_with_two_ordinary_r_tiles() {
     };
 
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&started.id)
+        let mut game = state
+            .lock_game(&started.id)
+            .await
             .expect("created game should exist in memory");
         let mut rack = Rack::default();
         for letter in ["C", "A", "R", "R", "O"] {
@@ -2517,8 +2517,10 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
     .await;
 
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&created.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&created.id)
+            .await
+            .expect("game should exist");
         let exit = |game: &mut GameSession,
                     seat: u8,
                     move_number: i64,
@@ -2536,17 +2538,17 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
                 elapsed_us: None,
             });
         };
-        exit(game, 0, 1, "resign", "A6 resigned");
-        exit(game, 1, 2, "resign", "B6 resigned");
+        exit(&mut game, 0, 1, "resign", "A6 resigned");
+        exit(&mut game, 1, 2, "resign", "B6 resigned");
         exit(
-            game,
+            &mut game,
             2,
             3,
             "force_resign",
             "C6 resigned (by the game creator)",
         );
         exit(
-            game,
+            &mut game,
             3,
             4,
             "timeout",
@@ -2556,7 +2558,7 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
         game.participants[5].score = 200;
         game.status = api::GameStatus::Finished;
         game.winner_seat = Some(5);
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .expect("save should succeed");
     }
@@ -2622,8 +2624,10 @@ async fn compute_winner_seat_ignores_a_resigned_seats_frozen_score() {
     // `compute_winner_seat`'s max, since she was no longer playing
     // when the game actually ended.
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         game.apply_resign(0)
             .expect("Alice should be able to resign on her own turn");
         game.participants[0].score = 500;
@@ -2710,8 +2714,10 @@ async fn exchange_action_refills_rack_and_advances_turn() {
     // Rig seat 0's rack with known letters so we can request their exchange
     // deterministically (mirrors the pattern used by the Place-move test above).
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         game.participants[0].rack = rack_with_letters(&['A', 'T']);
     }
 
@@ -3556,13 +3562,12 @@ async fn expire_old_terminal_games_deletes_stale_finished_and_aborted_but_not_re
             .expect("update should succeed");
     }
     {
-        let mut games = state.games.write().await;
         for (id, status) in [
             (&old_finished.id, api::GameStatus::Finished),
             (&old_aborted.id, api::GameStatus::Aborted),
             (&recent.id, api::GameStatus::Finished),
         ] {
-            games.get_mut(id).expect("game should exist").status = status;
+            state.lock_game(id).await.expect("game should exist").status = status;
         }
     }
 
@@ -3620,10 +3625,14 @@ async fn saves_keep_the_games_real_start_and_end_times_and_the_sweep_uses_the_en
 
     // Started long ago, still running: a save now keeps that start, no end.
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.id)
+            .await
+            .expect("game should exist");
         game.started_at = Some(long_ago - 60);
-        persistence::save_game(&state.db, game).await.expect("save");
+        persistence::save_game(&state.db, &game)
+            .await
+            .expect("save");
     }
     assert_eq!(
         columns(started.id.clone()).await,
@@ -3632,12 +3641,16 @@ async fn saves_keep_the_games_real_start_and_end_times_and_the_sweep_uses_the_en
 
     // Ended long ago, then saved again just now (as chat or a removal would).
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.id)
+            .await
+            .expect("game should exist");
         game.admin_force_finish().expect("force finish");
         game.ended_at = Some(long_ago);
-        persistence::save_game(&state.db, game).await.expect("save");
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
+            .await
+            .expect("save");
+        persistence::save_game(&state.db, &game)
             .await
             .expect("re-save");
     }
@@ -3673,11 +3686,15 @@ async fn a_session_without_times_leaves_the_rows_existing_values() {
         .await
         .expect("update");
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.id)
+            .await
+            .expect("game should exist");
         game.started_at = None;
         game.ended_at = None;
-        persistence::save_game(&state.db, game).await.expect("save");
+        persistence::save_game(&state.db, &game)
+            .await
+            .expect("save");
     }
     let row = sqlx::query("select started_at, ended_at from games where id = ?1")
         .bind(&started.id)
@@ -4424,8 +4441,10 @@ async fn passing_out_a_game_ties_and_leaves_first_time_ratings_at_1500() {
     // rack happened to be dealt a lower-value hand would "win" on
     // points, which isn't the tie this test is actually after.
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         for participant in &mut game.participants {
             participant.rack = Rack::default();
         }
@@ -4485,8 +4504,10 @@ async fn voluntary_resignation_moves_rating_via_forfeit_ranking_even_when_ahead_
 
     let started = create_two_human_game(app.clone()).await;
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         game.participants[0].score = 300;
     }
 
@@ -4585,8 +4606,10 @@ async fn timeout_does_not_move_rating() {
 
     let started = create_two_human_game(app.clone()).await;
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         game.turn_started_at = 0;
     }
 
@@ -4671,10 +4694,12 @@ async fn resaving_an_already_finished_game_does_not_re_rate_it() {
     }
 
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         assert_eq!(game.status, api::GameStatus::Finished);
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .expect("re-saving an already-finished game should succeed");
     }
@@ -6199,8 +6224,10 @@ async fn move_time_reminder_fires_once_when_a_long_limit_game_runs_low_on_time()
     // threshold) remain on Alice's (seat 0) turn.
     let started = create_two_human_game(app.clone()).await;
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         let remaining: i64 = 1_000;
         game.turn_started_at = now_unix_seconds() + remaining - game.move_time_limit_seconds as i64;
     }
@@ -6310,8 +6337,10 @@ async fn move_time_reminder_does_not_fire_for_a_same_day_limit_game() {
     assert_eq!(started.status, api::GameStatus::Active);
 
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.id)
+            .await
+            .expect("game should exist");
         game.turn_started_at = now_unix_seconds() - game.move_time_limit_seconds as i64 + 30;
     }
 
@@ -6883,16 +6912,20 @@ async fn expire_overdue_turns_retires_a_seat_with_no_request_involved() {
 
     let started = create_two_human_game(app).await;
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&started.game.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&started.game.id)
+            .await
+            .expect("game should exist");
         game.turn_started_at = 0;
     }
 
     let errored = expire_overdue_turns(&state).await;
     assert_eq!(errored, 0);
 
-    let games = state.games.read().await;
-    let game = games.get(&started.game.id).expect("game should exist");
+    let game = state
+        .lock_game(&started.game.id)
+        .await
+        .expect("game should exist");
     assert_eq!(
         game.status,
         api::GameStatus::Finished,
@@ -6986,8 +7019,10 @@ async fn overdue_turn_is_auto_retired_on_next_access() {
     // Rewind the in-memory turn clock rather than sleeping 60 real
     // seconds in a test.
     {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&created.id).expect("game should exist");
+        let mut game = state
+            .lock_game(&created.id)
+            .await
+            .expect("game should exist");
         game.turn_started_at = 0;
     }
 

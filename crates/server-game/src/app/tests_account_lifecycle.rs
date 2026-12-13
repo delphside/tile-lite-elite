@@ -563,10 +563,8 @@ async fn cannot_delete_a_player_who_resigned_while_the_game_continued() {
     // gave up still refers to him.
     assert!(
         state
-            .games
-            .read()
+            .lock_game(&playing.game.id)
             .await
-            .get(&playing.game.id)
             .map(|game| game.status == api::GameStatus::Active)
             .unwrap_or(false),
         "a three-player game should carry on after one seat resigns"
@@ -960,10 +958,12 @@ async fn retention_keeps_rating_history_when_it_sweeps_a_game() {
 /// the loaded session and inside `snapshot_json` rather than in a column, so
 /// this sets it where the sweep reads it and then persists.
 async fn run_the_clock_out(state: &AppState, game_id: &str) {
-    let mut games = state.games.write().await;
-    let game = games.get_mut(game_id).expect("the game should be loaded");
+    let mut game = state
+        .lock_game(game_id)
+        .await
+        .expect("the game should be loaded");
     game.turn_started_at = now_unix_seconds() - game.move_time_limit_seconds as i64 - 60;
-    persistence::save_game(&state.db, game)
+    persistence::save_game(&state.db, &game)
         .await
         .expect("persisting the backdated turn should work");
 }
@@ -979,10 +979,8 @@ async fn a_game_in_play_ends_itself_when_the_clock_runs_out() {
 
     let playing = create_two_human_game(app.clone()).await;
     let bag_before = state
-        .games
-        .read()
+        .lock_game(&playing.game.id)
         .await
-        .get(&playing.game.id)
         .expect("loaded")
         .bag
         .len();
@@ -991,8 +989,10 @@ async fn a_game_in_play_ends_itself_when_the_clock_runs_out() {
     trigger_sweeps(app.clone(), &state, &playing.alice.session_token).await;
 
     {
-        let games = state.games.read().await;
-        let game = games.get(&playing.game.id).expect("still loaded");
+        let game = state
+            .lock_game(&playing.game.id)
+            .await
+            .expect("still loaded");
         assert!(
             game.participants[0].resigned,
             "the seat that ran out of time should be retired"
@@ -1032,8 +1032,10 @@ async fn a_timed_out_seat_leaves_the_others_playing() {
     trigger_sweeps(app.clone(), &state, &playing.alice.session_token).await;
 
     {
-        let games = state.games.read().await;
-        let game = games.get(&playing.game.id).expect("still loaded");
+        let game = state
+            .lock_game(&playing.game.id)
+            .await
+            .expect("still loaded");
         assert!(
             game.participants[0].resigned,
             "the seat on turn should be retired"
@@ -1152,9 +1154,9 @@ async fn force_resign(app: Router, game_id: &str, seat: u8, token: &str) {
 /// way a test can tell the difference.
 async fn status_after_reload(database_url: &str, game_id: &str) -> api::GameStatus {
     let reloaded = create_test_state(database_url).await;
-    let games = reloaded.games.read().await;
-    games
-        .get(game_id)
+    reloaded
+        .lock_game(game_id)
+        .await
         .expect("the game should reload from the database")
         .status
 }

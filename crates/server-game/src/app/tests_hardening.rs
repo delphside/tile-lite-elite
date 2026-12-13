@@ -146,7 +146,7 @@ async fn nobody_may_act_for_an_engine_seat() {
 
 /// A move's values are checked where they arrive. Each of these would reach
 /// the rules engine as a number it cannot index with, and the answer has to
-/// be a refusal, not a crash while the games lock is held.
+/// be a refusal, not a crash while the game's lock is held.
 #[tokio::test]
 async fn a_malformed_move_is_refused_at_the_boundary() {
     let app = build_router_for_test().await;

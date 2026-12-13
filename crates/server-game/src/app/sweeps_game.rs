@@ -33,17 +33,12 @@ pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
     let mut retired = Vec::new();
     let mut errored = 0u64;
 
-    // One game's write lock at a time, not the whole map for the whole
-    // pass — the same pattern `games::start_game` already uses around its
-    // own single `save_game` call. Held across `save_game`'s await either
-    // way (matching that precedent), but no longer accumulates across
-    // every retiring game in one pass: a burst of several overdue turns
-    // no longer blocks every other handler touching `state.games` for the
-    // cumulative time of every save in it, only for one game's at a time.
-    let game_ids: Vec<String> = state.games.read().await.keys().cloned().collect();
-    for game_id in game_ids {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(&game_id) else {
+    // One game's lock at a time, never the map's for the pass. Held across
+    // `save_game`'s await, but it does not accumulate across every retiring
+    // game in one pass: a burst of several overdue turns blocks requests on
+    // each game for that game's save only, and no other game's at all.
+    for handle in state.game_handles().await {
+        let Some(mut game) = lock_handle(handle).await else {
             continue;
         };
         // Unconditional, before anything that could panic — a game that
@@ -54,7 +49,7 @@ pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
         tracing::debug!(game_id = %game.id, "examining for overdue-turn retirement");
         if game.apply_move_timeout() {
             tracing::info!(game_id = %game.id, seat = game.current_seat, "seat auto-retired for exceeding the move time limit");
-            if let Err(error) = persistence::save_game(&state.db, game).await {
+            if let Err(error) = persistence::save_game(&state.db, &game).await {
                 tracing::error!(game_id = %game.id, %error, "failed to persist timeout retirement");
                 errored += 1;
             }
@@ -122,12 +117,10 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
     let mut reminders = Vec::new();
     let mut errored = 0u64;
 
-    // One game's write lock at a time — see the matching comment in
+    // One game's lock at a time — see the matching comment in
     // `expire_overdue_turns`.
-    let game_ids: Vec<String> = state.games.read().await.keys().cloned().collect();
-    for game_id in game_ids {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(&game_id) else {
+    for handle in state.game_handles().await {
+        let Some(mut game) = lock_handle(handle).await else {
             continue;
         };
         // Unconditional, before anything that could panic — see the
@@ -158,7 +151,7 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
         participant.reminder_sent_turn = Some(turn_number);
         let display_name = participant.display_name.clone();
 
-        if let Err(error) = persistence::save_game(&state.db, game).await {
+        if let Err(error) = persistence::save_game(&state.db, &game).await {
             tracing::error!(game_id = %game.id, %error, "failed to persist move-time reminder flag");
             errored += 1;
         }
@@ -225,8 +218,7 @@ pub(crate) fn format_duration_days_hours(total_seconds: u64) -> String {
 /// handlers that already know which game they care about.
 pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
     let mut finished = {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(game_id) else {
+        let Some(mut game) = state.lock_game(game_id).await else {
             return;
         };
         if !game.apply_move_timeout() {
@@ -237,7 +229,7 @@ pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
             seat = game.current_seat,
             "seat auto-retired for exceeding the move time limit"
         );
-        if let Err(error) = persistence::save_game(&state.db, game).await {
+        if let Err(error) = persistence::save_game(&state.db, &game).await {
             tracing::error!(game_id, %error, "failed to persist timeout retirement");
         }
         game.to_dto()

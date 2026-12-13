@@ -443,6 +443,7 @@ pub async fn load_game(pool: &Pool<Sqlite>, id: &str) -> Result<Option<GameSessi
             started_at: persisted.started_at,
             ended_at: persisted.ended_at,
             version: persisted.version,
+            deleted: false,
         }
     }))
 }

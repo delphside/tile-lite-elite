@@ -27,11 +27,10 @@ pub(crate) async fn game_events(
     };
 
     let access = {
-        let games = state.games.read().await;
-        let Some(game) = games.get(&game_id) else {
+        let Some(game) = state.lock_game(&game_id).await else {
             return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
         };
-        resolve_viewer_access(game, player_id.as_deref())
+        resolve_viewer_access(&game, player_id.as_deref())
     };
     if access == ViewerAccess::Rejected {
         // Split as the HTTP routes split it: 401 for no valid credential, 403

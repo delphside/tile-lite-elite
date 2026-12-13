@@ -381,6 +381,12 @@ pub struct GameSession {
     /// surfaced on `GameStateDto.version` so clients can drop stale snapshots.
     /// `#[serde(default)]` on the persisted mirror → `0` for old snapshots.
     pub version: i64,
+    /// Set by the deleter, under the game's lock, just before it removes the
+    /// game from the games map. A handler that cloned the game's `Arc` before
+    /// the removal and locks it afterwards finds this set and answers as for
+    /// a game that does not exist, saving nothing (`AppState::lock_game`).
+    /// Never persisted: a game loaded from its row is not deleted.
+    pub deleted: bool,
 }
 
 impl GameSession {
@@ -427,6 +433,7 @@ impl GameSession {
             started_at: None,
             ended_at: None,
             version: 0,
+            deleted: false,
         }
     }
 
@@ -1874,7 +1881,7 @@ pub fn move_candidate_to_dto(candidate: &MoveCandidate, alphabet: &Alphabet) -> 
 /// A letter from the wire is the caller's, and a caller is not bound to send
 /// what our own client would, so one outside the alphabet is refused rather
 /// than assumed away. (Until it was, it was an `expect`, and a panic here
-/// happened under the games lock.)
+/// happened under the game's lock.)
 fn to_rules_letter(s: &str, alphabet: &Alphabet) -> Result<Letter, Refusal> {
     alphabet.to_letter(s).ok_or_else(|| {
         refusal!(

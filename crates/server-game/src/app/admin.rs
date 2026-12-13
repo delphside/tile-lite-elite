@@ -108,25 +108,29 @@ pub(crate) async fn admin_delete_user(
             .await
             .map_err(ApiProblem::from_sqlx)?;
 
-        let games = state.games.read().await;
-        let attached: Vec<&GameSession> = games
-            .values()
-            .filter(|game| {
-                game.creator_player_id.as_deref() == Some(player_id.as_str())
-                    || game
-                        .participants
-                        .iter()
-                        .any(|seat| seat.player_id.as_deref() == Some(player_id.as_str()))
-            })
-            .collect();
+        // One game's lock at a time: each game is read under its own lock
+        // and released before the next, so the pass never holds two.
+        let mut attached: Vec<(api::GameStatus, api::GameStateDto)> = Vec::new();
         // One row per game, whatever number of ways it refers to the account.
         // A creator who invited somebody is both attached and mentioned, and
         // listing their own game twice would read as two problems.
-        let mentioned: Vec<&GameSession> = mentioned_by
-            .iter()
-            .filter(|game_id| !attached.iter().any(|game| &&game.id == game_id))
-            .filter_map(|game_id| games.get(game_id))
-            .collect();
+        let mut mentioned: Vec<(api::GameStatus, api::GameStateDto)> = Vec::new();
+        for handle in state.game_handles().await {
+            let Some(game) = lock_handle(handle).await else {
+                continue;
+            };
+            let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
+                || game
+                    .participants
+                    .iter()
+                    .any(|seat| seat.player_id.as_deref() == Some(player_id.as_str()));
+            if is_attached {
+                attached.push((game.status, game.to_dto()));
+            } else if mentioned_by.contains(&game.id) {
+                mentioned.push((game.status, game.to_dto()));
+            }
+        }
+        mentioned.sort_by_key(|(_, dto)| mentioned_by.iter().position(|id| id == &dto.id));
 
         // Sent as data rather than written into the message. Whoever reads
         // this is deciding whether to wait or to act, and that decision wants
@@ -140,21 +144,21 @@ pub(crate) async fn admin_delete_user(
             .map_err(ApiProblem::from_sqlx)?;
 
         let mut blocking: Vec<api::AdminGameSummaryDto> = Vec::new();
-        for game in attached.iter().chain(mentioned.iter()) {
+        for (status, game) in attached.into_iter().chain(mentioned) {
             // Each seat's invitation status comes from the invitations table,
             // not the session, so it has to be filled in — without it every
             // empty seat reads "unclaimed", and a seat somebody turned down
             // looks like one nobody was ever asked about.
-            let mut dto = game.to_dto();
-            let invitations = persistence::get_invitations_for_game(&state.db, &game.id)
+            let mut dto = game;
+            let invitations = persistence::get_invitations_for_game(&state.db, &dto.id)
                 .await
                 .map_err(ApiProblem::from_sqlx)?;
             crate::game_state::attach_invitation_status(&mut dto.participants, &invitations);
             blocking.push(api::AdminGameSummaryDto {
-                id: game.id.clone(),
-                status: game.status,
-                created_at: created_at.get(&game.id).copied().unwrap_or(0),
-                last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),
+                created_at: created_at.get(&dto.id).copied().unwrap_or(0),
+                last_activity_at: last_activity.get(&dto.id).copied().unwrap_or(0),
+                id: dto.id,
+                status,
                 participants: dto.participants,
             });
         }
@@ -222,15 +226,15 @@ pub(crate) async fn admin_delete_user(
     // clients actually see the seat become unclaimed, and reports whether
     // anything changed so only affected games are written and announced.
     let mut touched = Vec::new();
-    {
-        let mut games = state.games.write().await;
-        for game in games.values_mut() {
-            if game.release_player(&player_id) {
-                if let Err(error) = persistence::save_game(&state.db, game).await {
-                    tracing::error!(game_id = %game.id, %error, "failed to persist user deletion");
-                }
-                touched.push(game.to_dto());
+    for handle in state.game_handles().await {
+        let Some(mut game) = lock_handle(handle).await else {
+            continue;
+        };
+        if game.release_player(&player_id) {
+            if let Err(error) = persistence::save_game(&state.db, &game).await {
+                tracing::error!(game_id = %game.id, %error, "failed to persist user deletion");
             }
+            touched.push(game.to_dto());
         }
     }
     for dto in touched {
@@ -341,23 +345,26 @@ pub(crate) async fn admin_list_games(
         .older_than_days
         .map(|days| now_unix_seconds() - days * 86_400);
 
-    let games = state.games.read().await;
-    let mut summaries: Vec<AdminGameSummaryDto> = games
-        .values()
-        .filter(|game| {
-            status_filter
-                .as_ref()
-                .is_none_or(|status| &game.status == status)
-        })
-        .filter(|game| {
-            let Some(cutoff) = cutoff else {
-                return true;
-            };
-            created_at
+    // One game's lock at a time, released before the next.
+    let mut summaries: Vec<AdminGameSummaryDto> = Vec::new();
+    for handle in state.game_handles().await {
+        let Some(game) = lock_handle(handle).await else {
+            continue;
+        };
+        if status_filter
+            .as_ref()
+            .is_some_and(|status| &game.status != status)
+        {
+            continue;
+        }
+        if let Some(cutoff) = cutoff
+            && !created_at
                 .get(&game.id)
                 .is_some_and(|created| *created <= cutoff)
-        })
-        .map(|game| AdminGameSummaryDto {
+        {
+            continue;
+        }
+        summaries.push(AdminGameSummaryDto {
             id: game.id.clone(),
             status: game.status,
             created_at: created_at.get(&game.id).copied().unwrap_or(0),
@@ -381,8 +388,8 @@ pub(crate) async fn admin_list_games(
                     resigned: participant.resigned,
                 })
                 .collect(),
-        })
-        .collect();
+        });
+    }
     // Each seat's invitation status lives in its own table, so it has to be
     // filled in per game. Left out while this column showed names only; now
     // that an empty seat says which kind of empty it is, leaving it out made
@@ -402,13 +409,12 @@ pub(crate) async fn admin_delete_game(
     State(state): State<AppState>,
     Path(game_id): Path<String>,
 ) -> Result<StatusCode, ApiProblem> {
-    let deleted = persistence::delete_game(&state.db, &game_id)
+    let deleted = delete_game(&state, &game_id)
         .await
         .map_err(ApiProblem::from_sqlx)?;
     if !deleted {
         return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
     }
-    state.games.write().await.remove(&game_id);
     let _ = state.deleted_games.send(game_id.clone());
     tracing::warn!(game_id, "admin: game deleted");
     Ok(StatusCode::NO_CONTENT)
@@ -424,13 +430,13 @@ pub(crate) async fn admin_force_end_game(
     Path(game_id): Path<String>,
 ) -> Result<Json<api::GameStateDto>, ApiProblem> {
     let mut dto = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
         game.admin_force_finish().map_err(ApiProblem::from)?;
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
         dto

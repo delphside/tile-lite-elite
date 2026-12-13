@@ -33,10 +33,14 @@ pub(crate) async fn list_games(
         .await
         .map_err(ApiProblem::from_sqlx)?;
 
-    let games = state.games.read().await;
     let mut summaries: Vec<api::GameSummaryDto> = Vec::new();
 
-    for game in games.values() {
+    // One game's lock at a time, released before the next.
+    for handle in state.game_handles().await {
+        let Some(game) = lock_handle(handle).await else {
+            continue;
+        };
+        let game = &*game;
         let last_activity_at = last_activity.get(&game.id).copied().unwrap_or(0);
         // The address a seat was invited at is the creator's to see (for the
         // re-send button) and nobody else's — the same rule
@@ -369,7 +373,7 @@ pub(crate) async fn create_game(
         .await
         .map_err(ApiProblem::from_sqlx)?;
     let dto = redact_game_state(dto, &access);
-    state.games.write().await.insert(game.id.clone(), game);
+    state.insert_game(game).await;
     Ok(Json(dto))
 }
 
@@ -382,11 +386,11 @@ pub(crate) async fn get_game(
 
     expire_overdue_turn(&state, &game_id).await;
 
-    let games = state.games.read().await;
-    let game = games
-        .get(&game_id)
+    let game = state
+        .lock_game(&game_id)
+        .await
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-    let access = resolve_viewer_access(game, caller_player_id.as_deref());
+    let access = resolve_viewer_access(&game, caller_player_id.as_deref());
     if access == ViewerAccess::Rejected {
         // 401 only when there is nobody to be. A signed-in caller who is not
         // in this game is *authenticated and not allowed*, which is 403 — see
@@ -399,8 +403,8 @@ pub(crate) async fn get_game(
             Some(_) => ApiProblem::new(Reason::NotInGame, "You are not part of this game"),
         });
     }
-    let mut dto = game_dto_with_invitation_status(&state, game).await?;
-    drop(games);
+    let mut dto = game_dto_with_invitation_status(&state, &game).await?;
+    drop(game);
     stats::attach_current_ratings(&state.db, &mut dto)
         .await
         .map_err(ApiProblem::from_sqlx)?;
@@ -423,12 +427,12 @@ pub(crate) async fn start_game(
     let caller_player_id = require_session(&state, &headers, "Sign in to start a game").await?;
 
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-        if !caller_may_manage_game(game, Some(&caller_player_id)) {
+        if !caller_may_manage_game(&game, Some(&caller_player_id)) {
             return Err(ApiProblem::new(
                 Reason::NotGameCreator,
                 "Only the game's creator can start it",
@@ -469,12 +473,12 @@ pub(crate) async fn start_game(
     let engine_turns = run_engine_turns(&state, &game_id).await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
         // For an all-engine game, `caller_player_id` may belong to nobody
@@ -483,7 +487,7 @@ pub(crate) async fn start_game(
         // that case to `Rejected`, and `redact_game_state` already treats
         // `Rejected` the same as `Creator` (no racks, no chat) rather than
         // panicking, so this is safe to call unconditionally here.
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -566,13 +570,13 @@ pub(crate) async fn submit_action(
     expire_overdue_turn(&state, &game_id).await;
 
     {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
         require_own_seat(
-            game,
+            &game,
             request.seat_number,
             caller_player_id.as_deref(),
             &headers,
@@ -580,7 +584,7 @@ pub(crate) async fn submit_action(
 
         // Converted before anything is applied, so a request the wire accepts
         // but the rules cannot index with is refused here rather than reaching
-        // the engine while the games lock is held.
+        // the engine while the game's lock is held.
         let action_alphabet = game.rules.alphabet.clone();
         match request.action {
             PlayerActionDto::Place { candidate } => {
@@ -613,15 +617,15 @@ pub(crate) async fn submit_action(
     let engine_turns = run_engine_turns(&state, &game_id).await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(game, caller_player_id.as_deref());
+        let access = resolve_viewer_access(&game, caller_player_id.as_deref());
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -667,9 +671,9 @@ pub(crate) async fn post_chat_message(
     let caller_player_id = require_session(&state, &headers, "Sign in to chat").await?;
 
     let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
+        let mut game = state
+            .lock_game(&game_id)
+            .await
             .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
         let display_name = game
@@ -688,10 +692,10 @@ pub(crate) async fn post_chat_message(
             .map_err(ApiProblem::from)?;
 
         let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
+        persistence::save_game(&state.db, &game)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
+        let access = resolve_viewer_access(&game, Some(&caller_player_id));
         (dto, access)
     };
     stats::attach_current_ratings(&state.db, &mut dto)
@@ -723,12 +727,12 @@ pub(crate) async fn remove_game_for_player(
     )
     .await?;
 
-    let mut games = state.games.write().await;
-    let game = games
-        .get_mut(&game_id)
+    let mut game = state
+        .lock_game(&game_id)
+        .await
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
-    if resolve_viewer_access(game, Some(&caller_player_id)) == ViewerAccess::Rejected {
+    if resolve_viewer_access(&game, Some(&caller_player_id)) == ViewerAccess::Rejected {
         return Err(ApiProblem::new(
             Reason::NotInGame,
             "You are not part of this game",
@@ -738,7 +742,7 @@ pub(crate) async fn remove_game_for_player(
     game.remove_for_player(&caller_player_id)
         .map_err(ApiProblem::from)?;
 
-    persistence::save_game(&state.db, game)
+    persistence::save_game(&state.db, &game)
         .await
         .map_err(ApiProblem::from_sqlx)?;
 
@@ -753,16 +757,16 @@ pub(crate) async fn preview_move(
 ) -> Result<Json<api::PreviewMoveResponse>, ApiProblem> {
     let caller_player_id = authenticated_player_id(&state, &headers).await;
     expire_overdue_turn(&state, &game_id).await;
-    let games = state.games.read().await;
-    let game = games
-        .get(&game_id)
+    let game = state
+        .lock_game(&game_id)
+        .await
         .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
 
     // Previewing a seat you don't own would otherwise let a caller probe
     // an opponent's exact rack contents by repeatedly guessing candidate
     // placements and reading back legality/score.
     require_own_seat(
-        game,
+        &game,
         request.seat_number,
         caller_player_id.as_deref(),
         &headers,
@@ -859,18 +863,18 @@ pub(crate) const ENGINE_TURN_BROADCAST_DELAY: Duration = Duration::from_millis(1
 /// computed, even though the request itself won't resolve until the whole
 /// game is done.
 ///
-/// Takes `&AppState`/`game_id` and reacquires `state.games`'s write lock
-/// fresh each turn, rather than taking an already-locked `&mut GameSession`
-/// and holding that one lock for the whole loop — holding it continuously
-/// starved every other request needing this lock (most importantly a
-/// WebSocket connection's own read lock in `game_events`) for the entire
-/// multi-turn duration, silently defeating the "subscribe before
-/// triggering" design above: the socket's `state.games.read()` would block
-/// until the whole game had already finished and every broadcast already
-/// sent to nobody. A turn is single-digit milliseconds against the 120ms
-/// pacing gap below, so releasing the lock between turns (before that sleep
-/// and before the broadcast send, both lock-free) still leaves plenty of
-/// room for a pending reader to get in.
+/// Takes `&AppState`/`game_id` and reacquires the game's lock fresh each
+/// turn, rather than taking an already-locked `&mut GameSession` and holding
+/// that one lock for the whole loop — holding it continuously starved every
+/// other request needing this game (most importantly a WebSocket
+/// connection's own lock in `game_events`) for the entire multi-turn
+/// duration, silently defeating the "subscribe before triggering" design
+/// above: the socket's `state.lock_game` would block until the whole game had
+/// already finished and every broadcast already sent to nobody. A turn is
+/// single-digit milliseconds against the 120ms pacing gap below, so releasing
+/// the lock between turns (before that sleep and before the broadcast send,
+/// both lock-free) still leaves plenty of room for a pending reader to get
+/// in. Other games' requests never wait on it: the lock is the game's own.
 /// What `run_engine_turns` did, so its caller knows whether the current
 /// state has already been announced.
 ///
@@ -893,8 +897,7 @@ pub(crate) async fn run_engine_turns(
     let mut announced = false;
     for _ in 0..MAX_ENGINE_TURNS_PER_TRIGGER {
         let outcome = {
-            let mut games = state.games.write().await;
-            let Some(game) = games.get_mut(game_id) else {
+            let Some(mut game) = state.lock_game(game_id).await else {
                 // Game vanished from under us (e.g. deleted concurrently) —
                 // nothing left to advance.
                 return Ok(EngineTurnsOutcome { announced });
@@ -941,17 +944,14 @@ pub(crate) async fn run_engine_turns(
         // affected — a human's last move is broadcast by `submit_action`,
         // which already attaches deltas.
         //
-        // A brief read lock rather than saving inside the write lock above:
-        // this is one save on the finishing turn, not per turn, and the
-        // loop's whole design is about not holding that lock across awaits.
+        // A second, brief lock rather than saving inside the one above: this
+        // is one save on the finishing turn, not per turn, and the loop's
+        // whole design is about not holding the game's lock for long.
         if finished {
-            {
-                let games = state.games.read().await;
-                if let Some(game) = games.get(game_id) {
-                    persistence::save_game(&state.db, game)
-                        .await
-                        .map_err(ApiProblem::from_sqlx)?;
-                }
+            if let Some(game) = state.lock_game(game_id).await {
+                persistence::save_game(&state.db, &game)
+                    .await
+                    .map_err(ApiProblem::from_sqlx)?;
             }
             stats::attach_rating_deltas(&state.db, &mut dto)
                 .await
