@@ -703,6 +703,42 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
 
 // ---- one path ---------------------------------------------------------------
 
+/// The source of a handler with its test code left out: a `#[cfg(test)] mod`
+/// is cut whole (by its braces), and any other `#[cfg(test)]` item is read, so
+/// a file's code after its first test item is still scanned.
+fn code_without_test_modules(source: &str) -> String {
+    let mut code = String::new();
+    let mut depth = 0usize;
+    let mut in_test_mod = false;
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if !in_test_mod
+            && trimmed == "#[cfg(test)]"
+            && lines.peek().is_some_and(|next| {
+                let next = next.trim_start();
+                next.starts_with("mod ") || next.starts_with("pub mod ")
+            })
+        {
+            in_test_mod = true;
+            depth = 0;
+            continue;
+        }
+        if in_test_mod {
+            depth += line.matches('{').count();
+            depth = depth.saturating_sub(line.matches('}').count());
+            if depth == 0 && line.contains('}') {
+                in_test_mod = false;
+            }
+            continue;
+        }
+        if !trimmed.starts_with("//") {
+            code.extend(line.chars().filter(|c| !c.is_whitespace()));
+        }
+    }
+    code
+}
+
 /// Every route, sweep and job that plays a game goes through the Game service,
 /// so the log has every change and every change is published once. This reads
 /// the handlers' source, which is unusual and deliberate: a second path would
@@ -710,10 +746,12 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
 /// `apply_measured`, called from `game_service` alone; a save is
 /// `save_game_logged`, called from there too; the one place a game is locked
 /// for writing or read without the reload D69 owes is the service's
-/// (`lock_handle`, `read_handle`), and a raw `.read().await` or `.write().await` on anything but the map of games is refused. **The files are every one in `src/app`,
-/// listed when the test runs**, so a new handler is scanned without being added
-/// here; the service's own file and the old transport's, which is the one place
-/// the broadcast is sent from, are the exceptions.
+/// (`lock_handle`, `read_handle`). The game's lock itself is out of reach by
+/// type (`GameHandle`), so this test reads for the calls the type cannot
+/// refuse. **The files are every one in `src/app`, listed when the test
+/// runs**, so a new handler is scanned without being added here; the
+/// service's own file and the old transport's, which is the one place the
+/// broadcast is sent from, are the exceptions.
 #[test]
 fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app");
@@ -728,16 +766,9 @@ fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() 
             continue;
         }
         let source = std::fs::read_to_string(&path).expect("a source file is readable");
-        // Code, with the tests of the file and its comments left out, and
-        // spaces too, so a call split over lines is found.
-        let code: String = source
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .flat_map(|line| line.chars().filter(|c| !c.is_whitespace()))
-            .collect();
+        // Code, with the test modules and the comments left out, and spaces
+        // too, so a call split over lines is found.
+        let code = code_without_test_modules(&source);
         for forbidden in [
             ".apply(",
             ".apply_measured(",
@@ -746,6 +777,7 @@ fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() 
             "save_game_logged(",
             "lock_handle(",
             "read_handle(",
+            "lock_to_delete(",
             ".events.send(",
         ] {
             // The old transport sends the broadcast the service tells it to.
@@ -756,16 +788,6 @@ fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() 
                 !code.contains(forbidden),
                 "{name} calls `{forbidden}`: a change to a game goes through `game_service::submit`, and a read through `read_saved_game`"
             );
-        }
-        // A raw lock on a game handle: the only locks taken on anything but the
-        // map of games (`games`) are the service's own.
-        for lock in [".read().await", ".write().await"] {
-            for (at, _) in code.match_indices(lock) {
-                assert!(
-                    code[..at].ends_with("games"),
-                    "{name} takes `{lock}` on something other than the map of games: a game is read through `read_saved_game` or `game_service::read_saved`"
-                );
-            }
         }
         scanned += 1;
     }

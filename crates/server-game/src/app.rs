@@ -115,9 +115,7 @@ pub use self::bot_list::{BOTS_SETTING, BotList, BotListError, ListedBot};
 pub use self::scheduler_jobs::spawn_scheduler;
 pub use self::support_mail::SupportMailConfig;
 
-/// One game, behind its own lock, shared by every task working on it. Many
-/// tasks may read it at once; a task that changes it has the game alone.
-pub type GameHandle = Arc<RwLock<GameSession>>;
+pub use self::game_service::GameHandle;
 
 /// A game's lock, held for writing: the one guard that may change the game.
 /// It owns its `Arc`, so it can outlive the map lookup that found it.
@@ -281,7 +279,7 @@ impl AppState {
         let mut games = HashMap::new();
         for id in persistence::list_game_ids(&db).await? {
             if let Some(game) = persistence::load_game(&db, &id).await? {
-                games.insert(id, Arc::new(RwLock::new(game)));
+                games.insert(id, GameHandle::new(game));
             }
         }
 
@@ -375,7 +373,7 @@ impl AppState {
     pub(crate) async fn insert_game(&self, game: GameSession) -> GameHandle {
         let id = game.id.clone();
         events::open_feed(&self.feeds, &id);
-        let handle = Arc::new(RwLock::new(game));
+        let handle = GameHandle::new(game);
         self.games.write().await.insert(id, handle.clone());
         handle
     }
@@ -399,22 +397,6 @@ impl AppState {
         self.support_mail = config.map(|config| Arc::new(support_mail::SupportMail::new(config)));
         self
     }
-}
-
-/// Locks a game found earlier for writing. `None` where the game was deleted
-/// meanwhile: the deleter holds the game's write lock while it sets `deleted`,
-/// so a task that waited for the lock finds the flag, and answers as for a
-/// game that does not exist.
-pub(crate) async fn lock_handle(handle: GameHandle) -> Option<GameGuard> {
-    let guard = handle.write_owned().await;
-    (!guard.deleted).then_some(guard)
-}
-
-/// `lock_handle` for reading, with the same check of `deleted`: a reader of a
-/// deleted game answers as for one that does not exist.
-pub(crate) async fn read_handle(handle: GameHandle) -> Option<GameReadGuard> {
-    let guard = handle.read_owned().await;
-    (!guard.deleted).then_some(guard)
 }
 
 /// The deleter's last step, with the game's lock held: marks the game
@@ -456,7 +438,7 @@ pub(crate) async fn delete_game_unless(
     refuse_in_play: bool,
 ) -> Result<Deletion, sqlx::Error> {
     let mut guard = match state.game_handle(game_id).await {
-        Some(handle) => Some(handle.write_owned().await),
+        Some(handle) => Some(game_service::lock_to_delete(handle).await),
         None => None,
     };
     // A game a failed save left unsaved is reloaded before its status is read,

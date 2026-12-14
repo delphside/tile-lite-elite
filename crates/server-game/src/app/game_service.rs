@@ -25,6 +25,10 @@
 //! reload succeeds. Nothing is retried after the caller has been answered.
 
 use super::*;
+
+mod handle;
+
+pub use self::handle::GameHandle;
 use crate::game_state::{Applied, GameEvent, Viewer};
 use crate::persistence::GameLogRow;
 
@@ -435,6 +439,28 @@ async fn save_once(
         return Err(error);
     }
     persistence::save_game_logged(&state.db, game, row).await
+}
+
+/// Locks a game found earlier for writing. `None` where the game was deleted
+/// meanwhile: the deleter holds the game's write lock while it sets `deleted`,
+/// so a task that waited for the lock finds the flag, and answers as for a
+/// game that does not exist.
+pub(crate) async fn lock_handle(handle: GameHandle) -> Option<GameGuard> {
+    let guard = handle.write().await;
+    (!guard.deleted).then_some(guard)
+}
+
+/// `lock_handle` for reading, with the same check of `deleted`: a reader of a
+/// deleted game answers as for one that does not exist.
+pub(crate) async fn read_handle(handle: GameHandle) -> Option<GameReadGuard> {
+    let guard = handle.read().await;
+    (!guard.deleted).then_some(guard)
+}
+
+/// The deleter's lock: the game's write lock whether or not it was deleted
+/// meanwhile, since `delete_game_unless` answers for a game already gone.
+pub(crate) async fn lock_to_delete(handle: GameHandle) -> GameGuard {
+    handle.write().await
 }
 
 /// A game's read lock, for a reader that must not see a change that did not

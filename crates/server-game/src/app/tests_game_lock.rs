@@ -251,7 +251,7 @@ async fn the_deleter_takes_the_games_lock_and_sets_deleted_before_it_removes_the
         .unwrap();
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     assert!(
-        tokio::time::timeout(FINISHES, handle.read())
+        tokio::time::timeout(FINISHES, handle.raw().read())
             .await
             .expect("a deleted game's lock is free")
             .deleted,
