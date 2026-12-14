@@ -94,7 +94,7 @@ pub(super) fn kinds(log: &[LoggedEvent]) -> Vec<&str> {
 /// reloads a game that is unsaved. For a test that asks whether memory is
 /// ahead of the database.
 pub(super) async fn in_memory(state: &AppState, game_id: &str) -> GameReadGuard {
-    read_handle(state.game_handle(game_id).await.expect("the game exists"))
+    game_service::read_handle_for_test(state.game_handle(game_id).await.expect("the game exists"))
         .await
         .expect("the game is not deleted")
 }
@@ -704,11 +704,14 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
 // ---- one path ---------------------------------------------------------------
 
 /// The source of a handler with its test code left out: a `#[cfg(test)] mod`
-/// is cut whole (by its braces), and any other `#[cfg(test)]` item is read, so
-/// a file's code after its first test item is still scanned.
+/// is cut whole (by its braces, not those inside a string or character
+/// literal), an out-of-line `#[cfg(test)] mod x;` is its two lines, and any
+/// other `#[cfg(test)]` item is read, so a file's code after its first test
+/// item is still scanned. Comments and spaces are left out.
 fn code_without_test_modules(source: &str) -> String {
     let mut code = String::new();
     let mut depth = 0usize;
+    let mut opened = false;
     let mut in_test_mod = false;
     let mut lines = source.lines().peekable();
     while let Some(line) = lines.next() {
@@ -720,14 +723,24 @@ fn code_without_test_modules(source: &str) -> String {
                 next.starts_with("mod ") || next.starts_with("pub mod ")
             })
         {
-            in_test_mod = true;
-            depth = 0;
+            if lines
+                .peek()
+                .is_some_and(|next| next.trim_end().ends_with(';'))
+            {
+                lines.next();
+            } else {
+                in_test_mod = true;
+                depth = 0;
+                opened = false;
+            }
             continue;
         }
         if in_test_mod {
-            depth += line.matches('{').count();
-            depth = depth.saturating_sub(line.matches('}').count());
-            if depth == 0 && line.contains('}') {
+            let (open, close) = braces_in_code(line);
+            depth += open;
+            opened |= open > 0;
+            depth = depth.saturating_sub(close);
+            if opened && depth == 0 {
                 in_test_mod = false;
             }
             continue;
@@ -739,15 +752,77 @@ fn code_without_test_modules(source: &str) -> String {
     code
 }
 
+/// The braces of a line that are code: not inside a string or character
+/// literal, nor after `//`.
+fn braces_in_code(line: &str) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let (mut open, mut close) = (0, 0);
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '/' if chars.get(i + 1) == Some(&'/') => break,
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    i += if chars[i] == '\\' { 2 } else { 1 };
+                }
+            }
+            '\'' => {
+                // A character literal is `'x'` or `'\..'`; anything else is a lifetime.
+                if chars.get(i + 1) == Some(&'\\') {
+                    i += 2;
+                    while i < chars.len() && chars[i] != '\'' {
+                        i += 1;
+                    }
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    i += 2;
+                }
+            }
+            '{' => open += 1,
+            '}' => close += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (open, close)
+}
+
+#[test]
+fn the_scan_cuts_a_test_module_and_reads_the_code_after_it() {
+    let source = r#"
+fn before() { keep_before(); }
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+fn test_only_item() { keep_item(); }
+#[cfg(test)]
+mod tests {
+    // a comment with a { brace
+    fn t() { let s = "{"; let c = '{'; let q = '\''; cut_me(); }
+}
+fn after() { keep_after(); }
+"#;
+    let code = code_without_test_modules(source);
+    assert!(code.contains("keep_before()"));
+    assert!(code.contains("keep_item()"), "a test-only item is read");
+    assert!(
+        code.contains("keep_after()"),
+        "the code after the module is read"
+    );
+    assert!(!code.contains("cut_me"), "the test module is cut");
+    assert!(!code.contains("modtests"), "the out-of-line module is cut");
+}
+
 /// Every route, sweep and job that plays a game goes through the Game service,
 /// so the log has every change and every change is published once. This reads
 /// the handlers' source, which is unusual and deliberate: a second path would
 /// work, and be missing from the log. The one writer of the game is
 /// `apply_measured`, called from `game_service` alone; a save is
 /// `save_game_logged`, called from there too; the one place a game is locked
-/// for writing or read without the reload D69 owes is the service's
-/// (`lock_handle`, `read_handle`). The game's lock itself is out of reach by
-/// type (`GameHandle`), so this test reads for the calls the type cannot
+/// for writing or read without the reload D69 owes is the service's. The
+/// game's lock is out of reach by type (the service's `lock_handle`,
+/// `read_handle` and `lock_to_delete` are private to it, and `GameHandle`
+/// keeps the lock itself), so this test reads for the calls the type cannot
 /// refuse. **The files are every one in `src/app`, listed when the test
 /// runs**, so a new handler is scanned without being added here; the
 /// service's own file and the old transport's, which is the one place the
@@ -775,9 +850,6 @@ fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() 
             ".apply_engine_outcome(",
             "save_game(",
             "save_game_logged(",
-            "lock_handle(",
-            "read_handle(",
-            "lock_to_delete(",
             ".events.send(",
         ] {
             // The old transport sends the broadcast the service tells it to.

@@ -445,22 +445,84 @@ async fn save_once(
 /// meanwhile: the deleter holds the game's write lock while it sets `deleted`,
 /// so a task that waited for the lock finds the flag, and answers as for a
 /// game that does not exist.
-pub(crate) async fn lock_handle(handle: GameHandle) -> Option<GameGuard> {
+async fn lock_handle(handle: GameHandle) -> Option<GameGuard> {
     let guard = handle.write().await;
     (!guard.deleted).then_some(guard)
 }
 
 /// `lock_handle` for reading, with the same check of `deleted`: a reader of a
 /// deleted game answers as for one that does not exist.
-pub(crate) async fn read_handle(handle: GameHandle) -> Option<GameReadGuard> {
+async fn read_handle(handle: GameHandle) -> Option<GameReadGuard> {
     let guard = handle.read().await;
     (!guard.deleted).then_some(guard)
 }
 
+/// A game's write lock for a test, which asks about the game's state and has
+/// no use for the service's other paths. Not compiled outside tests.
+#[cfg(test)]
+pub(crate) async fn lock_handle_for_test(handle: GameHandle) -> Option<GameGuard> {
+    lock_handle(handle).await
+}
+
+/// [`lock_handle_for_test`] for reading.
+#[cfg(test)]
+pub(crate) async fn read_handle_for_test(handle: GameHandle) -> Option<GameReadGuard> {
+    read_handle(handle).await
+}
+
 /// The deleter's lock: the game's write lock whether or not it was deleted
-/// meanwhile, since `delete_game_unless` answers for a game already gone.
-pub(crate) async fn lock_to_delete(handle: GameHandle) -> GameGuard {
+/// meanwhile, since [`delete_game_unless`] answers for a game already gone.
+async fn lock_to_delete(handle: GameHandle) -> GameGuard {
     handle.write().await
+}
+
+/// [`delete_game`], which refuses a game in play where `refuse_in_play`: the
+/// status is read under the game's write lock, so a game cannot start between
+/// the check and the deletion.
+pub(crate) async fn delete_game_unless(
+    state: &AppState,
+    game_id: &str,
+    refuse_in_play: bool,
+) -> Result<Deletion, sqlx::Error> {
+    let mut guard = match state.game_handle(game_id).await {
+        Some(handle) => Some(lock_to_delete(handle).await),
+        None => None,
+    };
+    // A game a failed save left unsaved is reloaded before its status is read,
+    // as `submit` does: the status in memory is ahead of the database.
+    let mut skip_in_play_check = false;
+    if let Some(game) = guard.as_mut()
+        && !game.deleted
+        && game.is_unsaved()
+    {
+        match reload(state, game).await {
+            Ok(()) => {}
+            // No stored row: there is no status to read, so the in-play check is
+            // skipped and the deletion below answers "no such game".
+            Err(sqlx::Error::RowNotFound) => skip_in_play_check = true,
+            Err(error) => return Err(error),
+        }
+    }
+    if refuse_in_play
+        && !skip_in_play_check
+        && guard
+            .as_ref()
+            .is_some_and(|game| !game.deleted && game.status == api::GameStatus::Active)
+    {
+        return Ok(Deletion::InPlay);
+    }
+    let deleted = persistence::delete_game(&state.db, game_id).await?;
+    if deleted && let Some(guard) = guard.as_mut() {
+        retire_game(state, guard).await;
+    }
+    if deleted {
+        events::close_feed(&state.feeds, game_id);
+    }
+    Ok(if deleted {
+        Deletion::Deleted
+    } else {
+        Deletion::NoSuchGame
+    })
 }
 
 /// A game's read lock, for a reader that must not see a change that did not

@@ -327,7 +327,8 @@ impl AppState {
 
     /// The game's handle, found under the map's lock and returned with the
     /// lock released. The game is not locked, and may be deleted before it
-    /// is: take it through `lock_handle`.
+    /// is: take it through `read_saved_game`, or the service's `read_saved`
+    /// or `submit`.
     pub(crate) async fn game_handle(&self, game_id: &str) -> Option<GameHandle> {
         self.games.read().await.get(game_id).cloned()
     }
@@ -341,7 +342,7 @@ impl AppState {
     /// in the map, or deleted while this task waited for its lock.
     #[cfg(test)]
     pub(crate) async fn lock_game(&self, game_id: &str) -> Option<GameGuard> {
-        lock_handle(self.game_handle(game_id).await?).await
+        game_service::lock_handle_for_test(self.game_handle(game_id).await?).await
     }
 
     /// Locks the game for reading, as it is stored: `Ok(None)` where there is
@@ -401,7 +402,8 @@ impl AppState {
 
 /// The deleter's last step, with the game's lock held: marks the game
 /// `deleted` and removes it from the map. Any task already holding its handle
-/// finds the flag when it gets the lock (`lock_handle`) and saves nothing.
+/// finds the flag when it gets the lock (the service's `lock_handle`) and
+/// saves nothing.
 pub(crate) async fn retire_game(state: &AppState, game: &mut GameGuard) {
     game.deleted = true;
     state.games.write().await.remove(&game.id);
@@ -418,6 +420,8 @@ pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool,
     Ok(delete_game_unless(state, game_id, false).await? == Deletion::Deleted)
 }
 
+pub(crate) use game_service::delete_game_unless;
+
 /// What deleting a game came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Deletion {
@@ -427,55 +431,6 @@ pub(crate) enum Deletion {
     /// The game is `Active` and the caller refuses to delete one in play
     /// (ADM-2): nothing was changed.
     InPlay,
-}
-
-/// [`delete_game`], which refuses a game in play where `refuse_in_play`: the
-/// status is read under the game's write lock, so a game cannot start between
-/// the check and the deletion.
-pub(crate) async fn delete_game_unless(
-    state: &AppState,
-    game_id: &str,
-    refuse_in_play: bool,
-) -> Result<Deletion, sqlx::Error> {
-    let mut guard = match state.game_handle(game_id).await {
-        Some(handle) => Some(game_service::lock_to_delete(handle).await),
-        None => None,
-    };
-    // A game a failed save left unsaved is reloaded before its status is read,
-    // as `run` does: the status in memory is ahead of the database.
-    let mut skip_in_play_check = false;
-    if let Some(game) = guard.as_mut()
-        && !game.deleted
-        && game.is_unsaved()
-    {
-        match game_service::reload(state, game).await {
-            Ok(()) => {}
-            // No stored row: there is no status to read, so the in-play check is
-            // skipped and the deletion below answers "no such game".
-            Err(sqlx::Error::RowNotFound) => skip_in_play_check = true,
-            Err(error) => return Err(error),
-        }
-    }
-    if refuse_in_play
-        && !skip_in_play_check
-        && guard
-            .as_ref()
-            .is_some_and(|game| !game.deleted && game.status == api::GameStatus::Active)
-    {
-        return Ok(Deletion::InPlay);
-    }
-    let deleted = persistence::delete_game(&state.db, game_id).await?;
-    if deleted && let Some(guard) = guard.as_mut() {
-        retire_game(state, guard).await;
-    }
-    if deleted {
-        events::close_feed(&state.feeds, game_id);
-    }
-    Ok(if deleted {
-        Deletion::Deleted
-    } else {
-        Deletion::NoSuchGame
-    })
 }
 
 pub fn build_router(state: AppState) -> Router {

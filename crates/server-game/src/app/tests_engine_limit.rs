@@ -301,7 +301,7 @@ async fn a_game_queued_for_a_permit_blocks_no_reader_listing_or_sweep() {
         );
         let mut seen = 0;
         for handle in state.game_handles().await {
-            if read_handle(handle).await.is_some() {
+            if game_service::read_handle_for_test(handle).await.is_some() {
                 seen += 1;
             }
         }

@@ -4,8 +4,11 @@
 //! it are visible to [`super`] (the Game service) alone, so the compiler
 //! refuses any other way into a game: a route, a sweep, the bot runner or a
 //! job holds a handle and passes it to the service (`submit*`, `read_saved`).
-//! That is how docs/4.2.4's rule, that a reader never sees an unsaved change,
-//! holds by construction.
+//! The service's own lock functions (`lock_handle`, `read_handle` and
+//! `lock_to_delete`) are private to it, as the handle's methods are, so no code
+//! outside the service can take a game's lock by any route. That is how
+//! docs/4.2.4's rule, that a reader never sees an unsaved change, holds by
+//! construction.
 
 use std::sync::Arc;
 
