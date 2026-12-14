@@ -49,15 +49,8 @@
   after that only the release build moves it
   ([4.3.7 §4.2](docs/4.3.7-how-testing-and-release-work.md#42-decide-whether-the-app-version-moves)).
 - **When `turpin release` asks about an issue in the milestone that no commit
-  names, and the issue is not a project, the owner decides** the question
-  (`Confirm that #N is in this build [y/N]`;
-  [4.3.3 §1.6](docs/4.3.3-testing-ci-and-release.md#16-ship-it)):
-  - fold it into a work package;
-  - move it out of the milestone;
-  - ship it in the milestone.
-
-  `--confirm N` answers ahead, and `--set-aside milestone REASON` carries the
-  milestone as it stands.
+  names, and the issue is not a project, the owner decides**: his three
+  choices are in [4.3.3 §1.6](docs/4.3.3-testing-ci-and-release.md#16-ship-it).
 - The artefacts that reach the image include the `Caddyfile`,
   `docker-compose.yml`, `Dockerfile`, the hooks in `turpin/hooks/` and the
   sources of the host files;
@@ -65,19 +58,12 @@
   lists them all.
 - Rehearsal is closed: `scripts/deliver/rehearsal-access.sh` grants access by
   QR code.
-- The next structural release takes the major slot: `1.0.0`.
-- The scripted production checks, which Claude runs as reads, are:
-  - `scripts/deliver/verify.sh`
-  - `scripts/operate/check-hosts.sh` (the programme's `board-hosts.py`, which
-    the `host-currency` activity also runs)
-  - `turpin status ENV`
-  - the `/health` reads
-
-  The `benchmark-run` activity's production step
-  ([4.3.11](docs/4.3.11-benchmark-run.md)) is Claude's too, as the run
-  removes everything it puts on the host.
-
-  `scripts/deliver/seed-rehearsal.sh` falls under the programme's rule on
+- The next structural release takes the major slot: `1.0.0`
+  ([4.3.7 §4.2](docs/4.3.7-how-testing-and-release-work.md#42-decide-whether-the-app-version-moves)).
+- The scripted production checks are Claude's to run, as reads:
+  [4.3.3 §1.7](docs/4.3.3-testing-ci-and-release.md#17-verify-what-is-live)
+  lists them.
+- `scripts/deliver/seed-rehearsal.sh` falls under the programme's rule on
   copying production's data, as rehearsal is closed.
 
 ## Where the detail is
