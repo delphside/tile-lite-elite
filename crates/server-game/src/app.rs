@@ -82,6 +82,8 @@ mod tests_game_service;
 #[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
+mod tests_lifecycle;
+#[cfg(test)]
 mod tests_messages;
 #[cfg(test)]
 mod tests_metrics;

@@ -645,8 +645,10 @@ impl GameSession {
                     if seat != self.current_seat {
                         return Err(ApplyError::NotYourTurn { seat });
                     }
+                    // TIME-3: a seat that *exceeds* the limit, so one at
+                    // exactly the limit is still within it.
                     if now.saturating_sub(self.turn_started_at)
-                        < self.move_time_limit_seconds as i64
+                        <= self.move_time_limit_seconds as i64
                     {
                         return Err(ApplyError::NotOverdue);
                     }
@@ -1204,7 +1206,7 @@ mod tests {
     #[test]
     fn a_time_out_retires_the_seat_on_turn_and_hands_the_turn_on() {
         let mut game = started(3);
-        game.turn_started_at = NOW - 3600;
+        game.turn_started_at = NOW - 3601;
         let (version, turn) = (game.version(), game.turn());
         let applied = game
             .apply(GameCommand::System(SystemMessage::TimeOut { seat: 0 }), NOW)
@@ -1227,7 +1229,7 @@ mod tests {
         };
         game.turn_started_at = NOW - 3599;
         assert_eq!(time_out(&mut game, 0), ApplyError::NotOverdue);
-        game.turn_started_at = NOW - 3600;
+        game.turn_started_at = NOW - 3601;
         assert_eq!(time_out(&mut game, 1), ApplyError::NotYourTurn { seat: 1 });
     }
 
@@ -1460,7 +1462,7 @@ mod tests {
         let spare_tiles = vec![Tile::Letter(Letter::from('A'))];
 
         let mut overdue = started(3);
-        overdue.turn_started_at = NOW - 3600;
+        overdue.turn_started_at = NOW - 3601;
 
         // (the arm, its game, the command, the move of `version`)
         let rows: Vec<(&str, GameSession, GameCommand, i64)> = vec![
@@ -1888,6 +1890,447 @@ mod tests {
             assert!(result.is_err(), "{name} should be refused");
             assert_eq!(picture(&game), before, "{name}: a refusal changes nothing");
         }
+    }
+
+    /// 71-03's *Which changes move which counter*: `turn` moves for a word, a
+    /// pass and an exchange that leave the game going, and for no other change
+    /// of a game that has not come on turn by another seat's leaving. The
+    /// departure of the seat on turn, and the start, which deals the first turn,
+    /// are asked of the design authority (the sweep record, box 39).
+    #[test]
+    fn turn_moves_on_a_place_a_pass_and_an_exchange_and_on_no_other_change() {
+        let rack = rack_of(&['A', 'T']);
+        let mut played = started(2);
+        played.seats[0].set_rack(rack);
+        played.bag = vec![Tile::Letter(Letter::from('X')); 20];
+        let candidate = opening(&played, &rack);
+        let mut exchange = started(2);
+        exchange.seats[0].set_rack(rack_of(&['A', 'B', 'C', 'D', 'E', 'F', 'G']));
+        let hidden = finished();
+        let hidden_seat = hidden.seats()[1].id;
+
+        // (the change, its game, the command, the move of `turn`)
+        let rows: Vec<(&str, GameSession, GameCommand, i64)> = vec![
+            (
+                "a word placed",
+                played,
+                by("alice", GameMessage::Place { seat: 0, candidate }),
+                1,
+            ),
+            (
+                "a pass",
+                started(3),
+                by("alice", GameMessage::Pass { seat: 0 }),
+                1,
+            ),
+            (
+                "an exchange",
+                exchange,
+                by(
+                    "alice",
+                    GameMessage::Exchange {
+                        seat: 0,
+                        tiles: vec![Tile::Letter(Letter::from('A'))],
+                    },
+                ),
+                1,
+            ),
+            (
+                "a chat message",
+                started(2),
+                by("bob", GameMessage::ChatPosted { body: "hi".into() }),
+                0,
+            ),
+            (
+                "a resignation off turn",
+                started(3),
+                by("carol", GameMessage::Resign { seat: 2 }),
+                0,
+            ),
+            (
+                "a force-resign off turn",
+                started(3),
+                by("alice", GameMessage::ForceResign { seat: 2 }),
+                0,
+            ),
+            ("an abort", waiting(2), by("alice", GameMessage::Abort), 0),
+            (
+                "an admin force-end",
+                started(2),
+                GameCommand::System(SystemMessage::AdminForceEnd),
+                0,
+            ),
+            (
+                "a reminder",
+                started(2),
+                GameCommand::System(SystemMessage::ReminderSent { seat: 0 }),
+                0,
+            ),
+            (
+                "a hide",
+                hidden,
+                by(
+                    "bob",
+                    GameMessage::Hide {
+                        seat: Some(hidden_seat),
+                    },
+                ),
+                0,
+            ),
+            (
+                "a keep before the start",
+                waiting(2),
+                by("alice", GameMessage::KeepRequested),
+                0,
+            ),
+            (
+                "a seat added",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatAdded {
+                        seat: game_wire::NewSeat::Open,
+                    },
+                )
+                .resolving(lookup_of("Open seat", None)),
+                0,
+            ),
+            (
+                "a seat withdrawn",
+                waiting_with_a_third("open"),
+                by("alice", GameMessage::SeatWithdrawn { seat: SeatId(2) }),
+                0,
+            ),
+            (
+                "seats swapped",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatsSwapped {
+                        a: SeatId(0),
+                        b: SeatId(1),
+                    },
+                ),
+                0,
+            ),
+            (
+                "an invitation accepted",
+                waiting_with_a_third("open"),
+                by("carol", GameMessage::InvitationAccepted { seat: SeatId(2) })
+                    .resolving(lookup_of("Carol", None)),
+                0,
+            ),
+            (
+                "an invitation declined",
+                waiting_with_a_third("name"),
+                by("carol", GameMessage::InvitationDeclined { seat: SeatId(2) }),
+                0,
+            ),
+            (
+                "an invitation passed",
+                waiting_with_a_third("email"),
+                GameCommand::System(SystemMessage::InvitationPassed {
+                    seat: SeatId(2),
+                    to: PlayerId("carol".into()),
+                }),
+                0,
+            ),
+            (
+                "a deleted account's seats released",
+                waiting(2),
+                GameCommand::System(SystemMessage::AccountDeleted {
+                    player: PlayerId("bob".into()),
+                }),
+                0,
+            ),
+        ];
+        for (name, mut game, command, moves) in rows {
+            let before = game.turn();
+            game.apply(command, NOW)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(game.turn(), before + moves, "{name}");
+        }
+    }
+
+    /// GAME-2: a seat leaving, by resigning, being force-resigned or timing
+    /// out, finishes the game as `Played` when one seat is left `Playing` and
+    /// lets it go on while two are; going out and the scoreless limit finish it
+    /// as `Played` too.
+    #[test]
+    fn a_departure_finishes_the_game_as_played_only_when_one_seat_is_left_playing() {
+        type Leave = (&'static str, fn(&mut GameSession, u8) -> Applied);
+        let leave: [Leave; 3] = [
+            ("a resignation", |game, seat| {
+                game.apply(
+                    GameCommand::sent_by(
+                        PlayerId(["alice", "bob", "carol", "dave"][seat as usize].into()),
+                        GameMessage::Resign { seat },
+                    ),
+                    NOW,
+                )
+                .unwrap()
+            }),
+            ("a force-resign", |game, seat| {
+                send_as_creator(game, GameMessage::ForceResign { seat })
+            }),
+            ("a timeout", |game, seat| {
+                // The seat on turn is the one that times out: make it the one.
+                game.current_seat = seat;
+                game.turn_started_at = NOW - 3601;
+                game.apply(GameCommand::System(SystemMessage::TimeOut { seat }), NOW)
+                    .unwrap()
+            }),
+        ];
+        fn send_as_creator(game: &mut GameSession, message: GameMessage) -> Applied {
+            game.apply(GameCommand::sent_by(PlayerId("alice".into()), message), NOW)
+                .unwrap()
+        }
+        let four = || {
+            let mut game = GameSession::new(
+                "four".to_string(),
+                ["alice", "bob", "carol", "dave"]
+                    .iter()
+                    .enumerate()
+                    .map(|(number, player)| seat(number as u8, player))
+                    .collect(),
+                Some("alice".to_string()),
+                7,
+                VariantRules::official(),
+                3600,
+            );
+            send(&mut game, GameMessage::Start).unwrap();
+            game
+        };
+        for (name, leaves) in leave {
+            // Two of two: one seat is left, and the game is played out.
+            let mut game = started(2);
+            let applied = leaves(&mut game, 1);
+            assert_eq!(applied.finished, Some(Finish::Played), "{name}, of two");
+            assert_eq!(game.status, GameStatus::Finished, "{name}, of two");
+            assert_eq!(game.winner_seat, Some(0), "{name}, of two");
+
+            // One of three leaves two: the game goes on.
+            let mut game = started(3);
+            let applied = leaves(&mut game, 2);
+            assert_eq!(applied.finished, None, "{name}, of three");
+            assert_eq!(game.status, GameStatus::Active, "{name}, of three");
+            // And the next of them leaves one: it finishes as played.
+            let applied = leaves(&mut game, 1);
+            assert_eq!(applied.finished, Some(Finish::Played), "{name}, then");
+            assert_eq!(game.status, GameStatus::Finished, "{name}, then");
+
+            // Two of four leave two: still going.
+            let mut game = four();
+            leaves(&mut game, 3);
+            let applied = leaves(&mut game, 2);
+            assert_eq!(applied.finished, None, "{name}, two of four");
+            assert_eq!(game.status, GameStatus::Active, "{name}, two of four");
+        }
+
+        // Going out, with the bag empty, finishes it as played.
+        let mut game = started(2);
+        let out = rack_of(&['A', 'T']);
+        game.seats[0].set_rack(out);
+        game.bag.clear();
+        let candidate = opening(&game, &out);
+        let applied = send(&mut game, GameMessage::Place { seat: 0, candidate }).unwrap();
+        assert_eq!(applied.finished, Some(Finish::Played), "going out");
+        assert_eq!(game.status, GameStatus::Finished);
+    }
+
+    /// GAME-7 and TIME-3: a seat exceeding its time limit is retired, a seat
+    /// within it and one at exactly the limit are not (*exceeds*), and a
+    /// timeout, a resignation and a force-resign each return the seat's tiles
+    /// to the bag.
+    #[test]
+    fn a_seat_is_timed_out_only_when_it_exceeds_the_limit_and_every_departure_returns_its_tiles() {
+        let time_out = |game: &mut GameSession| {
+            game.apply(GameCommand::System(SystemMessage::TimeOut { seat: 0 }), NOW)
+        };
+        for (elapsed, times_out) in [(3599, false), (3600, false), (3601, true)] {
+            let mut game = started(3);
+            game.turn_started_at = NOW - elapsed;
+            let before = picture(&game);
+            match (time_out(&mut game), times_out) {
+                (Ok(_), true) => assert!(game.seats()[0].has_left(), "{elapsed}"),
+                (Err(error), false) => {
+                    assert_eq!(error, ApplyError::NotOverdue, "{elapsed} s of 3600");
+                    assert_eq!(picture(&game), before, "{elapsed} s of 3600");
+                }
+                (result, _) => panic!("{elapsed} s of 3600: {result:?}"),
+            }
+        }
+
+        // Each way out returns the whole rack, and the seat then holds none.
+        let departures: [(&str, GameCommand, u8); 3] = [
+            (
+                "a resignation",
+                by("carol", GameMessage::Resign { seat: 2 }),
+                2,
+            ),
+            (
+                "a force-resign",
+                by("alice", GameMessage::ForceResign { seat: 2 }),
+                2,
+            ),
+            (
+                "a timeout",
+                GameCommand::System(SystemMessage::TimeOut { seat: 0 }),
+                0,
+            ),
+        ];
+        for (name, command, seat) in departures {
+            let mut game = started(3);
+            game.turn_started_at = NOW - 3601;
+            let held = game.seats()[seat as usize].rack().count() as usize;
+            assert!(held > 0, "{name}: the seat was dealt tiles");
+            let bag = game.bag().len();
+            game.apply(command, NOW).unwrap();
+            assert_eq!(game.seats()[seat as usize].rack().count(), 0, "{name}");
+            assert_eq!(game.bag().len(), bag + held, "{name}");
+        }
+    }
+
+    /// GAME-1: an abort from `Waiting` freezes the `Invited` and `Claimed`
+    /// seats as they stand, and one from `Active` the `Playing` and `Departed`
+    /// ones; afterwards every play and seat message is refused and a chat is
+    /// still accepted; an abort of a `Finished` or an `Aborted` game is refused.
+    #[test]
+    fn an_abort_freezes_the_seats_and_afterwards_only_a_chat_is_accepted() {
+        let rack = rack_of(&['A', 'T']);
+        let every_play_and_seat_message = || -> Vec<(&'static str, GameCommand)> {
+            let mut scratch = started(2);
+            scratch.seats[0].set_rack(rack);
+            let candidate = opening(&scratch, &rack);
+            vec![
+                (
+                    "Place",
+                    by("alice", GameMessage::Place { seat: 0, candidate }),
+                ),
+                ("Pass", by("alice", GameMessage::Pass { seat: 0 })),
+                (
+                    "Exchange",
+                    by(
+                        "alice",
+                        GameMessage::Exchange {
+                            seat: 0,
+                            tiles: vec![Tile::Letter(Letter::from('A'))],
+                        },
+                    ),
+                ),
+                ("Resign", by("bob", GameMessage::Resign { seat: 1 })),
+                (
+                    "ForceResign",
+                    by("alice", GameMessage::ForceResign { seat: 1 }),
+                ),
+                ("Start", by("alice", GameMessage::Start)),
+                ("KeepRequested", by("alice", GameMessage::KeepRequested)),
+                (
+                    "SeatAdded",
+                    by(
+                        "alice",
+                        GameMessage::SeatAdded {
+                            seat: game_wire::NewSeat::Open,
+                        },
+                    )
+                    .resolving(lookup_of("Open seat", None)),
+                ),
+                (
+                    "InvitationAccepted",
+                    by("carol", GameMessage::InvitationAccepted { seat: SeatId(2) }),
+                ),
+                (
+                    "InvitationDeclined",
+                    by("carol", GameMessage::InvitationDeclined { seat: SeatId(2) }),
+                ),
+                (
+                    "SeatWithdrawn",
+                    by("alice", GameMessage::SeatWithdrawn { seat: SeatId(2) }),
+                ),
+                (
+                    "SeatsSwapped",
+                    by(
+                        "alice",
+                        GameMessage::SeatsSwapped {
+                            a: SeatId(0),
+                            b: SeatId(1),
+                        },
+                    ),
+                ),
+                (
+                    "System InvitationPassed",
+                    GameCommand::System(SystemMessage::InvitationPassed {
+                        seat: SeatId(2),
+                        to: PlayerId("dave".into()),
+                    }),
+                ),
+            ]
+        };
+
+        let from_waiting = {
+            // Alice and Bob claimed, Carol invited and not yet answered.
+            let mut game = waiting_with_a_third("name");
+            let frozen: Vec<_> = game.seats().to_vec();
+            send_as(&mut game, "alice", GameMessage::Abort);
+            (game, frozen, ["alice", "bob", "carol"])
+        };
+        let from_active = {
+            // Alice and Bob playing, Carol departed.
+            let mut game = started(3);
+            send_as(&mut game, "carol", GameMessage::Resign { seat: 2 });
+            let frozen: Vec<_> = game.seats().to_vec();
+            send_as(&mut game, "alice", GameMessage::Abort);
+            (game, frozen, ["alice", "bob", "carol"])
+        };
+        for (from, (mut game, frozen, people)) in
+            [("Waiting", from_waiting), ("Active", from_active)]
+        {
+            assert_eq!(game.status, GameStatus::Aborted, "{from}");
+            assert_eq!(game.seats(), &frozen[..], "{from}: the seats as they stood");
+            for (what, command) in every_play_and_seat_message() {
+                let before = picture(&game);
+                assert!(
+                    game.apply(command, NOW).is_err(),
+                    "{what} on a game aborted from {from}"
+                );
+                assert_eq!(picture(&game), before, "{what} from {from}");
+            }
+            for who in people {
+                game.apply(
+                    by(
+                        who,
+                        GameMessage::ChatPosted {
+                            body: "oh well".into(),
+                        },
+                    ),
+                    NOW,
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{who} chats after an abort from {from}: {error:?}")
+                });
+            }
+            assert_eq!(game.seats(), &frozen[..], "{from}: a chat moves no seat");
+            let before = picture(&game);
+            assert_eq!(
+                game.apply(by("alice", GameMessage::Abort), NOW)
+                    .unwrap_err(),
+                ApplyError::GameOver,
+                "{from}: an abort of an aborted game"
+            );
+            assert_eq!(picture(&game), before);
+        }
+        let mut over = finished();
+        let before = picture(&over);
+        assert_eq!(
+            over.apply(by("alice", GameMessage::Abort), NOW)
+                .unwrap_err(),
+            ApplyError::GameOver
+        );
+        assert_eq!(picture(&over), before);
+    }
+
+    fn send_as(game: &mut GameSession, who: &str, message: GameMessage) {
+        game.apply(by(who, message), NOW).unwrap();
     }
 
     // ---- the reasons a refusal keeps ---------------------------------------

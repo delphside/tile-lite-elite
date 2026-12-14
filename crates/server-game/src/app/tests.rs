@@ -7734,9 +7734,9 @@ fn concurrency_falls_back_on_nonsense_values() {
 
 // ========== move_time_limit_seconds bounds (#43) ==========
 
-/// A limit of zero is not merely useless, it is harmful: `apply_move_timeout`
-/// tests `now - turn_started_at < limit`, so zero is false immediately and
-/// every seat retires on the first sweep, before anyone can move.
+/// A limit of zero is not merely useless, it is harmful: a seat is retired once
+/// more than the limit has passed since its turn began, so with zero every seat
+/// retires on the first sweep after a second, before anyone can move.
 #[tokio::test]
 async fn create_game_rejects_a_zero_move_time_limit() {
     let state = create_test_state(&test_database_url()).await;

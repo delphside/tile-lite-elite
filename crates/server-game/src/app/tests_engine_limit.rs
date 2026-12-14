@@ -548,3 +548,221 @@ async fn a_bots_move_whose_second_save_fails_too_is_not_sent_a_third_time() {
     assert_eq!(game.moves.len(), before);
     assert_eq!(game.current_seat, 1, "the seat stays on turn");
 }
+
+// ---- the sweep of WP A's acceptance: a search that fails, and a game that moved on ----
+
+/// How a scripted search goes wrong.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    /// The search panics.
+    Panic,
+    /// The search answers with a move the game refuses: an exchange of tiles
+    /// nobody holds.
+    Illegal,
+    /// The search runs until its time is up and told to stop.
+    Overrun,
+}
+
+/// An engine that fails as its script says, once for each entry, and passes
+/// when the script is empty. Registered as `probe`, so a game's seat takes it as
+/// it takes the probe.
+struct ScriptedEngine {
+    me: std::sync::Weak<ScriptedEngine>,
+    metadata: EngineMetadata,
+    script: std::sync::Mutex<std::collections::VecDeque<Failure>>,
+    asked: AtomicUsize,
+}
+
+impl ScriptedEngine {
+    fn new(script: &[Failure]) -> Arc<Self> {
+        let mut metadata = GreedyEngine::new().metadata().clone();
+        metadata.id = "probe".to_string();
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            metadata,
+            script: std::sync::Mutex::new(script.iter().copied().collect()),
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    fn respond(&self, request: EngineRequest<'_>) -> EngineResponse {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let failure = self.script.lock().unwrap().pop_front();
+        let action = match failure {
+            Some(Failure::Panic) => panic!("the scripted engine panics"),
+            Some(Failure::Illegal) => EngineAction::Exchange(vec![
+                rules_shared::Tile::Letter(
+                    rules_shared::Letter::from('Q')
+                );
+                8
+            ]),
+            Some(Failure::Overrun) => {
+                while !request.stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                EngineAction::Pass
+            }
+            None => EngineAction::Pass,
+        };
+        EngineResponse {
+            action,
+            diagnostics: EngineDiagnostics::default(),
+        }
+    }
+}
+
+impl GameEngine for ScriptedEngine {
+    fn metadata(&self) -> &EngineMetadata {
+        &self.metadata
+    }
+
+    fn choose_action(&self, request: EngineRequest<'_>) -> EngineResponse {
+        self.respond(request)
+    }
+
+    fn max_level(&self) -> Level {
+        Level(1)
+    }
+
+    fn default_level(&self) -> Level {
+        Level(1)
+    }
+
+    fn start(&self, _level: Level) -> Result<Box<dyn EnginePlayer>, LevelError> {
+        Ok(Box::new(ScriptedPlayer(
+            self.me.upgrade().expect("the engine is alive"),
+        )))
+    }
+}
+
+struct ScriptedPlayer(Arc<ScriptedEngine>);
+
+impl EnginePlayer for ScriptedPlayer {
+    fn choose_action(&mut self, request: EngineRequest<'_>) -> EngineResponse {
+        self.0.respond(request)
+    }
+}
+
+/// Box 58 (supersedes #582 *#71 WP G: Test for the engine move timeout*): an
+/// engine search that returns an error (here, a move the game refuses), panics
+/// or runs past `ENGINE_TURN_TIMEOUT` leaves its seat on turn and the game
+/// playable, nothing is returned to the human whose move started it, and a later
+/// legal move applies.
+#[tokio::test]
+async fn a_search_that_errors_panics_or_overruns_leaves_the_seat_on_turn_and_a_later_move_applies()
+{
+    for failure in [Failure::Illegal, Failure::Panic, Failure::Overrun] {
+        let engine = ScriptedEngine::new(&[failure]);
+        let mut state = create_test_state(&test_database_url()).await;
+        state.engines.engines.push(engine.clone());
+        state.bot_list = Arc::new(
+            BotList::resolve(None, &state.db, &state.engines)
+                .await
+                .expect("the bots resolve"),
+        );
+        state.engine_turn_timeout = Duration::from_millis(150);
+        let (created, token) = another_game(build_router(state.clone()), "Mona").await;
+        let id = created.id;
+        {
+            // Under way, the person on turn, the scripted engine in the other seat.
+            let mut game = state.lock_game(&id).await.expect("the game exists");
+            game.put_in_play();
+            game.current_seat = 0;
+            game.seats_mut()[1].engine_id = Some("probe".to_string());
+            game.seats_mut()[1].player = Some(
+                state
+                    .bot_list
+                    .named("probe")
+                    .expect("the engine is listed")
+                    .account
+                    .clone(),
+            );
+        }
+        save_as_it_is(&state, &id).await;
+        start_bot(&state, &id, 1).await;
+
+        // The person passes: the engine is on turn, and fails.
+        let answer =
+            super::tests_send::send_pass(build_router(state.clone()), &token, &id, 0).await;
+        assert_eq!(
+            answer.status(),
+            StatusCode::OK,
+            "{failure:?}: the person is answered as for any pass"
+        );
+        super::tests_send::accepted(answer).await;
+        until("the engine has been asked", async || {
+            engine.asked.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        // Long enough for a refusal, a panic or the time-out to have happened.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        {
+            let game = state.read_game(&id).await.expect("the game exists");
+            assert_eq!(game.status, GameStatus::Active, "{failure:?}");
+            assert_eq!(game.current_seat, 1, "{failure:?}: the seat stays on turn");
+            assert_eq!(game.moves.len(), 1, "{failure:?}: only the person's pass");
+        }
+
+        // The game goes on: a change the bot is told of puts the seat before it
+        // again, and now the engine passes and the move applies.
+        super::tests_send::accepted(
+            super::tests_send::send_chat(build_router(state.clone()), &token, &id, "still there?")
+                .await,
+        )
+        .await;
+        until("the seat's later move applies", async || {
+            moves_of(&state, &id).await == 2
+        })
+        .await;
+        let game = state.read_game(&id).await.expect("the game exists");
+        assert_eq!(game.moves[1].seat_number, 1, "{failure:?}");
+        assert_eq!(
+            game.current_seat, 0,
+            "{failure:?}: it is the person's again"
+        );
+    }
+}
+
+/// Box 59: a bot move whose game was aborted during its search is refused on
+/// arrival and changes nothing. (One whose seat was retired is
+/// `an_answer_for_a_position_that_moved_on_is_dropped`.)
+#[tokio::test]
+async fn an_answer_for_a_game_aborted_during_its_search_is_refused_and_changes_nothing() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1, FINISHES).await;
+    let id = game_with_probe_on_turn(&state, "Nell").await;
+
+    start_bot(&state, &id, 1).await;
+    probe_is_searching(&probe).await;
+    game_service::submit(
+        &state,
+        &id,
+        game_service::Submission::new(GameCommand::sent_by(
+            crate::game_state::anyone(),
+            GameMessage::Abort,
+        )),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the creator aborts"));
+    let (moves, version) = {
+        let game = state.read_game(&id).await.expect("the game exists");
+        assert_eq!(game.status, GameStatus::Aborted);
+        (game.moves.len(), game.version())
+    };
+
+    probe.held.store(false, Ordering::SeqCst);
+    until("the search has returned", async || {
+        state.engine_limit.available_permits() >= 1
+    })
+    .await;
+    let seat = state.read_game(&id).await.expect("the game exists").seats()[1].id;
+    until("the bot has ended", async || {
+        !state.bots.is_running(&id, seat)
+    })
+    .await;
+    let game = state.read_game(&id).await.expect("the game exists");
+    assert_eq!(game.status, GameStatus::Aborted);
+    assert_eq!(game.moves.len(), moves, "no move was recorded");
+    assert_eq!(game.version(), version, "the version did not move");
+}

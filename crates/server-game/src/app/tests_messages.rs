@@ -23,18 +23,18 @@ use axum::http::Method;
 use rules_shared::{Letter, MoveGenerator, Rack, RulesEngine};
 use sqlx::Row;
 
-async fn send(state: &AppState, token: &str, game_id: &str, message: M) -> Answer {
+pub(super) async fn send(state: &AppState, token: &str, game_id: &str, message: M) -> Answer {
     send_message(build_router(state.clone()), Some(token), game_id, message).await
 }
 
-fn seat(game: &api::game::GameStateDto, id: u32) -> &SeatDto {
+pub(super) fn seat(game: &api::game::GameStateDto, id: u32) -> &SeatDto {
     game.seats
         .iter()
         .find(|seat| seat.id == id)
         .unwrap_or_else(|| panic!("the view has seat {id}"))
 }
 
-fn rack_of(letters: &[char]) -> Rack {
+pub(super) fn rack_of(letters: &[char]) -> Rack {
     let mut rack = Rack::default();
     for letter in letters {
         rack.add_letter(Letter::from(*letter));
@@ -42,7 +42,7 @@ fn rack_of(letters: &[char]) -> Rack {
     rack
 }
 
-fn human(name: &str, claim: SeatClaim) -> CreateSeatRequest {
+pub(super) fn human(name: &str, claim: SeatClaim) -> CreateSeatRequest {
     CreateSeatRequest {
         kind: SeatKind::Human,
         display_name: name.to_string(),
@@ -52,7 +52,7 @@ fn human(name: &str, claim: SeatClaim) -> CreateSeatRequest {
 }
 
 /// A game made through `POST /games`, as its creator's client makes it.
-async fn create(state: &AppState, token: &str, seats: Vec<CreateSeatRequest>) -> String {
+pub(super) async fn create(state: &AppState, token: &str, seats: Vec<CreateSeatRequest>) -> String {
     let created: api::game::GameStateDto = read_json(
         send_json_auth(
             build_router(state.clone()),
@@ -75,7 +75,7 @@ async fn create(state: &AppState, token: &str, seats: Vec<CreateSeatRequest>) ->
 }
 
 /// Alice's waiting game: her own seat, and a seat anybody may take.
-async fn alices_open_game(state: &AppState, alice: &str) -> String {
+pub(super) async fn alices_open_game(state: &AppState, alice: &str) -> String {
     create(
         state,
         alice,
@@ -87,7 +87,7 @@ async fn alices_open_game(state: &AppState, alice: &str) -> String {
     .await
 }
 
-async fn seat_id(state: &AppState, game_id: &str, number: u8) -> u32 {
+pub(super) async fn seat_id(state: &AppState, game_id: &str, number: u8) -> u32 {
     let game = state.read_game(game_id).await.expect("the game exists");
     game.seats()
         .iter()
@@ -97,7 +97,7 @@ async fn seat_id(state: &AppState, game_id: &str, number: u8) -> u32 {
         .0
 }
 
-async fn version_of(state: &AppState, game_id: &str) -> i64 {
+pub(super) async fn version_of(state: &AppState, game_id: &str) -> i64 {
     state
         .read_game(game_id)
         .await
@@ -106,7 +106,7 @@ async fn version_of(state: &AppState, game_id: &str) -> i64 {
 }
 
 /// The invitation row a seat was sent under: its ID is the link's.
-async fn invitation_of(state: &AppState, game_id: &str, seat: u32) -> String {
+pub(super) async fn invitation_of(state: &AppState, game_id: &str, seat: u32) -> String {
     persistence::get_invitations_for_game(&state.db, game_id)
         .await
         .expect("the rows load")
@@ -116,7 +116,7 @@ async fn invitation_of(state: &AppState, game_id: &str, seat: u32) -> String {
         .id
 }
 
-async fn claim(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
+pub(super) async fn claim(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::POST,
@@ -126,7 +126,7 @@ async fn claim(state: &AppState, token: Option<&str>, invitation: &str) -> Answe
     .await
 }
 
-async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
+pub(super) async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::GET,
@@ -136,7 +136,7 @@ async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Ans
     .await
 }
 
-async fn open_seats(state: &AppState, token: Option<&str>) -> Answer {
+pub(super) async fn open_seats(state: &AppState, token: Option<&str>) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::GET,
@@ -146,7 +146,10 @@ async fn open_seats(state: &AppState, token: Option<&str>) -> Answer {
     .await
 }
 
-async fn log_rows(state: &AppState, game_id: &str) -> Vec<(String, Option<String>, String)> {
+pub(super) async fn log_rows(
+    state: &AppState,
+    game_id: &str,
+) -> Vec<(String, Option<String>, String)> {
     sqlx::query(
         "select kind, actor_id, payload_json from game_events where game_id = ?1 order by version",
     )
@@ -161,7 +164,7 @@ async fn log_rows(state: &AppState, game_id: &str) -> Vec<(String, Option<String
 
 /// Alice and Bob in a game under way, with racks the test knows: seat 0 holds
 /// A and T, seat 1 a Q, and the bag has tiles to spare.
-async fn game_under_way(state: &AppState) -> (String, String, String) {
+pub(super) async fn game_under_way(state: &AppState) -> (String, String, String) {
     let game = create_two_human_game(build_router(state.clone())).await;
     {
         let mut held = state.lock_game(&game.game.id).await.expect("the game");
@@ -176,7 +179,7 @@ async fn game_under_way(state: &AppState) -> (String, String, String) {
     )
 }
 
-fn opening_move(state_game: &GameSession) -> api::MoveCandidateDto {
+pub(super) fn opening_move(state_game: &GameSession) -> api::MoveCandidateDto {
     let engine = RulesEngine {
         rules: &state_game.rules,
         dictionary: rules_shared::dictionary_by_name(&state_game.rules.language)

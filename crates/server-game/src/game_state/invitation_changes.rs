@@ -759,4 +759,367 @@ mod tests {
         assert_eq!(picture(&game), before, "a refusal changes nothing");
         accept(&mut game, "carol", seat).expect("anybody takes an open seat");
     }
+
+    // ---- the sweep of WP A's acceptance, the second half ---------------------
+
+    /// GAME-9 (71-test-wp-a): a seat that is declined or withdrawn stays spent
+    /// (accept, decline and withdraw on it are each refused and change
+    /// nothing), and inviting the same player again, after the spend or beside
+    /// a seat still `Invited`, adds a new seat with a new invitation ID, so the
+    /// first keeps its own.
+    #[test]
+    fn a_spent_seat_stays_spent_and_inviting_the_player_again_adds_a_new_seat() {
+        for how in ["declined", "withdrawn"] {
+            let mut game = creators_game();
+            let first = named(&mut game, "bob");
+            let first_invitation = game
+                .seat(first)
+                .unwrap()
+                .pending_invitation()
+                .cloned()
+                .expect("an invited seat has its invitation");
+            let spent = if how == "declined" {
+                decline(&mut game, "bob", first).unwrap();
+                SeatState::Declined
+            } else {
+                send(
+                    &mut game,
+                    "alice",
+                    GameMessage::SeatWithdrawn { seat: first },
+                )
+                .unwrap();
+                SeatState::Withdrawn
+            };
+            assert_eq!(game.seat(first).unwrap().state, spent, "{how}");
+            let before = snapshot(&game);
+            let tries = [
+                ("accept", accept(&mut game, "bob", first)),
+                ("decline", decline(&mut game, "bob", first)),
+                (
+                    "withdraw by the creator",
+                    send(
+                        &mut game,
+                        "alice",
+                        GameMessage::SeatWithdrawn { seat: first },
+                    ),
+                ),
+                (
+                    "withdraw by its player",
+                    send(&mut game, "bob", GameMessage::SeatWithdrawn { seat: first }),
+                ),
+            ];
+            for (what, result) in tries {
+                assert_eq!(
+                    result.unwrap_err(),
+                    ApplyError::SeatSpent,
+                    "{how}: {what} of a spent seat"
+                );
+            }
+            assert_eq!(snapshot(&game), before, "{how}: a refusal changes nothing");
+
+            // The same player again: a new seat, its own invitation.
+            let second = named(&mut game, "bob");
+            assert_ne!(second, first, "{how}: a new seat, not the old one");
+            let invitation = game.seat(second).unwrap().pending_invitation().cloned();
+            assert!(invitation.is_some() && invitation.as_ref() != Some(&first_invitation));
+            assert!(matches!(
+                game.seat(second).unwrap().state,
+                SeatState::Invited { .. }
+            ));
+            assert_eq!(game.seat(first).unwrap().state, spent, "{how}: still spent");
+
+            // And beside a seat still `Invited`: a third, with another ID.
+            let third = named(&mut game, "bob");
+            let ids: Vec<_> = [second, third]
+                .iter()
+                .map(|id| game.seat(*id).unwrap().pending_invitation().cloned())
+                .collect();
+            assert!(
+                ids[0].is_some() && ids[1].is_some() && ids[0] != ids[1],
+                "{how}"
+            );
+            accept(&mut game, "bob", second).unwrap();
+            assert!(
+                matches!(game.seat(third).unwrap().state, SeatState::Invited { .. }),
+                "{how}: answering one invitation leaves the other as it was"
+            );
+            assert_eq!(
+                game.seat(third).unwrap().pending_invitation().cloned(),
+                ids[1]
+            );
+        }
+    }
+
+    /// 71-04 and 71-functional's *Once a game has left Waiting*: adding,
+    /// accepting, declining, claiming, withdrawing and swapping a seat are each
+    /// refused with `GameNotWaiting`, an accept, decline or claim on an
+    /// `Aborted` game with `GameAborted`, and each succeeds on a `Waiting` game.
+    #[test]
+    fn once_a_game_has_left_waiting_every_seat_message_is_refused_and_each_succeeds_while_it_waits()
+    {
+        use api::Reason;
+        let messages = |seat: SeatId| -> Vec<(&'static str, GameCommand)> {
+            vec![
+                (
+                    "add",
+                    GameCommand::sent_by(
+                        player("alice"),
+                        GameMessage::SeatAdded {
+                            seat: NewSeat::Open,
+                        },
+                    )
+                    .resolving(Resolved {
+                        display_name: "Open seat".into(),
+                        ..Resolved::default()
+                    }),
+                ),
+                (
+                    "accept",
+                    GameCommand::sent_by(player("carol"), GameMessage::InvitationAccepted { seat }),
+                ),
+                (
+                    "decline",
+                    GameCommand::sent_by(player("bob"), GameMessage::InvitationDeclined { seat }),
+                ),
+                (
+                    "claim",
+                    GameCommand::System(SystemMessage::InvitationPassed {
+                        seat,
+                        to: player("carol"),
+                    }),
+                ),
+                (
+                    "withdraw",
+                    GameCommand::sent_by(player("alice"), GameMessage::SeatWithdrawn { seat }),
+                ),
+                (
+                    "swap",
+                    GameCommand::sent_by(
+                        player("alice"),
+                        GameMessage::SeatsSwapped {
+                            a: SeatId(0),
+                            b: seat,
+                        },
+                    ),
+                ),
+            ]
+        };
+
+        // On a Waiting game each succeeds.
+        let mut waiting = creators_game();
+        let bob_seat = open(&mut waiting);
+        accept(&mut waiting, "bob", bob_seat).expect("accept an open seat");
+        let carol_seat = named(&mut waiting, "carol");
+        decline(&mut waiting, "carol", carol_seat).expect("decline");
+        let dave_seat = named(&mut waiting, "dave");
+        send(
+            &mut waiting,
+            "alice",
+            GameMessage::SeatWithdrawn { seat: dave_seat },
+        )
+        .expect("withdraw");
+        let link = emailed(&mut waiting);
+        pass(&mut waiting, link, "erin").expect("claim");
+        send(
+            &mut waiting,
+            "alice",
+            GameMessage::SeatsSwapped {
+                a: SeatId(0),
+                b: bob_seat,
+            },
+        )
+        .expect("swap");
+        // (the first of the six, an add, is the open seat above)
+
+        // Once it has left Waiting, each is refused and changes nothing.
+        let under_way = || {
+            let mut game = creators_game();
+            let seat = open(&mut game);
+            accept(&mut game, "bob", seat).unwrap();
+            send(&mut game, "alice", GameMessage::Start).unwrap();
+            (game, seat)
+        };
+        let finished = || {
+            let (mut game, seat) = under_way();
+            send(&mut game, "alice", GameMessage::Resign { seat: 0 }).unwrap();
+            assert_eq!(game.status, GameStatus::Finished);
+            (game, seat)
+        };
+        let aborted = || {
+            let mut game = creators_game();
+            let seat = open(&mut game);
+            accept(&mut game, "bob", seat).unwrap();
+            send(&mut game, "alice", GameMessage::Abort).unwrap();
+            (game, seat)
+        };
+        type Make<'a> = &'a dyn Fn() -> (GameSession, SeatId);
+        let states: [(&str, Make); 3] = [
+            ("Active", &under_way),
+            ("Finished", &finished),
+            ("Aborted", &aborted),
+        ];
+        for (state, make) in states {
+            let (mut game, seat) = make();
+            for (what, command) in messages(seat) {
+                let before = snapshot(&game);
+                let error = game
+                    .apply(command, NOW)
+                    .expect_err(&format!("{what} on a game {state}"));
+                let wanted = match (state, what) {
+                    ("Aborted", "accept" | "decline" | "claim") => Reason::GameAborted,
+                    _ => Reason::GameNotWaiting,
+                };
+                assert_eq!(
+                    crate::game_state::Refusal::from(error).reason,
+                    wanted,
+                    "{what} on a game {state}"
+                );
+                assert_eq!(snapshot(&game), before, "{what} on a game {state}");
+            }
+        }
+    }
+
+    /// GAME-12 (71-03's chat table): who may post in each state of a game, and
+    /// how long a message may be, in characters.
+    #[test]
+    fn who_may_chat_in_each_state_of_a_game_and_how_long_a_message_may_be() {
+        let chat = |game: &mut GameSession, who: &str, body: &str| {
+            send(game, who, GameMessage::ChatPosted { body: body.into() })
+        };
+
+        // Alice sits; Bob holds a seat (`Claimed`), Carol is invited and has
+        // not answered, Dave declined, Erin was withdrawn. The creator is Alice
+        // or, holding no seat, Zed.
+        let waiting = |creator: &str| {
+            let sender = creator.to_string();
+            let mut game = GameSession::new(
+                "chat".to_string(),
+                vec![Seat::claimed(
+                    Some(player("alice")),
+                    "Alice".to_string(),
+                    SeatKind::Human,
+                    None,
+                )],
+                Some(sender.clone()),
+                7,
+                VariantRules::official(),
+                3600,
+            );
+            let add = |game: &mut GameSession, seat: NewSeat, who: Option<&str>| {
+                let applied = game
+                    .apply(
+                        GameCommand::sent_by(player(&sender), GameMessage::SeatAdded { seat })
+                            .resolving(Resolved {
+                                player: who.map(player),
+                                display_name: who.unwrap_or("Open seat").into(),
+                                engine_id: None,
+                            }),
+                        NOW,
+                    )
+                    .unwrap();
+                match applied.event {
+                    Some(GameEvent::SeatAdded { seat }) => seat,
+                    other => panic!("{other:?}"),
+                }
+            };
+            let bob = add(&mut game, NewSeat::Open, None);
+            accept(&mut game, "bob", bob).unwrap();
+            let by_name = |who: &str| NewSeat::ByName {
+                display_name: who.into(),
+            };
+            let _carol = add(&mut game, by_name("carol"), Some("carol"));
+            let dave = add(&mut game, by_name("dave"), Some("dave"));
+            decline(&mut game, "dave", dave).unwrap();
+            let erin = add(&mut game, by_name("erin"), Some("erin"));
+            send(
+                &mut game,
+                &sender,
+                GameMessage::SeatWithdrawn { seat: erin },
+            )
+            .unwrap();
+            game
+        };
+
+        // Waiting, and aborted from Waiting.
+        for creator in ["alice", "zed"] {
+            for aborted in [false, true] {
+                let mut game = waiting(creator);
+                if aborted {
+                    send(&mut game, creator, GameMessage::Abort).unwrap();
+                }
+                let state = if aborted {
+                    "aborted from Waiting"
+                } else {
+                    "Waiting"
+                };
+                for who in [creator, "alice", "bob", "carol"] {
+                    chat(&mut game, who, "hello")
+                        .unwrap_or_else(|error| panic!("{who} in a game {state}: {error:?}"));
+                }
+                for who in ["dave", "erin", "mallory"] {
+                    assert_eq!(
+                        chat(&mut game, who, "hello").unwrap_err(),
+                        ApplyError::NotSeated,
+                        "{who} in a game {state}"
+                    );
+                }
+                if !aborted {
+                    // Given a new `Invited` seat in the game, a decliner posts.
+                    named(&mut game, "dave");
+                    chat(&mut game, "dave", "back again").expect("a new invitation");
+                }
+            }
+        }
+
+        // Active, Finished, and aborted from Active: the seats that played, or
+        // left, post; the seats the start dropped, and strangers, do not.
+        let mut active = waiting("alice");
+        let carol_seat = active
+            .seats()
+            .iter()
+            .find(|seat| seat.player.as_ref() == Some(&player("carol")))
+            .map(|seat| seat.id)
+            .unwrap();
+        accept(&mut active, "carol", carol_seat).unwrap();
+        send(&mut active, "alice", GameMessage::Start).unwrap();
+        send(&mut active, "carol", GameMessage::Resign { seat: 2 }).unwrap();
+        let mut aborted = active.clone();
+        send(&mut aborted, "alice", GameMessage::Abort).unwrap();
+        let mut finished = active.clone();
+        send(&mut finished, "bob", GameMessage::Resign { seat: 1 }).unwrap();
+        assert_eq!(finished.status, GameStatus::Finished);
+        for (state, mut game) in [
+            ("Active", active),
+            ("Finished", finished),
+            ("Aborted", aborted),
+        ] {
+            for who in ["alice", "bob", "carol"] {
+                chat(&mut game, who, "gg")
+                    .unwrap_or_else(|error| panic!("{who} in a game {state}: {error:?}"));
+            }
+            for who in ["dave", "erin", "mallory"] {
+                assert_eq!(
+                    chat(&mut game, who, "gg").unwrap_err(),
+                    ApplyError::NotSeated,
+                    "{who} in a game {state}"
+                );
+            }
+        }
+
+        // 1,000 characters are accepted, 1,001 and a blank message are not.
+        let mut game = waiting("alice");
+        let thousand = "é".repeat(1_000);
+        chat(&mut game, "alice", &thousand).expect("1,000 characters, 2,000 bytes");
+        assert_eq!(
+            chat(&mut game, "alice", &"é".repeat(1_001)).unwrap_err(),
+            ApplyError::ChatTooLong { length: 1_001 }
+        );
+        for blank in ["", "   ", "\n\t "] {
+            assert_eq!(
+                chat(&mut game, "alice", blank).unwrap_err(),
+                ApplyError::ChatEmpty,
+                "{blank:?}"
+            );
+        }
+    }
 }
