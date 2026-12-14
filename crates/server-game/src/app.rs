@@ -68,6 +68,8 @@ mod tests_bot_accounts;
 #[cfg(test)]
 mod tests_bots;
 #[cfg(test)]
+mod tests_display_names;
+#[cfg(test)]
 mod tests_engine_limit;
 #[cfg(test)]
 mod tests_errors;

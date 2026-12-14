@@ -6,6 +6,7 @@ use sqlx::{
 };
 use std::str::FromStr;
 
+use crate::display_name::fold_display_name;
 use crate::game_state::{
     ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, now_unix_seconds,
 };
@@ -207,7 +208,81 @@ pub async fn connect(database_url: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
         .connect_with(options)
         .await?;
     migrate(&pool).await?;
+    rebuild_display_name_folds(&pool).await?;
     Ok(pool)
+}
+
+/// Recomputes `players.display_name_folded` for every account with the current
+/// [`fold_display_name`], at every start after the SQL migrations (4.2.5
+/// *Display names*). **Idempotent rather than run once**: the stored fold is
+/// whatever the fold function said when the row was written, so comparing it
+/// with the function's answer now is all a change of fold needs, no marker or
+/// numbered step has to be remembered, and a row written by an older build is
+/// made right at the next start. A start with nothing to change reads the
+/// table once and writes nothing.
+///
+/// **All or nothing, in one transaction.** The new folds are all computed first;
+/// if two accounts fold to one value, the start stops with an error naming their
+/// ids and nothing has been written. Only then are the changed rows written, in
+/// two passes (each to a value no name has, then to its own) so the unique index
+/// never sees two rows with one value part-way. Returns how many rows changed.
+pub async fn rebuild_display_name_folds(pool: &Pool<Sqlite>) -> Result<usize, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let rows: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("select id, display_name, display_name_folded from players order by id")
+            .fetch_all(&mut *tx)
+            .await?;
+    let folds: Vec<(String, String)> = rows
+        .iter()
+        .map(|(id, name, _)| (id.clone(), fold_display_name(name)))
+        .collect();
+    let collisions = fold_collisions(&folds);
+    if !collisions.is_empty() {
+        let described: Vec<String> = collisions
+            .iter()
+            .map(|ids| format!("[{}]", ids.join(", ")))
+            .collect();
+        return Err(sqlx::Error::Protocol(format!(
+            "display names collide under the current fold, so the unique index cannot be \
+             rebuilt; nothing was changed; accounts (ids) that fold to one name: {}",
+            described.join("; ")
+        )));
+    }
+    let changed: Vec<&(String, String)> = folds
+        .iter()
+        .zip(&rows)
+        .filter(|((_, fold), (_, _, stored))| stored.as_deref() != Some(fold.as_str()))
+        .map(|(fold, _)| fold)
+        .collect();
+    for (id, _) in &changed {
+        sqlx::query("update players set display_name_folded = ?1 where id = ?2")
+            .bind(format!("\u{0}rebuilding {id}"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (id, fold) in &changed {
+        sqlx::query("update players set display_name_folded = ?1 where id = ?2")
+            .bind(fold)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(changed.len())
+}
+
+/// The groups of account ids (two or more) whose names fold to one value,
+/// each group's ids in order, groups in the order of their first id.
+pub fn fold_collisions(folds: &[(String, String)]) -> Vec<Vec<String>> {
+    let mut groups: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    for (id, fold) in folds {
+        groups.entry(fold).or_default().push(id.clone());
+    }
+    let mut collisions: Vec<Vec<String>> =
+        groups.into_values().filter(|ids| ids.len() > 1).collect();
+    collisions.sort();
+    collisions
 }
 
 /// Embedded at compile time from `crates/server-game/migrations/` (path is
@@ -1053,17 +1128,34 @@ fn read_only_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::E
         .read_only(true))
 }
 
-/// Every account whose display name is a bot's or looks like one, as
-/// `(id, display_name, has_credentials)`, oldest first: what the read of
-/// production before the 1.0.0 deploy lists (`server --list-bot-names`; 4.4.2's
-/// 0009 row). `has_credentials` is true for a person (an address and a password
-/// hash) and false for a bot. **A read only**: the
-/// database is opened read-only, is not migrated and is not created, so nothing
-/// in it changes. A name a person registered before the rule was widened is
-/// found here, and renaming such a person is the owner's decision.
-pub async fn list_bot_display_names(
+/// What the read of production before the 1.0.0 deploy finds (`server
+/// --list-bot-names`; 4.4.2's 0009 row and 4.2.5 *Display names*).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DisplayNameReport {
+    /// Every account whose display name is a bot's or looks like one, as
+    /// `(id, display_name, has_credentials)`, oldest first. `has_credentials` is
+    /// true for a person (an address and a password hash) and false for a bot.
+    /// A name a person registered before the rule was widened is found here, and
+    /// renaming such a person is the owner's decision.
+    pub bot_names: Vec<(String, String, bool)>,
+    /// Groups of two or more accounts whose names fold to one value under the
+    /// current fold: the start-up rebuild of `display_name_folded` would stop on
+    /// each (R10). Ids only.
+    pub collisions: Vec<Vec<String>>,
+    /// A person's account whose stored name breaks the rules a name is now set
+    /// by (invisible characters, length, characters, reserved), as `(id,
+    /// display_name, what it breaks)`. **Informational**: stored names are
+    /// grandfathered and the person signs in as before. A bot's account is not
+    /// listed: the server names it, not a person.
+    pub rule_breaking: Vec<(String, String, String)>,
+}
+
+/// Reads the accounts' display names for the 1.0.0 deploy's pre-flight.
+/// **A read only**: the database is opened read-only, is not migrated and is not
+/// created, so nothing in it changes.
+pub async fn read_display_name_report(
     database_url: &str,
-) -> Result<Vec<(String, String, bool)>, sqlx::Error> {
+) -> Result<DisplayNameReport, sqlx::Error> {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(read_only_options(database_url)?)
@@ -1075,10 +1167,33 @@ pub async fn list_bot_display_names(
     .fetch_all(&pool)
     .await?;
     pool.close().await;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, name, _)| is_bot_display_name(name))
-        .collect())
+    let folds: Vec<(String, String)> = rows
+        .iter()
+        .map(|(id, name, _)| (id.clone(), fold_display_name(name)))
+        .collect();
+    let rule_breaking = rows
+        .iter()
+        .filter(|(_, _, person)| *person)
+        .filter_map(|(id, name, _)| {
+            let mapped = crate::display_name::map_display_name(name);
+            let broken = if mapped != *name {
+                Some("holds invisible or irregular space characters".to_string())
+            } else {
+                crate::display_name::validate_display_name(&mapped)
+                    .err()
+                    .map(|refusal| refusal.to_string())
+            };
+            broken.map(|rule| (id.clone(), name.clone(), rule))
+        })
+        .collect();
+    Ok(DisplayNameReport {
+        collisions: fold_collisions(&folds),
+        rule_breaking,
+        bot_names: rows
+            .into_iter()
+            .filter(|(_, name, _)| is_bot_display_name(name))
+            .collect(),
+    })
 }
 
 /// The display name of the account a listed engine's bot plays under:
@@ -1187,20 +1302,8 @@ pub async fn create_bot_player(
     })
 }
 
-/// Fold a display name for case-insensitive, Unicode-aware matching:
-/// NFC-normalize (so composed vs decomposed accents — `é` vs `e`+`◌́` — match)
-/// then lowercase (Rust's `to_lowercase` is Unicode-aware, unlike SQLite's
-/// ASCII-only `lower()`/`NOCASE`). The result is stored in
-/// `players.display_name_folded` and compared against; the original-case name
-/// stays in `display_name` for display. This is why matching must go through
-/// this fn on both the write and the lookup side — never a bare SQL compare.
-pub fn fold_display_name(name: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    name.nfc().collect::<String>().to_lowercase()
-}
-
 /// Case-**insensitive** lookup by display name, Unicode-aware (see
-/// `fold_display_name`), so a player logs in as "alice"/"ALICE"/"José"/"josé"
+/// [`fold_display_name`], which maps the entered name first), so a player logs in as "alice"/"ALICE"/"José"/"josé"
 /// interchangeably. The name is still stored and shown exactly as entered —
 /// only the *match* is folded. Backs login, the registration "already taken"
 /// check, and the update-details check, so all three fold identically; the
@@ -1249,21 +1352,30 @@ pub async fn get_player_by_email(
     row.map(player_from_row).transpose()
 }
 
-/// Case-insensitive prefix match on `display_name`, for the "invite by
-/// name" autocomplete — a live-typing UX needs something a caller can
-/// actually browse toward, unlike `get_player_by_name`'s exact match. Only
-/// returns display names (not full records): nothing else about a player
-/// belongs in a search-suggestions payload. `limit` keeps a broad/short
-/// query (e.g. a single letter) from returning the whole players table.
+/// Prefix match for the "invite by name" autocomplete — a live-typing UX needs
+/// something a caller can actually browse toward, unlike `get_player_by_name`'s
+/// exact match. The prefix is mapped and folded as every name is
+/// ([`fold_display_name`]) and matched against `display_name_folded`, so a
+/// name that can be created can be found (#336). Only returns display names
+/// (not full records): nothing else about a player belongs in a
+/// search-suggestions payload. `limit` keeps a broad/short query (e.g. a single
+/// letter) from returning the whole players table.
 pub async fn search_players_by_name_prefix(
     pool: &Pool<Sqlite>,
     prefix: &str,
     limit: i64,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let pattern = format!("{}%", prefix.replace('%', "\\%").replace('_', "\\_"));
+    let folded = fold_display_name(prefix);
+    let pattern = format!(
+        "{}%",
+        folded
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    );
     let rows = sqlx::query(
         "select display_name from players
-         where display_name like ?1 escape '\\' collate nocase
+         where display_name_folded like ?1 escape '\\'
          order by display_name
          limit ?2",
     )

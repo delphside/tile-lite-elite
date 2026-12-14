@@ -48,7 +48,7 @@ impl ListedBot {
     /// its ` (bot)`, which is the engine's id for the account the migration
     /// makes.
     pub fn key(&self) -> String {
-        persistence::fold_display_name(
+        crate::display_name::fold_display_name(
             persistence::bot_name_stem(&self.display_name).unwrap_or(&self.display_name),
         )
     }
@@ -283,7 +283,7 @@ impl BotList {
     /// name without ` (bot)`), else the first that plays the engine of that
     /// id.
     pub fn named(&self, name: &str) -> Option<&ListedBot> {
-        let folded = persistence::fold_display_name(name.trim());
+        let folded = crate::display_name::fold_display_name(name.trim());
         self.bots
             .iter()
             .find(|bot| bot.key() == folded)

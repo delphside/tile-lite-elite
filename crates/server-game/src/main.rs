@@ -66,17 +66,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("SUPPORT_POLL_GITHUB_TOKEN").ok(),
     );
 
-    // `--list-bot-names`: print the id, display name and credentials (`person`
-    // or `bot`) of every account whose name is a bot's or looks like one
-    // (`persistence::is_bot_display_name`), tab-separated, and exit. A read
-    // only: the database is opened read-only and not migrated (4.4.2's 0009
-    // row; the release runbook is #268's `## Runbook`).
+    // `--list-bot-names`: the pre-flight read of production before the 1.0.0
+    // deploy, tab-separated, and exit. One line for each account whose name is
+    // a bot's or looks like one (`persistence::is_bot_display_name`):
+    // `id`, display name, `person` or `bot`. Then one line for each group of
+    // accounts whose names fold to one (they would stop the start-up rebuild):
+    // `collision`, the ids; and one for each person's name that breaks the
+    // rules a name is now set by (informational, as stored names are
+    // grandfathered): `rule`, id, display name, the rule. A read only: the
+    // database is opened read-only and not migrated (4.4.2's 0009 row; the
+    // release runbook is #268's `## Runbook`).
     if std::env::args().any(|arg| arg == "--list-bot-names") {
-        for (id, display_name, has_credentials) in
-            server_game::persistence::list_bot_display_names(&database_url).await?
-        {
+        let report = server_game::persistence::read_display_name_report(&database_url).await?;
+        for (id, display_name, has_credentials) in report.bot_names {
             let kind = if has_credentials { "person" } else { "bot" };
             println!("{id}\t{display_name}\t{kind}");
+        }
+        for ids in report.collisions {
+            println!("collision\t{}", ids.join(","));
+        }
+        for (id, display_name, rule) in report.rule_breaking {
+            println!("rule\t{id}\t{display_name}\t{rule}");
         }
         return Ok(());
     }

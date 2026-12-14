@@ -1,4 +1,5 @@
 use super::*;
+use crate::display_name::{DisplayNameRefusal, map_display_name, validate_display_name};
 
 // ========== Authentication Handlers ==========
 
@@ -11,13 +12,59 @@ fn bot_name_refused() -> ApiProblem {
     )
 }
 
+/// The answer to a mapped name that breaks a rule of
+/// [`crate::display_name::validate_display_name`], naming the rule. The limits
+/// are read from their settings, never written into a message.
+fn display_name_refused(refusal: DisplayNameRefusal) -> ApiProblem {
+    use api::settings::{
+        DISPLAY_NAME_MAX_GRAPHEMES, DISPLAY_NAME_MIN_GRAPHEMES, DISPLAY_NAME_PUNCTUATION,
+    };
+    match refusal {
+        DisplayNameRefusal::Length { graphemes } => {
+            let limit = if graphemes < DISPLAY_NAME_MIN_GRAPHEMES {
+                DISPLAY_NAME_MIN_GRAPHEMES
+            } else {
+                DISPLAY_NAME_MAX_GRAPHEMES
+            };
+            ApiProblem::new(
+                Reason::DisplayNameLength,
+                format!(
+                    "User ID must be {DISPLAY_NAME_MIN_GRAPHEMES} to {DISPLAY_NAME_MAX_GRAPHEMES} characters"
+                ),
+            )
+            .with_violation("display_name", graphemes as u64, limit as u64)
+        }
+        DisplayNameRefusal::Character(_) => {
+            let marks: Vec<String> = DISPLAY_NAME_PUNCTUATION
+                .iter()
+                .map(char::to_string)
+                .collect();
+            ApiProblem::new(
+                Reason::DisplayNameCharacters,
+                format!(
+                    "User ID may contain only letters, digits, spaces and these marks: {}",
+                    marks.join(" ")
+                ),
+            )
+        }
+        DisplayNameRefusal::NoLetterOrDigit => ApiProblem::new(
+            Reason::DisplayNameCharacters,
+            "User ID must contain at least one letter or digit",
+        ),
+        DisplayNameRefusal::Reserved => {
+            ApiProblem::new(Reason::DisplayNameReserved, "That User ID is reserved")
+        }
+    }
+}
+
 pub(crate) async fn register_player(
     State(state): State<AppState>,
     Json(request): Json<RegisterPlayerRequest>,
 ) -> Result<Json<PlayerSessionDto>, ApiProblem> {
-    let display_name = request.display_name.trim();
+    let display_name = map_display_name(&request.display_name);
+    let display_name = display_name.as_str();
     let email = request.email.trim();
-    if display_name.is_empty() || email.is_empty() || request.password.is_empty() {
+    if request.display_name.trim().is_empty() || email.is_empty() || request.password.is_empty() {
         return Err(ApiProblem::new(
             Reason::RegistrationIncomplete,
             "User ID, email, and password are all required",
@@ -29,6 +76,7 @@ pub(crate) async fn register_player(
     if persistence::is_bot_display_name(display_name) {
         return Err(bot_name_refused());
     }
+    validate_display_name(display_name).map_err(display_name_refused)?;
 
     if persistence::get_player_by_name(&state.db, display_name)
         .await
@@ -102,7 +150,7 @@ pub(crate) async fn login_player(
     // server-side (never the password) doesn't weaken that — it's only
     // visible to whoever can already read the server's own logs, and gives
     // an audit trail for spotting repeated failed attempts.
-    let display_name = request.display_name.trim().to_string();
+    let display_name = request.display_name.clone();
     let mismatch = |reason: &'static str| {
         // Neither the name nor an id: a rejected login may not correspond to
         // an account at all, so there is nothing here that identifies anybody.
@@ -242,11 +290,11 @@ pub(crate) async fn search_players(
 ) -> Result<Json<Vec<String>>, ApiProblem> {
     require_session(&state, &headers, "Sign in to search players").await?;
 
-    let prefix = query.q.trim();
+    let prefix = map_display_name(&query.q);
     if prefix.is_empty() {
         return Ok(Json(Vec::new()));
     }
-    let names = persistence::search_players_by_name_prefix(&state.db, prefix, 8)
+    let names = persistence::search_players_by_name_prefix(&state.db, &prefix, 8)
         .await
         .map_err(ApiProblem::from_sqlx)?;
     Ok(Json(names))
@@ -344,7 +392,8 @@ pub(crate) async fn update_player_details(
     {
         return Err(ApiProblem::new(Reason::EmailBlank, "Email cannot be blank"));
     }
-    let display_name = request.display_name.as_deref().map(str::trim);
+    let display_name = request.display_name.as_deref().map(map_display_name);
+    let display_name = display_name.as_deref();
     let email = request.email.as_deref().map(str::trim);
     if display_name.is_none() && email.is_none() {
         return Err(ApiProblem::new(
@@ -356,6 +405,9 @@ pub(crate) async fn update_player_details(
     // A rename is refused a bot's name as registration is.
     if display_name.is_some_and(persistence::is_bot_display_name) {
         return Err(bot_name_refused());
+    }
+    if let Some(display_name) = display_name {
+        validate_display_name(display_name).map_err(display_name_refused)?;
     }
 
     // Same uniqueness rule as registration — email deliberately isn't

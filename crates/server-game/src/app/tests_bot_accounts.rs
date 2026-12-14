@@ -250,17 +250,24 @@ async fn no_person_can_register_or_rename_to_a_bots_name_and_other_names_succeed
     }
     // Names that only look like one are people's.
     let mut person = None;
-    for name in [
-        "Zed (bots)",
-        "Zed bot",
-        "(bot)x",
-        "Zed (bot) x",
-        "Bottom",
-        "Robot",
-    ] {
+    for name in ["Zed bot", "Bottom", "Robot"] {
         let response = register(&app, name).await;
         assert_eq!(response.status(), StatusCode::OK, "{name:?}");
         person = Some(read_json::<api::PlayerSessionDto>(response).await);
+    }
+    // Names with brackets that are not a bot's are still refused, as a name
+    // may hold no bracket (4.2.5 *Display names*): by that rule, not this one.
+    for name in ["Zed (bots)", "(bot)x", "Zed (bot) x"] {
+        let response = register(&app, name).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
+        let body = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("DISPLAY_NAME_CHARACTERS"), "{name:?}: {body}");
     }
 
     // A rename is refused in the same way.
@@ -950,9 +957,10 @@ async fn the_read_of_bot_names_lists_the_matching_accounts_and_changes_nothing()
 
     // The URL asks to create and write (`mode=rwc`); the read must still not.
     let bytes_before = std::fs::read(file.path()).unwrap();
-    let found = persistence::list_bot_display_names(&format!("{}?mode=rwc", file.url()))
+    let found = persistence::read_display_name_report(&format!("{}?mode=rwc", file.url()))
         .await
-        .unwrap();
+        .unwrap()
+        .bot_names;
     assert_eq!(
         std::fs::read(file.path()).unwrap(),
         bytes_before,
@@ -983,7 +991,7 @@ async fn the_read_of_bot_names_lists_the_matching_accounts_and_changes_nothing()
         uuid::Uuid::new_v4()
     ));
     assert!(
-        persistence::list_bot_display_names(&format!("sqlite://{}?mode=rwc", missing.display()))
+        persistence::read_display_name_report(&format!("sqlite://{}?mode=rwc", missing.display()))
             .await
             .is_err()
     );

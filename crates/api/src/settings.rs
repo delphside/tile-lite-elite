@@ -25,3 +25,40 @@ pub const MIN_MOVE_TIME_LIMIT_SECONDS: u64 = 60 * 60;
 /// rather than sitting active forever. Without an upper bound, `u64::MAX`
 /// produces exactly the never-resolving game the timeout exists to prevent.
 pub const MAX_MOVE_TIME_LIMIT_SECONDS: u64 = 40 * 24 * 60 * 60;
+
+/// Fewest grapheme clusters (UAX #29) a display name may have, after mapping.
+///
+/// Two, so a name is never a single mark and a roster entry is never a bare
+/// letter. A product choice (D47), not a measurement.
+pub const DISPLAY_NAME_MIN_GRAPHEMES: usize = 2;
+
+/// Most grapheme clusters a display name may have, after mapping.
+///
+/// Long enough for a full name with spaces, short enough that a roster and
+/// the top bar lay out. A judgement (D47), the number most likely to change.
+pub const DISPLAY_NAME_MAX_GRAPHEMES: usize = 30;
+
+/// The punctuation a display name may hold beside letters, digits and the
+/// space: a hyphen, an apostrophe, a full stop and an underscore.
+pub const DISPLAY_NAME_PUNCTUATION: [char; 4] = ['-', '\'', '.', '_'];
+
+/// Names no person may register, compared after the display-name fold (so
+/// `ADMIN` and full-width `ａｄｍｉｎ` are refused too).
+pub const RESERVED_DISPLAY_NAMES: [&str; 7] = [
+    "admin",
+    "administrator",
+    "root",
+    "support",
+    "moderator",
+    "system",
+    "staff",
+];
+
+/// What a display name may be, in words: the hint under the registration and
+/// rename forms, built from the settings above so it cannot disagree with them.
+pub fn display_name_rule_hint() -> String {
+    format!(
+        "{DISPLAY_NAME_MIN_GRAPHEMES} to {DISPLAY_NAME_MAX_GRAPHEMES} characters: letters, \
+         digits, spaces, and - ' . _ (at least one letter or digit)"
+    )
+}

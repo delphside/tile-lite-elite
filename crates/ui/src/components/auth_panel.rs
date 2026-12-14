@@ -226,6 +226,7 @@ pub fn AuthPanel(
                                 value: "{edit_display_name_input}",
                                 oninput: move |event| edit_display_name_input.set(event.value()),
                             }
+                            p { class: "auth-hint", "User ID: {api::settings::display_name_rule_hint()}" }
                             input {
                                 class: "auth-input",
                                 placeholder: "Email",
@@ -475,6 +476,7 @@ pub fn AuthPanel(
                     oninput: move |event| display_name.set(event.value()),
                 }
                 if mode() == AuthMode::Register {
+                    p { class: "auth-hint", "User ID: {api::settings::display_name_rule_hint()}" }
                     input {
                         class: "auth-input",
                         placeholder: "Email",

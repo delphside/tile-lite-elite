@@ -288,8 +288,8 @@ pub(super) fn seats_from_legacy(game: &LegacyGame<'_>, old: Vec<LegacyParticipan
                         .as_ref()
                         .and_then(|player| game.player_names.get(player))
                         .is_some_and(|name| {
-                            crate::persistence::fold_display_name(name)
-                                == crate::persistence::fold_display_name(&p.display_name)
+                            crate::display_name::fold_display_name(name)
+                                == crate::display_name::fold_display_name(&p.display_name)
                         })
                 })
                 .max_by_key(|row| row.created_at);
