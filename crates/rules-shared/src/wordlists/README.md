@@ -15,9 +15,10 @@ denylist, whose words are removed from the dictionaries.
 owns how the mature list is generated, how the denylist is curated and the
 runbooks for changing them.
 
-Who may play a word on each list, and why the denylist is narrow, are rules
 WORD-1 to WORD-3 in
-[4.1.0 *Rude words*](../../../../docs/4.1.0-rules.md#rude-words).
+[4.1.0 *Rude words*](../../../../docs/4.1.0-rules.md#rude-words) say who may
+play a word on each list, and why the denylist is narrow; the table's two
+right-hand columns follow them.
 
 ## Format
 
@@ -32,7 +33,8 @@ WORD-1 to WORD-3 in
 [4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-mature-list)
 gives.
 
-A word is matched whole, never as a substring (WORD-4);
+A word is matched whole, never as a substring
+([4.1.0 WORD-4](../../../../docs/4.1.0-rules.md#rude-words));
 `matching_is_whole_word_never_substring`
 (`crates/rules-shared/src/wordlists.rs`) guards it.
 
@@ -69,15 +71,15 @@ Why these results confine `rustrict` to the mature list is in
 
 ## Rejecting a denied word as not a word
 
-A denied word produces the message every other invalid word produces. A
-player told a word is *banned* has learned where the boundary is and can probe
-it; a player told it is not in the dictionary has learned nothing.
+A denied word gets the ordinary invalid-word message, and why is
+[4.1.0 WORD-5](../../../../docs/4.1.0-rules.md#rude-words).
 
 ## Languages
 
 Both lists are drawn from English words, because only a reviewer who speaks a
 language can review its candidates. A denied word is still removed from all four
-dictionaries, German and Spanish included.
+dictionaries, German and Spanish included
+([4.1.0 WORD-1](../../../../docs/4.1.0-rules.md#rude-words)).
 
 ## Design notes
 
