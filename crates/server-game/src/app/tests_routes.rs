@@ -494,3 +494,40 @@ fn the_route_list_and_the_api_schema_agree() {
         problems.join("\n")
     );
 }
+
+const CADDYFILE: &str = include_str!("../../../../Caddyfile");
+
+/// The proxy serves the API only for the paths its `@api` matcher lists, and
+/// answers anything else with the web client's page, so a route the server
+/// has and the matcher lacks works against the server and fails in
+/// production (R17: `/open-seats`). Every route the router serves must be
+/// covered, by its first segment. The one exception is `Loopback`, the
+/// `/admin/*` routes, which the Caddyfile deliberately does not proxy: the
+/// server accepts them only from the host itself (the Caddyfile's header).
+#[test]
+fn every_public_route_is_proxied_by_the_caddyfile() {
+    let api_line = CADDYFILE
+        .lines()
+        .find(|line| line.trim_start().starts_with("@api path "))
+        .expect("the Caddyfile has an @api matcher");
+    let listed: Vec<&str> = api_line.split_whitespace().skip(2).collect();
+
+    let mut missing = Vec::new();
+    for route in routes::all() {
+        if route.access == Access::Loopback {
+            continue;
+        }
+        let mut segments = route.path.trim_start_matches('/').split('/');
+        let first = segments.next().unwrap_or_default();
+        let nested = segments.next().is_some();
+        let covered = listed.contains(&format!("/{first}/*").as_str())
+            || (!nested && listed.contains(&format!("/{first}").as_str()));
+        if !covered {
+            missing.push(route.path);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "the Caddyfile's @api matcher does not cover: {missing:?}"
+    );
+}

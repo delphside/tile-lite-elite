@@ -120,6 +120,15 @@ pub enum WaitError {
     Closed,
 }
 
+/// Why `nothing_for` did not find quiet.
+#[derive(Debug)]
+pub enum NotQuiet {
+    /// An update came.
+    Update(Box<GameUpdate>),
+    /// Every stream the client watches has ended, so quiet proves nothing.
+    Closed,
+}
+
 /// One signed-in account.
 pub struct Client {
     display_name: String,
@@ -217,11 +226,13 @@ impl Client {
         }
     }
 
-    /// Nothing comes for `within`: the update that does, if one does.
-    pub async fn nothing_for(&mut self, within: Duration) -> Result<(), Box<GameUpdate>> {
+    /// Nothing comes for `within`: the update that does, if one does, or that
+    /// the streams have ended, which is not quiet.
+    pub async fn nothing_for(&mut self, within: Duration) -> Result<(), NotQuiet> {
         match self.next_update(within).await {
-            Ok(update) => Err(Box::new(update)),
-            Err(_) => Ok(()),
+            Ok(update) => Err(NotQuiet::Update(Box::new(update))),
+            Err(WaitError::Closed) => Err(NotQuiet::Closed),
+            Err(WaitError::TimedOut) => Ok(()),
         }
     }
 

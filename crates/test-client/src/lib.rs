@@ -30,6 +30,6 @@ mod client;
 mod link;
 mod session;
 
-pub use client::{Client, NewGame, PASSWORD, WaitError};
+pub use client::{Client, NewGame, NotQuiet, PASSWORD, WaitError};
 pub use link::{ExternalLink, StreamEnd, SubscribeError};
 pub use session::{Endpoint, Session, SignInError};

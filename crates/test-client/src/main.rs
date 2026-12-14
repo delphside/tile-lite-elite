@@ -32,9 +32,6 @@ struct Args {
     /// The account's display name.
     #[arg(long, env = "TLE_TEST_USER")]
     user: String,
-    /// The account's password.
-    #[arg(long, env = "TLE_TEST_PASSWORD", hide_env_values = true)]
-    password: String,
     /// A game to watch; repeat for several. Default: every game in the list.
     #[arg(long = "game")]
     games: Vec<String>,
@@ -48,10 +45,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let args = Args::parse();
     let endpoint = Endpoint::new(args.url);
-    let session = Session::sign_in(&endpoint, &args.user, &args.password)
+    // From the environment only, never an argument: a command line is visible
+    // to every process on the machine.
+    let password = std::env::var("TLE_TEST_PASSWORD")
+        .map_err(|_| "TLE_TEST_PASSWORD is not set, or is not text")?;
+    let session = Session::sign_in(&endpoint, &args.user, &password)
         .await
         .map_err(|error| format!("sign-in failed: {error:?}"))?;
-    tracing::info!(player_id = session.player_id(), "signed in");
+    tracing::info!(player_id = session.player_id(), ?session, "signed in");
 
     let games: Vec<GameId> = if args.games.is_empty() {
         let list: Vec<api::game::GameSummaryDto> = session

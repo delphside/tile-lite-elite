@@ -167,10 +167,13 @@ async fn a_second_client_sees_every_change_the_first_makes_within_one_update() {
     })
     .await;
     assert_eq!(view.status, GameStatus::Aborted);
-    alice
-        .nothing_for(QUIET)
-        .await
-        .expect_err("Alice's own abort reaches her stream");
+    assert!(
+        matches!(
+            alice.nothing_for(QUIET).await,
+            Err(test_client::NotQuiet::Update(_))
+        ),
+        "Alice's own abort reaches her stream"
+    );
 }
 
 /// An event for one game reaches no socket of another game (71-test-wp-a).

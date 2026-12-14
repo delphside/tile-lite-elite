@@ -294,6 +294,165 @@ async fn a_creator_who_withdraws_their_own_seat_still_has_their_game() {
     );
 }
 
+/// 71-03's `Hide` row, R17: a creator's `Hide` of their own seat hides that
+/// seat only. The game leaves the creator's list when they hide it as its
+/// creator, which is allowed once it is over.
+#[tokio::test]
+async fn a_creator_hiding_their_own_seat_keeps_the_game_until_they_hide_it_as_creator() {
+    let game = invited_game().await.accepted().await;
+
+    // Waiting: withdraw the seat, then hide it.
+    accepted(
+        send_withdraw(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            ALICE_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            Some(ALICE_SEAT),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[0], Some(Creator), "waiting");
+}
+
+#[tokio::test]
+async fn a_creator_who_hid_their_seat_after_the_start_still_has_the_game_until_it_is_over() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+
+    // Alice leaves the game in play and hides her seat; the game goes on.
+    accepted(
+        send_resign(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            0,
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            Some(ALICE_SEAT),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[0], Some(Creator), "after start");
+
+    // Hiding it as its creator waits for the end.
+    let early = send_hide(
+        game.app.clone(),
+        &game.alice.session_token,
+        &game.game_id,
+        None,
+    )
+    .await;
+    assert_eq!(early.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(game.relationships().await[0], Some(Creator));
+
+    // The others leave; the game is over, and Alice hides it as its creator.
+    for (token, seat) in [(&game.bob.session_token, 1), (&game.carol.session_token, 2)] {
+        let _ = send_resign(game.app.clone(), token, &game.game_id, seat).await;
+    }
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[0], None);
+}
+
+/// A seat declined keeps its game listed (GAME-9), and the start, which drops
+/// the spent seats, takes it off the decliner's list.
+#[tokio::test]
+async fn a_decliners_game_leaves_their_list_at_the_start() {
+    let game = invited_game().await;
+    accepted(
+        send_decline(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            BOB_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send_accept(
+            game.app.clone(),
+            &game.carol.session_token,
+            &game.game_id,
+            CAROL_SEAT,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[1], Some(Participant));
+
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    assert_eq!(game.relationships().await[1], None);
+}
+
+/// GAME-12: a caller who may not chat in the game is told of no message.
+#[tokio::test]
+async fn a_decliner_is_told_of_no_message_in_a_game_they_may_not_chat_in() {
+    let game = invited_game().await;
+    accepted(
+        send_decline(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            BOB_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send_accept(
+            game.app.clone(),
+            &game.carol.session_token,
+            &game.game_id,
+            CAROL_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send_chat(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            "hello",
+        )
+        .await,
+    )
+    .await;
+
+    let carol = game.entry(&game.carol).await.expect("listed");
+    assert!(carol.last_message_received_at.is_some(), "the control");
+    let bob = game.entry(&game.bob).await.expect("listed");
+    assert_eq!(bob.last_message_received_at, None);
+}
+
 /// A player who declined and is then invited again has the game listed as an
 /// invitation to answer, not as a seat they hold or hid.
 #[tokio::test]

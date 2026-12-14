@@ -15,7 +15,10 @@ use serde::de::DeserializeOwned;
 /// How long one request may take before the server counts as unreachable.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where the server is.
+/// Where the server is: one the client reaches directly, on localhost or a
+/// local stack. Rehearsal is not: it sits behind a proxy that wants its access
+/// cookie and replaces `forwarded_for`, and its accounts must already exist;
+/// running against it waits for step 13 of #71.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     /// `http://host:port` or `https://host`, with no trailing slash.
@@ -83,12 +86,22 @@ pub enum SignInError {
 }
 
 /// One account's session on one server.
-#[derive(Debug)]
 pub struct Session {
     http: reqwest::Client,
     endpoint: Endpoint,
     player_id: String,
     token: String,
+}
+
+/// The token is a credential: it is never printed.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("endpoint", &self.endpoint)
+            .field("player_id", &self.player_id)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -247,4 +260,24 @@ pub(crate) async fn send<T: DeserializeOwned>(
     Err(SubmitError::Refused(Box::new(body.unwrap_or_else(|| {
         synthetic(status.as_u16(), "the server refused without saying why")
     }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session's `Debug` is what a log line prints, and the token in it is
+    /// a credential.
+    #[test]
+    fn a_sessions_debug_never_shows_its_token() {
+        let session = Session {
+            http: reqwest::Client::new(),
+            endpoint: Endpoint::new("http://localhost:3000"),
+            player_id: "p1".to_string(),
+            token: "a-secret-token-value".to_string(),
+        };
+        let shown = format!("{session:?}");
+        assert!(!shown.contains("a-secret-token-value"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
 }

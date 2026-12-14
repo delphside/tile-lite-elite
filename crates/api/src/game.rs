@@ -334,9 +334,12 @@ pub enum GameRelationship {
     /// You hold a seat in a game in play, and it is on turn.
     YourTurn,
     /// You hold a seat, and it is not on turn; or a seat of yours was declined
-    /// or withdrawn and you have not hidden it.
+    /// or withdrawn and you have not hidden it (it leaves your list when the
+    /// start drops the seat).
     Participant,
-    /// You created the game and hold no seat in it.
+    /// You created the game and hold no unhidden seat in it. The creator
+    /// keeps the game in their list, whatever they do with their own seat,
+    /// until they hide it as its creator, once it is over.
     Creator,
     /// A seat in the game is `Invited` with you as its addressee.
     Invited,

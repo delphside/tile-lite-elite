@@ -641,6 +641,16 @@ async fn hiding_a_game_does_not_make_its_players_deletable() {
         0,
     )
     .await;
+    // Alice created the game: hiding her seat leaves it listed, so she hides
+    // it as its creator too.
+    let hidden = send_hide(
+        app.clone(),
+        &playing.alice.session_token,
+        &playing.game.id,
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::OK);
     hide_from_my_list(app.clone(), &playing.game.id, &playing.bob.session_token, 1).await;
 
     // DEL-5. Both lists are empty, so from the outside the accounts look

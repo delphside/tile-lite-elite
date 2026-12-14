@@ -3,8 +3,8 @@ use api::game::{GameRelationship, GameStateDto, GameSummaryDto, SeatDto};
 
 /// **The caller's games** (`GET /games`): the games where a seat names them
 /// (held, or declined or withdrawn, as 71-03's `Hide` row lets them hide it)
-/// until they hide it, the games they created and hold no seat in (until they
-/// hide them), and the games where a seat is `Invited` with them as its
+/// until they hide it, the games they created (until they hide them as their
+/// creator, whatever they did with their own seat), and the games where a seat is `Invited` with them as its
 /// addressee. A seat the creator withdraws keeps its game in its player's list
 /// until that player hides it (#105); a player's own withdrawal hides it in the
 /// same change, so it leaves their list at once.
@@ -64,7 +64,8 @@ pub(crate) async fn list_games(
         summaries.push(GameSummaryDto {
             last_activity_at: last_activity.get(&dto.id).copied().unwrap_or(0),
             // The newest message this caller did not send. Their own never
-            // counts as unread.
+            // counts as unread. `view_as` leaves out the chat of a caller who
+            // may not chat here (GAME-12), so there is none to find.
             last_message_received_at: dto
                 .messages
                 .iter()
@@ -101,6 +102,8 @@ pub(crate) async fn list_games(
 /// `Withdrawn`); it keeps the game in their list until its `hidden_by_player`
 /// is set, which `Hide` does and a player's own withdrawal does at once. So
 /// the creator's withdrawal of a player's seat leaves the game where it was.
+/// The game's creator is the exception: whatever happens to their own seat,
+/// the game stays in their list until they hide it as its creator.
 /// Nothing here reads another account's seats, so no other list moves.
 fn list_relationship(
     game: &GameSession,
@@ -140,22 +143,13 @@ fn list_relationship(
     if invitation_seat.is_some() {
         return Some((GameRelationship::Invited, invitation_seat));
     }
-    let creator_shown =
-        game.creator_player_id.as_deref() == Some(caller.0.as_str()) && !game.removed_by_creator();
-    if shown > 0 {
-        // A declined or withdrawn seat not yet hidden: the creator still sees
-        // their own game as theirs.
-        let relationship = if creator_shown {
-            GameRelationship::Creator
-        } else {
-            GameRelationship::Participant
-        };
-        return Some((relationship, None));
+    // The creator keeps the game until they hide it as its creator
+    // (`Hide { seat: None }`): hiding or withdrawing their own seat never
+    // takes it off their list, before or after the start.
+    if game.creator_player_id.as_deref() == Some(caller.0.as_str()) && !game.removed_by_creator() {
+        return Some((GameRelationship::Creator, None));
     }
-    // Not seated and not invited: still shown to the one who created it (an
-    // Engine vs Engine game set up to watch) until they remove it. A creator
-    // whose seats are all hidden has hidden it.
-    (named.is_empty() && creator_shown).then_some((GameRelationship::Creator, None))
+    (shown > 0).then_some((GameRelationship::Participant, None))
 }
 
 pub(crate) async fn create_game(

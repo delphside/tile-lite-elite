@@ -50,6 +50,13 @@ async fn the_binary_logs_each_state_of_the_game_it_watches() {
         }
     };
 
+    // The sign-in line prints the whole session, `Debug` and all: the token in
+    // it is a credential and must read as redacted.
+    let signed_in = until("signed in").await;
+    assert!(
+        signed_in.contains("token: \"<redacted>\""),
+        "the session is logged with its token redacted: {signed_in}"
+    );
     until("subscribed").await;
     let opening = until("version=1").await;
     assert!(opening.contains("state"), "{opening}");
@@ -57,4 +64,8 @@ async fn the_binary_logs_each_state_of_the_game_it_watches() {
     let after = until("version=2").await;
     assert!(after.contains("ChatPosted"), "the cause is logged: {after}");
     assert!(!after.contains(PASSWORD), "a secret is never logged");
+    assert!(
+        !signed_in.contains(PASSWORD),
+        "the password is never logged"
+    );
 }

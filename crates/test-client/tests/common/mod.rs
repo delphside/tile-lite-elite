@@ -1,8 +1,10 @@
 //! The server the component tests run against: their own, started in-process
 //! on `127.0.0.1:0` with a temporary SQLite database, or, where
-//! `TLE_TEST_SERVER_URL` is set, the running server it names (localhost or
-//! Rehearsal), so the same tests cover the external transport on a real
-//! deployment.
+//! `TLE_TEST_SERVER_URL` is set, the running server it names, which the client
+//! must reach directly (localhost or a local stack), so the same tests cover
+//! the external transport on a real server. Not Rehearsal: that needs its
+//! access cookie and accounts registered beforehand, which step 13 of #71
+//! adds.
 //!
 //! The in-process server is `server_game`'s own `AppState` and router, the
 //! pair the binary serves, so it differs from a deployed one only in its

@@ -2685,6 +2685,16 @@ async fn removing_a_finished_game_hides_it_from_only_that_player() {
     )
     .await;
     assert_eq!(remove_response.status(), StatusCode::OK);
+    // Alice created the game, so hiding her seat leaves it listed: it goes
+    // when she hides it as its creator.
+    let remove_response = send_hide(
+        app.clone(),
+        &started.alice.session_token,
+        &started.game.id,
+        None,
+    )
+    .await;
+    assert_eq!(remove_response.status(), StatusCode::OK);
 
     let alice_games: Vec<api::game::GameSummaryDto> = read_json(
         send_empty_auth(
