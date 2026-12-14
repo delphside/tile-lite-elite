@@ -1,5 +1,6 @@
-// Outside tests no code in server-game may use `unsafe`: it could transmute a
-// game's guard or handle back into the lock under it (app/game_service/handle.rs).
+// Outside tests no code in server-game's library or binary may use `unsafe`: it
+// could transmute a game's guard or handle back into the lock under it
+// (app/game_service/handle.rs).
 #![cfg_attr(not(test), forbid(unsafe_code))]
 
 use std::net::SocketAddr;
