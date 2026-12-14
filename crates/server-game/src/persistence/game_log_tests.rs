@@ -174,7 +174,7 @@ async fn the_first_change_to_a_game_with_no_log_is_logged_at_the_next_version() 
     use crate::game_state::{GameCommand, Seat};
     use game_wire::{GameMessage, PlayerId};
 
-    let (pool, _file) = pool_at(9).await;
+    let (pool, _file) = pool_at(10).await;
     for name in ["alice", "bob"] {
         create_player(&pool, name, name, &format!("{name}@example.com"), "hash")
             .await
@@ -220,6 +220,7 @@ async fn the_first_change_to_a_game_with_no_log_is_logged_at_the_next_version() 
         kind: event.kind().to_string(),
         actor_id: Some("alice".to_string()),
         payload_json: "{}".to_string(),
+        activity: false,
     };
     save_game_logged(&pool, &loaded, Some(&row))
         .await

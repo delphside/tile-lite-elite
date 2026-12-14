@@ -22,8 +22,8 @@ pub enum GameCommand {
     /// A client's message, and who sent it.
     ///
     /// `apply` is a function of the game and the message, and the sender is
-    /// checked before it (71-03, *Who sent a message is checked before
-    /// `apply`*). It is here because a chat message records its author, which
+    /// checked before it (71-03: "The caller's role is checked before
+    /// `apply`, for all but three messages"). It is here because a chat message records its author, which
     /// `GameMessage::ChatPosted` does not name, and because a hide, a seat's
     /// withdrawal and an invitation's answer are the sender's own. **Every
     /// message has an account to name**: the link a message comes through knows
@@ -174,6 +174,25 @@ pub enum GameEvent {
 }
 
 impl GameEvent {
+    /// Whether the change is RET-3's activity, which the save records in
+    /// `games.last_activity_at`: a seat added, withdrawn, reordered, accepted,
+    /// declined or claimed (`InvitationPassed`), or a keep on a waiting game
+    /// (`KeepRequested` is only made of one). Never a chat, a hide, a rename or
+    /// a reminder; and a move or the start belong to the games' own reading of
+    /// activity, which is the latest move.
+    pub fn is_activity(&self) -> bool {
+        matches!(
+            self,
+            Self::SeatAdded { .. }
+                | Self::SeatWithdrawn { .. }
+                | Self::SeatsSwapped { .. }
+                | Self::InvitationAccepted { .. }
+                | Self::InvitationDeclined { .. }
+                | Self::InvitationPassed { .. }
+                | Self::KeepRequested
+        )
+    }
+
     /// The event's tag: the `kind` of its `GameEventDto`, which is the log's
     /// `kind` column. The server's own `PlayerReleased` has no DTO and is
     /// named here alone.
@@ -348,11 +367,10 @@ pub enum ApplyError {
     GameNotActiveToForceResign,
     /// An abort or force-end of a game already `Finished` or `Aborted`.
     GameOver,
-    /// A start of a game that is aborted.
-    GameNotWaiting,
-    /// An accept, decline or claim on an aborted game: the player is told why.
-    /// Checked before anything else about the invitation (71-04, *Who may
-    /// accept*).
+    /// A start, a keep, an accept, a decline or a claim on an aborted game: the
+    /// player is told why. Checked before anything else about an invitation
+    /// (71-04, *Who may accept*); only an `Active` or `Finished` game answers a
+    /// start or a keep with `InfoReason::GameAlreadyStarted`.
     GameAborted,
     /// An accept or decline by somebody the invitation was not sent to: the
     /// seat's addressee is another, or an emailed link has not been claimed.
@@ -423,12 +441,6 @@ impl From<ApplyError> for Refusal {
             ApplyError::GameOver => {
                 Refusal::new(Reason::GameAlreadyEnded, "The game has already ended")
             }
-            // No route answers it: `/start` on an aborted game has always
-            // answered with the game as it stands.
-            ApplyError::GameNotWaiting => Refusal::defect(
-                Reason::Internal,
-                "a start reached a game that cannot be started",
-            ),
             ApplyError::SeatChangeAfterStart(SeatChange::Add) => Refusal::new(
                 Reason::GameNotWaiting,
                 "Seats can only be added before the game starts",
@@ -569,7 +581,7 @@ impl GameSession {
                                 InfoReason::GameAlreadyStarted,
                             ));
                         }
-                        GameStatus::Aborted => return Err(ApplyError::GameNotWaiting),
+                        GameStatus::Aborted => return Err(ApplyError::GameAborted),
                     }
                     self.check_can_start()?;
                     self.begin(now);
@@ -589,9 +601,11 @@ impl GameSession {
                 GameMessage::SeatWithdrawn { seat } => self.withdraw_seat(seat, &sender)?,
                 GameMessage::KeepRequested => match self.status {
                     GameStatus::Waiting => GameEvent::KeepRequested,
+                    // A game that never started cannot be kept as started.
+                    GameStatus::Aborted => return Err(ApplyError::GameAborted),
                     // A keep after the start is a success that changes
                     // nothing (71-03, *One version, moved in one place*).
-                    _ => {
+                    GameStatus::Active | GameStatus::Finished => {
                         return Ok(Applied::unchanged(
                             self.version,
                             InfoReason::GameAlreadyStarted,
@@ -805,7 +819,18 @@ mod tests {
     fn a_start_for_an_aborted_game_is_refused() {
         let mut game = waiting(2);
         send(&mut game, GameMessage::Abort).unwrap();
-        refused(&mut game, GameMessage::Start, ApplyError::GameNotWaiting);
+        refused(&mut game, GameMessage::Start, ApplyError::GameAborted);
+    }
+
+    #[test]
+    fn a_keep_for_an_aborted_game_is_refused() {
+        let mut game = waiting(2);
+        send(&mut game, GameMessage::Abort).unwrap();
+        refused(
+            &mut game,
+            GameMessage::KeepRequested,
+            ApplyError::GameAborted,
+        );
     }
 
     #[test]

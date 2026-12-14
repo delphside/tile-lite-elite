@@ -176,8 +176,8 @@ async fn callers_name(state: &AppState, caller: &str) -> Result<String, ApiProbl
         .ok_or_else(|| ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired"))
 }
 
-/// **Who may send what** (71-03, *Who sent a message is checked before
-/// `apply`*), for the messages a route can tell from the game as it stands. The
+/// **Who may send what** (71-03: "The caller's role is checked before `apply`,
+/// for all but three messages"), for the messages a route can tell from the game as it stands. The
 /// rest is decided in `apply`: an invitation's addressee (so one caller wins a
 /// race for a seat), and who may chat.
 ///

@@ -663,6 +663,32 @@ async fn an_abort_and_a_force_resignation_are_the_creators() {
     assert_eq!(answer.game.status, api::GameStatus::Aborted);
 }
 
+/// With `/start` and the keep's own route gone, a creator's `Start` or keep on an
+/// aborted game reaches `apply` through `/messages`: it is a business refusal,
+/// as an accept, a decline or a claim on one is, and only an `Active` or
+/// `Finished` game answers `GameAlreadyStarted` (design authority, 2026-12-14).
+#[tokio::test]
+async fn a_start_and_a_keep_on_an_aborted_game_are_refused_as_aborted() {
+    let state = create_test_state(&test_database_url()).await;
+    let creator = register_player(build_router(state.clone()), "Edda").await;
+    let token = &creator.session_token;
+    let game_id = alices_open_game(&state, token).await;
+    accepted(send(&state, token, &game_id, M::Abort).await).await;
+    let version = version_of(&state, &game_id).await;
+    let rows = log_rows(&state, &game_id).await.len();
+
+    for message in [M::Start, M::KeepRequested] {
+        refused(
+            send(&state, token, &game_id, message).await,
+            400,
+            Reason::GameAborted,
+        )
+        .await;
+    }
+    assert_eq!(version_of(&state, &game_id).await, version);
+    assert_eq!(log_rows(&state, &game_id).await.len(), rows);
+}
+
 // ---- chat and hide ------------------------------------------------------------------
 
 #[tokio::test]
@@ -1606,4 +1632,240 @@ async fn saves_of_different_games_at_the_same_moment_all_succeed() {
             .expect("the task ran")
             .expect("the save succeeds");
     }
+}
+
+// ---- RET-3's activity ------------------------------------------------------------------
+
+async fn activity_of(state: &AppState, game_id: &str) -> i64 {
+    sqlx::query_scalar("select last_activity_at from games where id = ?1")
+        .bind(game_id)
+        .fetch_one(&state.db)
+        .await
+        .expect("the game's row")
+}
+
+/// Puts a game's `last_activity_at` back to 0, so what the next change does to
+/// it is read from the row.
+async fn forget_activity(state: &AppState, game_id: &str) {
+    sqlx::query("update games set last_activity_at = 0 where id = ?1")
+        .bind(game_id)
+        .execute(&state.db)
+        .await
+        .expect("the column is set");
+}
+
+/// RET-3's countdown reads `games.last_activity_at`, which the save writes with
+/// the snapshot: a seat added, withdrawn, reordered, accepted, declined or
+/// claimed, and a keep on a waiting game, each set it (71-test-wp-a, RET-3).
+#[tokio::test]
+async fn a_seat_change_and_a_keep_on_a_waiting_game_set_the_last_activity() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let bob = register_player(build_router(state.clone()), "Bob").await;
+    let dan = register_player(build_router(state.clone()), "Dan").await;
+    let eve = register_player(build_router(state.clone()), "Eve").await;
+    let (a, b, d, e) = (
+        &alice.session_token,
+        &bob.session_token,
+        &dan.session_token,
+        &eve.session_token,
+    );
+    let named = |name: &str| {
+        human(
+            name,
+            SeatClaim::Named {
+                display_name: name.to_string(),
+            },
+        )
+    };
+    let game_id = create(
+        &state,
+        a,
+        vec![
+            human("Alice", SeatClaim::Creator),
+            named("Bob"),
+            named("Dan"),
+            human("Open seat", SeatClaim::Open),
+            human(
+                "carol@example.com",
+                SeatClaim::Email {
+                    email: "carol@example.com".to_string(),
+                },
+            ),
+        ],
+    )
+    .await;
+    let created_at: i64 = sqlx::query_scalar("select created_at from games where id = ?1")
+        .bind(&game_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        activity_of(&state, &game_id).await,
+        created_at,
+        "a new game's last activity is its creation"
+    );
+    let seat = |n| seat_id(&state, &game_id, n);
+    let (alice_seat, bob_seat, dan_seat, open_seat, link_seat) = (
+        seat(0).await,
+        seat(1).await,
+        seat(2).await,
+        seat(3).await,
+        seat(4).await,
+    );
+    let link = invitation_of(&state, &game_id, link_seat).await;
+
+    // Each change is made with the column put back to 0, and sets it.
+    for (name, token, message) in [
+        (
+            "accepted",
+            b,
+            Some(M::InvitationAccepted { seat: bob_seat }),
+        ),
+        (
+            "declined",
+            d,
+            Some(M::InvitationDeclined { seat: dan_seat }),
+        ),
+        (
+            "added",
+            a,
+            Some(M::SeatAdded {
+                seat: NewSeatDto::Open,
+            }),
+        ),
+        (
+            "reordered",
+            a,
+            Some(M::SeatsSwapped {
+                a: alice_seat,
+                b: bob_seat,
+            }),
+        ),
+        ("withdrawn", a, Some(M::SeatWithdrawn { seat: open_seat })),
+        ("kept", a, Some(M::KeepRequested)),
+        ("claimed", e, None),
+    ] {
+        forget_activity(&state, &game_id).await;
+        let answer = match message {
+            Some(message) => send(&state, token, &game_id, message).await,
+            None => claim(&state, Some(token), &link).await,
+        };
+        assert_eq!(answer.status(), StatusCode::OK, "{name}");
+        assert!(
+            activity_of(&state, &game_id).await > 0,
+            "{name} sets last_activity_at"
+        );
+    }
+}
+
+/// And none of these does: a chat, a hide, a rename, a reminder, a refused
+/// message, a keep after the start and a move.
+#[tokio::test]
+async fn a_chat_a_hide_a_rename_a_reminder_and_a_move_leave_the_last_activity_alone() {
+    let state = create_test_state(&test_database_url()).await;
+    let (game_id, alice, bob) = game_under_way(&state).await;
+    let alice_seat = seat_id(&state, &game_id, 0).await;
+    let bob_seat = seat_id(&state, &game_id, 1).await;
+    let fixed = |state: &AppState| {
+        let state = state.clone();
+        let game_id = game_id.clone();
+        async move {
+            let at = activity_of(&state, &game_id).await;
+            assert_eq!(at, 0, "last_activity_at was put back to 0 and stayed there");
+        }
+    };
+
+    // A chat, on a game in which it is allowed.
+    forget_activity(&state, &game_id).await;
+    accepted(
+        send(
+            &state,
+            &bob,
+            &game_id,
+            M::ChatPosted {
+                body: "hello".to_string(),
+            },
+        )
+        .await,
+    )
+    .await;
+    fixed(&state).await;
+
+    // A keep after the start changes nothing.
+    accepted(send(&state, &alice, &game_id, M::KeepRequested).await).await;
+    fixed(&state).await;
+
+    // A refused message saves nothing.
+    refused(
+        send(
+            &state,
+            &bob,
+            &game_id,
+            M::SeatWithdrawn { seat: alice_seat },
+        )
+        .await,
+        403,
+        Reason::NotYourSeat,
+    )
+    .await;
+    fixed(&state).await;
+
+    // A rename of a player in the game.
+    let renamed = send_json_auth(
+        build_router(state.clone()),
+        Method::POST,
+        "/auth/update-details",
+        Some(&alice),
+        &api::UpdatePlayerDetailsRequest {
+            display_name: Some("Alicia".to_string()),
+            email: None,
+        },
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    fixed(&state).await;
+
+    // A reminder: logged, saved, and not activity.
+    {
+        let mut game = state.lock_game(&game_id).await.expect("the game");
+        game.turn_started_at = now_unix_seconds() + 1_000 - game.move_time_limit_seconds as i64;
+    }
+    assert_eq!(send_move_time_reminders(&state).await, 0);
+    assert!(
+        log_rows(&state, &game_id)
+            .await
+            .iter()
+            .any(|row| row.0 == "reminder_sent"),
+        "the reminder was recorded"
+    );
+    fixed(&state).await;
+
+    // A hide, once the game is over; a resignation that ends it comes first.
+    accepted(send(&state, &bob, &game_id, M::Resign { seat: 1 }).await).await;
+    forget_activity(&state, &game_id).await;
+    accepted(
+        send(
+            &state,
+            &bob,
+            &game_id,
+            M::Hide {
+                seat: Some(bob_seat),
+            },
+        )
+        .await,
+    )
+    .await;
+    fixed(&state).await;
+}
+
+/// A move is not RET-3's activity either: the retention countdown is for a game
+/// that has not started.
+#[tokio::test]
+async fn a_move_and_a_resignation_leave_the_last_activity_alone() {
+    let state = create_test_state(&test_database_url()).await;
+    let (game_id, alice, _bob) = game_under_way(&state).await;
+    forget_activity(&state, &game_id).await;
+    accepted(send(&state, &alice, &game_id, M::Pass { seat: 0 }).await).await;
+    assert_eq!(activity_of(&state, &game_id).await, 0);
 }

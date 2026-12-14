@@ -65,3 +65,14 @@ q() { sqlite3 "$E2E_DB_FILE" "$1"; }
   assert_equal "$(q "select count(*), count(game_id) from rating_history")" "1|0"
   assert_equal "$(q "select player_id from rating_history")" "p-real"
 }
+
+@test "refuses, removing nothing, on a database not yet at 0009" {
+  old="$BATS_TEST_TMPDIR/old.sqlite3"
+  for f in "$MIGRATIONS"/000[1-8]_*.sql; do sqlite3 "$old" < "$f"; done
+  sqlite3 "$old" "insert into players (id, display_name, display_name_folded, email, password_hash, created_at, updated_at)
+    values ('p-test', 'T-e2e-run_a', 't-e2e-run_a', 'a@example.test', 'x', 1, 1);"
+  E2E_DB_FILE="$old" run "$CLEAN"
+  assert_failure
+  assert_output --partial "not at migration 0009"
+  assert_equal "$(sqlite3 "$old" "select count(*) from players")" 1
+}

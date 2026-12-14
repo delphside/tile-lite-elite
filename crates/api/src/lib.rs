@@ -118,7 +118,9 @@ pub mod settings;
 // seat by id. The admin routes keep their own shapes. It also brings
 // `RatingPointDto.game_id` as an `Option`, `None` for a point whose game has
 // been deleted (#66; migration 0009): a changed shape, in the same unreleased
-// 3.0, so the number does not move.
+// 3.0, so the number does not move. It also brings `edition` on `RatingPointDto`
+// and `PlayerStatsDto`, which say which edition a rating is in (a rating is one
+// for each edition): additive on 3.0, a field a client reads or ignores.
 pub const API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 0 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -970,6 +972,11 @@ pub enum RatingSubjectKind {
 pub struct PlayerStatsDto {
     pub subject_kind: RatingSubjectKind,
     pub subject_id: String,
+    /// The edition `rating` is the rating in: the one the account was last
+    /// rated in (a rating is one for each edition). Empty where it has never
+    /// been rated, and `rating` is then 1500.
+    #[serde(default)]
+    pub edition: String,
     pub rating: f64,
     pub games_rated: i64,
     pub wins: i64,
@@ -988,6 +995,11 @@ pub struct RatingPointDto {
     /// a point outlives its game (RET-2), and a client is told so plainly
     /// rather than handed an ID that names nothing (#66).
     pub game_id: Option<String>,
+    /// The edition the point is a rating in: the game's `variant`. A rating is
+    /// one for each edition, so a point means nothing without it, and the
+    /// history route returns every edition's points together.
+    #[serde(default)]
+    pub edition: String,
     pub rating_after: f64,
     pub created_at: i64,
 }

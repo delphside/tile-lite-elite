@@ -196,3 +196,87 @@ async fn the_stats_read_takes_the_latest_updated_editions_rating_and_sums_the_ga
         assert_eq!(stats.games_rated, 2, "the games of both editions");
     }
 }
+
+/// A rating is one for each edition, so a point and a stats read say which
+/// (R20 question 1): the history route returns every edition's points, oldest
+/// first, each labelled, and the stats read names the edition its rating is in.
+#[tokio::test]
+async fn the_routes_label_each_rating_point_and_the_stats_rating_with_its_edition() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let unrated = register_player(app.clone(), "Cleo").await;
+    let first = rated_game_in(&app, "spicy", &alice, &bob).await;
+    let second = rated_game_in(&app, "official", &bob, &alice).await;
+    // The points' times, as they would be for games a day apart.
+    for (game, at) in [(&first, 100), (&second, 200)] {
+        sqlx::query("update rating_history set created_at = ?1 where game_id = ?2")
+            .bind(at)
+            .bind(game)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "update player_ratings set updated_at = case edition when 'spicy' then 100 else 200 end",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let token = &alice.session_token;
+    let history: Vec<api::RatingPointDto> = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            &format!("/players/{}/rating-history", alice.player_id),
+            Some(token),
+        )
+        .await,
+    )
+    .await;
+    let seen: Vec<(&str, Option<&str>)> = history
+        .iter()
+        .map(|point| (point.edition.as_str(), point.game_id.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("spicy", Some(first.as_str())),
+            ("official", Some(second.as_str()))
+        ],
+        "every edition, oldest first"
+    );
+
+    let stats: api::PlayerStatsDto = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            &format!("/players/{}/stats", alice.player_id),
+            Some(token),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(stats.edition, "official", "the one last rated");
+    let official = rows(&state, &alice.player_id)
+        .await
+        .into_iter()
+        .find(|row| row.0 == "official")
+        .unwrap();
+    assert!((stats.rating - official.1).abs() < 1e-9);
+
+    // An account never rated reads 1500 and names no edition.
+    let stats: api::PlayerStatsDto = read_json(
+        send_empty_auth(
+            app,
+            Method::GET,
+            &format!("/players/{}/stats", unrated.player_id),
+            Some(token),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!((stats.rating, stats.edition.as_str()), (1500.0, ""));
+}

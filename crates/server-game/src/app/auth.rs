@@ -2,8 +2,8 @@ use super::*;
 
 // ========== Authentication Handlers ==========
 
-/// The answer to a name a person may not have: a bot's, which ends in a space
-/// and `(bot)`.
+/// The answer to a name a person may not have: a bot's, or one that looks like
+/// it (`persistence::is_bot_display_name`).
 fn bot_name_refused() -> ApiProblem {
     ApiProblem::new(
         Reason::DisplayNameTaken,
@@ -24,8 +24,8 @@ pub(crate) async fn register_player(
         ));
     }
 
-    // A bot's name is one no person can register (71-09): it ends in a space and
-    // `(bot)`, in any case, and registration has trimmed the trailing spaces.
+    // A bot's name, or one that looks like it, is one no person can register
+    // (71-09): `is_bot_display_name` is the one place the rule is written.
     if persistence::is_bot_display_name(display_name) {
         return Err(bot_name_refused());
     }

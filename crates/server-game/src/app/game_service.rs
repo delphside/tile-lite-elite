@@ -332,6 +332,7 @@ fn log_row(
         kind: event.kind().to_string(),
         actor_id,
         payload_json: payload.expect("a game event should serialize"),
+        activity: event.is_activity(),
     }
 }
 
@@ -457,6 +458,8 @@ pub(crate) async fn create(
         actor_id: Some(creator_player_id.to_string()),
         payload_json: serde_json::to_string(&api::game::GameEventDto::Created)
             .expect("a game event should serialize"),
+        // The insert gives a new game its `last_activity_at`.
+        activity: false,
     };
     save_with_retries(state, game, Some(&row))
         .await

@@ -27,6 +27,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Unicode NFC normalization for case-insensitive display-name matching (see
 # persistence::fold_display_name) — so composed vs decomposed accents match.
 unicode-normalization = "0.1"
+# The UTS #39 confusable skeleton, so a name that only looks like a bot's is refused
+# (persistence::is_bot_display_name). MIT OR Apache-2.0; it adds unicode-script.
+unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]

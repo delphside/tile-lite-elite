@@ -616,27 +616,33 @@ mod tests {
 
     #[test]
     fn a_keep_after_the_start_succeeds_with_nothing_applied() {
-        for end in [None, Some(GameMessage::Abort)] {
-            let mut game = creators_game();
-            let id = open(&mut game);
-            accept(&mut game, "bob", id).unwrap();
-            match end {
-                None => {
-                    send(&mut game, "alice", GameMessage::Start).unwrap();
-                }
-                Some(message) => {
-                    send(&mut game, "alice", message).unwrap();
-                }
-            }
-            let before = snapshot(&game);
+        let mut game = creators_game();
+        let id = open(&mut game);
+        accept(&mut game, "bob", id).unwrap();
+        send(&mut game, "alice", GameMessage::Start).unwrap();
+        let before = snapshot(&game);
 
-            let applied = send(&mut game, "alice", GameMessage::KeepRequested).unwrap();
+        let applied = send(&mut game, "alice", GameMessage::KeepRequested).unwrap();
 
-            assert_eq!(applied.event, None, "no log row, nothing published");
-            assert_eq!(applied.info, Some(InfoReason::GameAlreadyStarted));
-            assert_eq!(applied.version, game.version());
-            assert_eq!(before, picture(&game), "no version moves");
-        }
+        assert_eq!(applied.event, None, "no log row, nothing published");
+        assert_eq!(applied.info, Some(InfoReason::GameAlreadyStarted));
+        assert_eq!(applied.version, game.version());
+        assert_eq!(before, picture(&game), "no version moves");
+    }
+
+    /// The game never started, so it is not told it did.
+    #[test]
+    fn a_keep_on_an_aborted_game_is_refused() {
+        let mut game = creators_game();
+        let id = open(&mut game);
+        accept(&mut game, "bob", id).unwrap();
+        send(&mut game, "alice", GameMessage::Abort).unwrap();
+        let before = snapshot(&game);
+
+        let refusal = send(&mut game, "alice", GameMessage::KeepRequested).unwrap_err();
+
+        assert_eq!(refusal, ApplyError::GameAborted);
+        assert_eq!(before, picture(&game));
     }
 
     #[test]

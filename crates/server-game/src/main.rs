@@ -61,6 +61,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("SUPPORT_POLL_GITHUB_TOKEN").ok(),
     );
 
+    // `--list-bot-names`: print the id and display name of every account whose
+    // name is a bot's or looks like one (`persistence::is_bot_display_name`),
+    // and exit. A read only: the database is opened read-only and not migrated
+    // (4.3.4, *Inspecting the database*).
+    if std::env::args().any(|arg| arg == "--list-bot-names") {
+        for (id, display_name) in
+            server_game::persistence::list_bot_display_names(&database_url).await?
+        {
+            println!("{id}\t{display_name}");
+        }
+        return Ok(());
+    }
+
     // `--migrate-only`: apply pending migrations and exit, without binding a
     // port or loading any games.
     //

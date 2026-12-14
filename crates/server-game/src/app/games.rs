@@ -32,7 +32,7 @@ pub(crate) async fn list_games(
         tracing::error!(%error, "failed to delete expired sessions");
     }
 
-    let last_activity = persistence::last_activity_by_game(&state.db)
+    let last_activity = persistence::last_move_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
 

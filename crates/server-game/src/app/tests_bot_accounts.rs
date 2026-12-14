@@ -166,7 +166,18 @@ async fn register(app: &Router, name: &str) -> axum::http::Response<axum::body::
 async fn no_person_can_register_or_rename_to_a_bots_name_and_other_names_succeed() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state);
-    for name in ["Zed (bot)", "Zed (Bot)", "ZED (BOT)", "Zed (bot)   "] {
+    for name in [
+        "Zed (bot)",
+        "Zed (Bot)",
+        "ZED (BOT)",
+        "Zed (bot)   ",
+        // What only looks like a bot's (71-09; the design authority, 2026-12-14).
+        "Zed(bot)",
+        "Zed (b\u{3bf}t)",        // Greek omicron
+        "Zed\u{ff08}bot\u{ff09}", // full-width brackets
+        "Zed\u{a0}(bot)",         // no-break space
+        "Zed (bot)\u{200b}",      // zero-width space
+    ] {
         let response = register(&app, name).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
         let body = String::from_utf8(
@@ -181,7 +192,14 @@ async fn no_person_can_register_or_rename_to_a_bots_name_and_other_names_succeed
     }
     // Names that only look like one are people's.
     let mut person = None;
-    for name in ["Zed(bot)", "Zed (bots)", "Zed bot", "(bot)x", "Zed (bot) x"] {
+    for name in [
+        "Zed (bots)",
+        "Zed bot",
+        "(bot)x",
+        "Zed (bot) x",
+        "Bottom",
+        "Robot",
+    ] {
         let response = register(&app, name).await;
         assert_eq!(response.status(), StatusCode::OK, "{name:?}");
         person = Some(read_json::<api::PlayerSessionDto>(response).await);
@@ -189,7 +207,7 @@ async fn no_person_can_register_or_rename_to_a_bots_name_and_other_names_succeed
 
     // A rename is refused in the same way.
     let person = person.unwrap();
-    for name in ["Yan (bot)", "Yan (BOT)  "] {
+    for name in ["Yan (bot)", "Yan (BOT)  ", "Yan(bot)", "Yan (b\u{3bf}t)"] {
         let response = send_json_auth(
             app.clone(),
             Method::POST,
@@ -590,12 +608,11 @@ fn a_bots_name_is_matched_in_any_case_and_with_trailing_spaces() {
         ("greedy-v1 (Bot)", Some("greedy-v1")),
         ("Fred (BOT)   ", Some("Fred")),
         ("Fred  (bot)", Some("Fred")),
-        ("Fred(bot)", None),
-        ("(bot)", None),
+        ("é (bot)", Some("é")),
         ("Fred (bots)", None),
         ("Fred", None),
-        ("é (bot)", Some("é")),
-        ("日本語(bot)", None),
+        ("Bottom", None),
+        ("Robot", None),
     ] {
         assert_eq!(persistence::bot_name_stem(name), stem, "{name:?}");
         assert_eq!(
@@ -604,6 +621,113 @@ fn a_bots_name_is_matched_in_any_case_and_with_trailing_spaces() {
             "is_bot_display_name and the stem agree on {name:?}"
         );
     }
+}
+
+/// The one rule (71-09; design authority, 2026-12-14): the name's skeleton, after
+/// NFKC and with all whitespace removed, ends in `(bot)`.
+#[test]
+fn a_name_that_only_looks_like_a_bots_is_one() {
+    for name in [
+        "Alice (bot)",
+        "Alice(bot)",
+        "(bot)",
+        "日本語(bot)",
+        "Alice (b\u{3bf}t)",        // Greek omicron
+        "Alice (b\u{43e}t)",        // Cyrillic o
+        "Alice\u{ff08}bot\u{ff09}", // full-width brackets
+        "Alice\u{ff08}\u{ff22}\u{ff2f}\u{ff34}\u{ff09}",
+        "Alice\u{a0}(bot)",
+        "Alice\u{3000}(bot)\u{a0}",
+        "Alice (bot)\u{200b}",
+        "Alice ( bot )",
+        // Upper-case look-alikes, folded before the skeleton.
+        "Alice (B\u{39f}T)", // Greek capital omicron
+        "Alice (B\u{41e}T)", // Cyrillic capital o
+        "Alice\u{ff08}\u{ff22}\u{ff2f}\u{ff34}\u{ff09}",
+        // Whitespace NFKC leaves alone, which the rule removes all the same.
+        "Alice\t(bot)",
+        "Alice\u{2028}(bot)",
+        "Alice\u{1680}(bot)\u{85}",
+        "Alice (b\tot)",
+    ] {
+        assert!(persistence::is_bot_display_name(name), "{name:?}");
+    }
+    for name in [
+        "Bottom",
+        "Alice (bots)",
+        "Robot",
+        "Alice",
+        "bot",
+        "Alice (bot) x",
+        "(bot)x",
+        "Alice (b0t)",
+    ] {
+        assert!(!persistence::is_bot_display_name(name), "{name:?}");
+    }
+    // A stem is read only from a name written as a bot's account is.
+    for name in ["Alice(bot)", "Alice (b\u{3bf}t)", "Alice\u{a0}(bot)"] {
+        assert_eq!(persistence::bot_name_stem(name), None, "{name:?}");
+    }
+}
+
+/// The read of production before 1.0.0 (`server --list-bot-names`) lists every
+/// name the rule matches and changes nothing.
+#[tokio::test]
+async fn the_read_of_bot_names_lists_the_matching_accounts_and_changes_nothing() {
+    let (pool, file) = pool_at(9).await;
+    for (id, name) in [
+        ("a", "Alice"),
+        ("b", "Bob (b\u{3bf}t)"),
+        ("c", "Cy(bot)"),
+        ("d", "Dee (bots)"),
+        ("e", "Eve (bot)"),
+    ] {
+        sqlx::query(
+            "insert into players (id, display_name, display_name_folded, created_at, updated_at)
+             values (?1, ?2, ?2, 1, 1)",
+        )
+        .bind(id)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let before: i64 = sqlx::query_scalar("select count(*) from players")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let found = persistence::list_bot_display_names(&file.url())
+        .await
+        .unwrap();
+    let ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["b", "c", "e"]);
+    assert_eq!(found[0].1, "Bob (b\u{3bf}t)");
+
+    // Not migrated, not created, not written: 0009 is still the last, and a
+    // path with no database is an error rather than a new file.
+    let pool = sqlx::SqlitePool::connect(&file.url()).await.unwrap();
+    let version: i64 = sqlx::query_scalar("select max(version) from _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(version, 9);
+    let after: i64 = sqlx::query_scalar("select count(*) from players")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let missing = std::env::temp_dir().join(format!(
+        "tile-lite-elite-none-{}.sqlite3",
+        uuid::Uuid::new_v4()
+    ));
+    assert!(
+        persistence::list_bot_display_names(&format!("sqlite://{}", missing.display()))
+            .await
+            .is_err()
+    );
+    assert!(!missing.exists(), "no database file was made");
 }
 
 #[tokio::test]

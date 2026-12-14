@@ -150,16 +150,11 @@ fn parse_entry(raw: &str) -> Result<Entry, BotListError> {
         Some((name, tail)) => (name.trim(), Some(tail.trim())),
         None => (raw, None),
     };
-    if !persistence::is_bot_display_name(name) {
-        return Err(malformed());
-    }
+    // A bot's account is named as `bot_name_stem` reads it: a name that only
+    // looks like one (`is_bot_display_name`) names no account of a listed bot.
+    let stem = persistence::bot_name_stem(name).ok_or_else(malformed)?;
     let (engine, level) = match tail {
-        None => (
-            persistence::bot_name_stem(name)
-                .map(str::to_string)
-                .ok_or_else(malformed)?,
-            None,
-        ),
+        None => (stem.to_string(), None),
         Some(tail) => match tail.split_once(':') {
             Some((engine, level)) => (
                 engine.trim().to_string(),

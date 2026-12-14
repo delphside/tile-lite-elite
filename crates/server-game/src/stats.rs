@@ -351,7 +351,8 @@ async fn account_of_subject(
 /// ([`account_of_subject`]).
 ///
 /// A rating is one for each edition, and this shows the one the account was last
-/// rated in, with the games rated across every edition. 1500 where it has none.
+/// rated in, named in `edition`, with the games rated across every edition. 1500
+/// and an empty edition where it has none.
 pub async fn get_subject_stats(
     pool: &Pool<Sqlite>,
     subject_kind: &str,
@@ -396,19 +397,20 @@ pub async fn get_subject_stats(
     .await?
     .get(0);
 
-    let rating_row = sqlx::query(
-        "select
-            (select rating from player_ratings where player_id = ?1
-             order by updated_at desc, edition limit 1),
-            coalesce((select sum(games_rated) from player_ratings where player_id = ?1), 0)",
+    let last_rated: Option<(f64, String)> = sqlx::query_as(
+        "select rating, edition from player_ratings where player_id = ?1
+         order by updated_at desc, edition limit 1",
+    )
+    .bind(&account)
+    .fetch_optional(pool)
+    .await?;
+    let (rating, edition) = last_rated.unwrap_or((DEFAULT_RATING, String::new()));
+    let games_rated: i64 = sqlx::query_scalar(
+        "select coalesce(sum(games_rated), 0) from player_ratings where player_id = ?1",
     )
     .bind(&account)
     .fetch_one(pool)
     .await?;
-    let rating = rating_row
-        .get::<Option<f64>, _>(0)
-        .unwrap_or(DEFAULT_RATING);
-    let games_rated: i64 = rating_row.get(1);
 
     Ok(api::PlayerStatsDto {
         subject_kind: if subject_kind == "player" {
@@ -417,6 +419,7 @@ pub async fn get_subject_stats(
             api::RatingSubjectKind::Engine
         },
         subject_id: subject_id.to_string(),
+        edition,
         rating,
         games_rated,
         wins,
@@ -440,8 +443,8 @@ pub async fn get_rating_history(
         .await?
         .unwrap_or_default();
     let rows = sqlx::query(
-        "select game_id, rating_after, created_at from rating_history
-         where player_id = ?1 order by created_at",
+        "select game_id, rating_after, created_at, edition from rating_history
+         where player_id = ?1 order by created_at, rowid",
     )
     .bind(account)
     .fetch_all(pool)
@@ -451,6 +454,7 @@ pub async fn get_rating_history(
         .into_iter()
         .map(|row| api::RatingPointDto {
             game_id: row.get(0),
+            edition: row.get(3),
             rating_after: row.get(1),
             created_at: row.get(2),
         })

@@ -48,15 +48,26 @@ in number order. The tables they create are in
   rename), creates the tables with their foreign keys, copies what is kept and
   drops the `*_old` tables. It renames `game_invitations.seat_number` to
   `seat_id` (the column holds a seat's id, which it never was a number of),
-  drops `game_participants.kind`, `.display_name` and `.engine_id` and
-  `game_messages.display_name`, and adds `idx_rating_history_game_id`, so
+  changes `game_participants`' key (`id` dropped, `seat_id` added, the key now
+  (`game_id`, `seat_id`)), drops `game_participants.kind`, `.display_name` and
+  `.engine_id` and `game_messages.display_name`, and adds `idx_rating_history_game_id`, so
   deleting a game does not scan `rating_history`: it is in 0009 itself, as 0009
   is not deployed anywhere yet. It **deletes every game** and what is keyed to one,
-  makes an account (no address, no password) for each engine that has ratings,
+  makes an account (no address, no password) for each engine that has ratings or rating history,
   and keys ratings by account and edition. It stops, leaving the database at
   0008, naming the account, for a player already holding a bot's name
   (`<engine> (bot)`), for a trigger or a view, or for a foreign key that a copy
   breaks. `0008_game_events.sql` is not edited: 0009 rebuilds the table it made.
+
+## Migrations that are additive, and have no reader yet
+
+- **`0010_activity_and_the_rest_of_the_storage_columns.sql`** adds
+  `games.last_activity_at` (backfilled with `created_at`; the game's save writes
+  it for RET-3's activity), `players.stats_private`, the tables
+  `push_subscriptions` and `notification_preferences` with their foreign keys,
+  and `idx_game_invitations_invited_email`. Only `last_activity_at` has code
+  behind it: the rest are 71-08's *Database* table, built now because every
+  schema change the project needs ships in 1.0.0 (D64).
 
 Rolling back across any migration, additive or not, restores the database from
 the snapshot taken before it

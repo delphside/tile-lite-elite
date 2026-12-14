@@ -154,7 +154,7 @@ pub(crate) async fn admin_delete_user(
         let created_at = persistence::created_at_by_game(&state.db)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let last_activity = persistence::last_activity_by_game(&state.db)
+        let last_activity = persistence::last_move_by_game(&state.db)
             .await
             .map_err(ApiProblem::from_sqlx)?;
 
@@ -337,7 +337,7 @@ pub(crate) async fn admin_list_games(
     let created_at = persistence::created_at_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    let last_activity = persistence::last_activity_by_game(&state.db)
+    let last_activity = persistence::last_move_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
 
@@ -425,7 +425,7 @@ pub(crate) async fn admin_force_end_game(
     let created_at = persistence::created_at_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    let last_activity = persistence::last_activity_by_game(&state.db)
+    let last_activity = persistence::last_move_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
     tracing::warn!(game_id, "admin: game force-ended");

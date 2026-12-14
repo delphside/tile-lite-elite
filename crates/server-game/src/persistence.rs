@@ -16,6 +16,8 @@ use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
 pub(crate) mod game_log_tests;
 #[cfg(test)]
 mod migration_0009_tests;
+#[cfg(test)]
+mod migration_0010_tests;
 mod snapshot_seats;
 use snapshot_seats::{
     LegacyGame, LegacyParticipant, PersistedSeat, SCHEMA_VERSION, seats_from_legacy,
@@ -288,6 +290,9 @@ pub struct GameLogRow {
     pub actor_id: Option<String>,
     /// The event as `GameEventDto` serialises it.
     pub payload_json: String,
+    /// Whether the change is RET-3's activity, which the save records in
+    /// `games.last_activity_at` in the same transaction: `GameEvent::is_activity`.
+    pub activity: bool,
 }
 
 /// A game's state, saved on its own: for a game that has no change to log.
@@ -329,9 +334,9 @@ pub async fn save_game_logged(
 
     sqlx::query(
         "insert into games (
-            id, created_at, started_at, ended_at, status, variant, language, board_layout,
-            turn_number, current_seat, winner_seat, random_seed, snapshot_json
-        ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            id, created_at, last_activity_at, started_at, ended_at, status, variant, language,
+            board_layout, turn_number, current_seat, winner_seat, random_seed, snapshot_json
+        ) values (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
         on conflict(id) do update set
             started_at = coalesce(excluded.started_at, games.started_at),
             ended_at = coalesce(excluded.ended_at, games.ended_at),
@@ -363,6 +368,17 @@ pub async fn save_game_logged(
     .bind(snapshot_json)
     .execute(&mut *tx)
     .await?;
+
+    // RET-3's activity, and nothing else: a chat, a hide, a rename or a
+    // reminder saves the game and leaves this alone. A new game's row has it
+    // from the insert above, as `created_at`.
+    if log.is_some_and(|row| row.activity) {
+        sqlx::query("update games set last_activity_at = ?2 where id = ?1")
+            .bind(&session.id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     sqlx::query("delete from game_participants where game_id = ?1")
         .bind(&session.id)
@@ -682,11 +698,13 @@ pub async fn list_terminal_game_ids_older_than(
         .collect())
 }
 
-/// Last-activity timestamp per game id: the most recent move's `created_at`,
+/// The latest move's time per game id: the most recent move's `created_at`,
 /// falling back to the game's own `created_at` if no moves have been made
-/// yet. Used to power the games-list panel without needing a dedicated
-/// `updated_at` column on `games`.
-pub async fn last_activity_by_game(
+/// yet. What the games list and the admin listing call a game's last activity.
+/// It is a different reading from `games.last_activity_at`, which is RET-3's
+/// (a seat or a keep on a game not yet started; the retention countdown reads
+/// it) and which a move never sets.
+pub async fn last_move_by_game(
     pool: &Pool<Sqlite>,
 ) -> Result<std::collections::HashMap<String, i64>, sqlx::Error> {
     let rows = sqlx::query(
@@ -708,7 +726,7 @@ pub async fn last_activity_by_game(
 }
 
 /// `created_at` per game id — a separate lookup rather than a field on
-/// `GameSession` itself, same reasoning as `last_activity_by_game`: nothing
+/// `GameSession` itself, same reasoning as `last_move_by_game`: nothing
 /// in the in-memory session model needs it, only the admin listing does.
 pub async fn created_at_by_game(
     pool: &Pool<Sqlite>,
@@ -971,20 +989,44 @@ impl PlayerRecord {
 /// The suffix that makes a display name a bot's: a space and `(bot)`.
 const BOT_NAME_SUFFIX: &str = " (bot)";
 
-/// Whether a display name is a bot's: it ends in a space and `(bot)`, compared
-/// folded and with trailing spaces trimmed (71-09). No player can register or
-/// rename to one, so a bot's name never clashes with a person's.
+/// What a name is compared as when the rule asks whether it ends in `(bot)`:
+/// NFKC (full-width letters and brackets, no-break spaces), case folded (by
+/// `to_lowercase`, which agrees with Unicode's default folding for every letter
+/// of `bot`, and is done before the skeleton, which maps a capital `O` to `0`), the
+/// UTS #39 confusable skeleton (a Greek omicron reads as an `o`, and the
+/// invisible characters it ignores go), and then every whitespace character
+/// removed, so that no spacing hides the suffix.
+fn bot_name_skeleton(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let lowered = name.nfkc().collect::<String>().to_lowercase();
+    unicode_security::confusable_detection::skeleton(&lowered)
+        .filter(|c| !c.is_whitespace())
+        .collect()
+}
+
+/// Whether a display name is a bot's or looks like one: its skeleton
+/// ([`bot_name_skeleton`]) ends in `(bot)`. So `Alice (bot)`, `Alice(bot)`,
+/// `Alice (BOT)  `, `Alice (bοt)` (Greek omicron), `Alice（bot）` (full-width)
+/// and `Alice\u{a0}(bot)` all are, and `Bottom`, `Alice (bots)` and `Robot` are
+/// not (71-09; the design authority, 2026-12-14). No player can register or
+/// rename to one, so a bot's name never clashes with a person's and a name that
+/// only looks like a bot's cannot defeat the rule. **The one place the rule is
+/// written**: registration, rename, the bot list and the reading of an account
+/// row all ask it, and [`bot_name_stem`] asks it first.
 pub fn is_bot_display_name(name: &str) -> bool {
-    fold_display_name(name)
-        .trim_end_matches(' ')
-        .ends_with(BOT_NAME_SUFFIX)
+    bot_name_skeleton(name).ends_with(&bot_name_skeleton("(bot)"))
 }
 
 /// What precedes a bot's ` (bot)` in its display name (the engine's id for the
-/// account the migration makes): the suffix is matched in any case and with
-/// trailing spaces, as [`is_bot_display_name`] does, and the spaces before it
-/// are dropped. `None` for a name that is not a bot's.
+/// account the migration makes), for a name that is a bot's by
+/// [`is_bot_display_name`] and is written as a bot's account is: a space, then
+/// `(bot)` in any case, then trailing spaces. The spaces before the suffix are
+/// dropped. `None` for any other name, a look-alike (`Alice(bot)`,
+/// `Alice (bοt)`) included: that is refused as a name, and is no engine's.
 pub fn bot_name_stem(name: &str) -> Option<&str> {
+    if !is_bot_display_name(name) {
+        return None;
+    }
     let trimmed = name.trim_end_matches(' ');
     let cut = trimmed.len().checked_sub("(bot)".len())?;
     if !trimmed.is_char_boundary(cut) || !trimmed[cut..].eq_ignore_ascii_case("(bot)") {
@@ -992,6 +1034,33 @@ pub fn bot_name_stem(name: &str) -> Option<&str> {
     }
     let stem = &trimmed[..cut];
     stem.ends_with(' ').then(|| stem.trim_end_matches(' '))
+}
+
+/// Every account whose display name is a bot's or looks like one, as
+/// `(id, display_name)`, oldest first: what the read of production before the
+/// 1.0.0 deploy lists (`server --list-bot-names`, 4.3.4). **A read only**: the
+/// database is opened read-only, is not migrated and is not created, so nothing
+/// in it changes. A name a person registered before the rule was widened is
+/// found here, and renaming such a person is the owner's decision.
+pub async fn list_bot_display_names(
+    database_url: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    let options = SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(false)
+        .read_only(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("select id, display_name from players order by created_at, id")
+            .fetch_all(&pool)
+            .await?;
+    pool.close().await;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, name)| is_bot_display_name(name))
+        .collect())
 }
 
 /// The display name of the account a listed engine's bot plays under:

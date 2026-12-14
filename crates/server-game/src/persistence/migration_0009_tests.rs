@@ -146,7 +146,7 @@ async fn populated() -> (Pool<Sqlite>, TempDatabase) {
 async fn it_runs_on_an_empty_database() {
     let (pool, _file) = pool_at(8).await;
     migrate(&pool).await.expect("0009 applies");
-    assert_eq!(applied_schema_version(&pool).await.unwrap(), Some(9));
+    assert_eq!(applied_schema_version(&pool).await.unwrap(), Some(10));
     assert_eq!(count(&pool, "players").await, 0);
     let violations: i64 = sqlx::query_scalar("select count(*) from pragma_foreign_key_check")
         .fetch_one(&pool)
@@ -271,7 +271,7 @@ async fn every_connection_of_the_servers_pool_enforces_foreign_keys() {
 async fn a_populated_database_keeps_its_players_and_ratings_and_loses_its_games() {
     let (pool, _file) = populated().await;
     migrate(&pool).await.expect("0009 applies");
-    assert_eq!(applied_schema_version(&pool).await.unwrap(), Some(9));
+    assert_eq!(applied_schema_version(&pool).await.unwrap(), Some(10));
 
     // Games, and everything keyed to one, are gone; a reset token is not copied.
     for table in [
@@ -471,7 +471,7 @@ async fn what_the_migration_leaves_alone_keeps_its_rows() {
     migrate(&pool).await.expect("0009 applies");
     assert_eq!(count(&pool, "database_size_history").await, 1);
     assert_eq!(count(&pool, "engine_profiles").await, profiles + 1);
-    assert_eq!(count(&pool, "_sqlx_migrations").await, 9);
+    assert_eq!(count(&pool, "_sqlx_migrations").await, 10);
 }
 
 #[tokio::test]

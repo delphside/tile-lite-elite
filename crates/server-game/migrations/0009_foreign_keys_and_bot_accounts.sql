@@ -29,11 +29,10 @@
 -- **What it does not build.** 71-08's *Database* table lists columns and tables
 -- no code reads or writes yet. `games.version` and its siblings, and the seat's
 -- `state`, `invitation_id` and `hidden_by_player`, are not columns at all: they
--- stay in `snapshot_json`. What still comes in a migration after this one, with
--- the code that uses it, is `players.stats_private`, `push_subscriptions`,
--- `notification_preferences`, the invited-address index and
--- `games.last_activity_at`. It keeps `game_events` as 0008 made it, with `kind`
--- and `payload_json`.
+-- stay in `snapshot_json`. What comes in the migration after this one, 0010, is
+-- `games.last_activity_at`, `players.stats_private`, `push_subscriptions`,
+-- `notification_preferences` and the invited-address index. It keeps
+-- `game_events` as 0008 made it, with `kind` and `payload_json`.
 --
 -- **A string a migration cannot raise.** SQLite's `raise()` takes only a
 -- literal, so a refusal that must name the account or the object uses

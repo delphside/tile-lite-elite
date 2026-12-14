@@ -4,7 +4,7 @@ set -euo pipefail
 # e2e-clean.sh — remove Playwright E2E test data from the local dev database.
 #
 # Deletes every player whose display_name starts with the test prefix
-# (default "e2e-"), plus the games they took part in; the foreign keys'
+# (default "T-e2e-"), plus the games they took part in; the foreign keys'
 # cascades remove the rows that depend on them. Safe to run any time — it only
 # ever touches prefixed test data. Runs automatically as the Playwright global teardown; also runnable by
 # hand (`./scripts/develop/e2e-clean.sh`) or via `npm run clean` from e2e/.
@@ -45,6 +45,15 @@ fi
 if [[ ! -f "$DB" ]]; then
     echo "e2e-clean: no database at $DB (nothing to do)"
     exit 0
+fi
+
+# **Refuse a database that is not at 0009 yet.** The cascades below are 0009's: on
+# an older schema the `delete from games` leaves the rows keyed to it and the
+# `delete from players` leaves sessions and ratings, and the line below would
+# still say it removed them. `sessions` has a foreign key only from 0009 on.
+if [[ "$(sqlite3 "$DB" "select count(*) from pragma_foreign_key_list('sessions');")" == 0 ]]; then
+    echo "e2e-clean: ${DB#"$REPO_DIR"/} is not at migration 0009 (sessions has no foreign key), so its cascades are not there; start the server on it to migrate it first. Nothing was removed." >&2
+    exit 1
 fi
 
 # Escape any single quotes in the prefix for safe inlining into the LIKE.
