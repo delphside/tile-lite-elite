@@ -1,3 +1,7 @@
+// Outside tests no code in `app` may use `unsafe`: it could transmute a game's
+// guard back into the lock under it (game_service/handle.rs).
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;

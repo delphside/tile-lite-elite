@@ -709,7 +709,9 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
 /// other `#[cfg(test)]` item is read, so a file's code after its first test
 /// item is still scanned. `//` comments and `/* */` block comments (nested, and
 /// over several lines) are left out, and spaces. It does not read raw strings
-/// (`r#"..."#`), so a brace or comment mark inside one would mislead it.
+/// (`r#"..."#`), and it counts braces line by line, so a brace or comment mark
+/// inside a raw string, or a brace inside a string over several lines, would
+/// mislead it.
 fn code_without_test_modules(source: &str) -> String {
     let source = without_comments(source);
     let mut code = String::new();
@@ -876,6 +878,7 @@ mod tests {
     fn t() { let s = "{"; let c = '{'; let q = '\''; cut_me(); }
 }
 fn after() { /* a } brace */ keep_after(); /* cut_comment(); */ }
+/* a /* nested */ cut_nested(); */ fn after_nested() { keep_nested(); }
 // cut_line_comment();
 "#;
     let code = code_without_test_modules(source);
@@ -889,6 +892,14 @@ fn after() { /* a } brace */ keep_after(); /* cut_comment(); */ }
     assert!(
         !code.contains("cut_comment") && !code.contains("cut_line_comment"),
         "comments are left out"
+    );
+    assert!(
+        !code.contains("cut_nested"),
+        "a nested block comment is cut whole"
+    );
+    assert!(
+        code.contains("keep_nested()"),
+        "the code after a nested comment is read"
     );
     assert!(!code.contains("modtests"), "the out-of-line module is cut");
 }
