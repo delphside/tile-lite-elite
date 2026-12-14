@@ -381,6 +381,66 @@ async fn a_creator_who_hid_their_seat_after_the_start_still_has_the_game_until_i
     assert_eq!(game.relationships().await[0], None);
 }
 
+/// R18: once the game is over, a creator who played in it takes it off their
+/// list with one `Hide` of their own seat, as with `Hide { seat: None }`; no
+/// other player's list moves.
+#[tokio::test]
+async fn a_creator_who_played_a_finished_game_hides_it_with_their_own_seat_once() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    for (token, seat) in [(&game.bob.session_token, 1), (&game.carol.session_token, 2)] {
+        accepted(send_resign(game.app.clone(), token, &game.game_id, seat).await).await;
+    }
+    let before = game.relationships().await;
+    assert_eq!(before[0], Some(Participant), "Alice still holds her seat");
+
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            Some(ALICE_SEAT),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(
+        game.relationships().await,
+        [None, before[1], before[2]],
+        "Alice's list loses the game and nobody else's changes"
+    );
+}
+
+/// R18: the creator who withdrew and hid their own seat while the game was
+/// `Waiting` still has it listed once it is started.
+#[tokio::test]
+async fn a_creator_who_withdrew_and_hid_their_seat_still_has_the_game_after_the_start() {
+    let game = invited_game().await.accepted().await;
+    accepted(
+        send_withdraw(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            ALICE_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            Some(ALICE_SEAT),
+        )
+        .await,
+    )
+    .await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    assert_eq!(game.relationships().await[0], Some(Creator));
+}
+
 /// A seat declined keeps its game listed (GAME-9), and the start, which drops
 /// the spent seats, takes it off the decliner's list.
 #[tokio::test]

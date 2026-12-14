@@ -612,7 +612,7 @@ impl GameSession {
                     None => return Ok(Applied::nothing(self.version)),
                 },
                 GameMessage::Hide { seat } => {
-                    let event = self.hide(seat)?;
+                    let event = self.hide(seat, sender.as_ref())?;
                     // One player's own list, not what any client is shown.
                     visible = false;
                     event

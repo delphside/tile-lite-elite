@@ -52,7 +52,7 @@ req() {
 check_matcher() {
   start_caddy "$1"
   for path in /health /engines /engines/stockfish/stats /engines/stockfish/rating-history \
-    /auth/login /games /games/abc /players/abc/stats /invitations/abc/preview \
+    /auth/login /games /games/abc /open-seats /players/abc/stats /invitations/abc/preview \
     /dictionaries/sowpods; do
     assert_equal "$path $(req "$path")" "$path api"
   done

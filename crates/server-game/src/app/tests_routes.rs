@@ -496,38 +496,81 @@ fn the_route_list_and_the_api_schema_agree() {
 }
 
 const CADDYFILE: &str = include_str!("../../../../Caddyfile");
+const CADDYFILE_PREVIEW: &str = include_str!("../../../../Caddyfile.preview");
 
 /// The proxy serves the API only for the paths its `@api` matcher lists, and
 /// answers anything else with the web client's page, so a route the server
 /// has and the matcher lacks works against the server and fails in
-/// production (R17: `/open-seats`). Every route the router serves must be
-/// covered, by its first segment. The one exception is `Loopback`, the
-/// `/admin/*` routes, which the Caddyfile deliberately does not proxy: the
-/// server accepts them only from the host itself (the Caddyfile's header).
+/// production (R17: `/open-seats`; R18: the same in `Caddyfile.preview`). In
+/// both files, every route the router serves must be covered as Caddy
+/// matches: `/x` is the path `/x` only, and `/x/*` the paths under it, so a
+/// route with no nested path needs the exact `/x` entry. The one exception is
+/// `Loopback`, the `/admin/*` routes, which the Caddyfile deliberately does
+/// not proxy: the server accepts them only from the host itself. No such
+/// route may be covered.
 #[test]
 fn every_public_route_is_proxied_by_the_caddyfile() {
-    let api_line = CADDYFILE
+    for (name, file) in [
+        ("Caddyfile", CADDYFILE),
+        ("Caddyfile.preview", CADDYFILE_PREVIEW),
+    ] {
+        let missing = uncovered_routes(file, &routes::all());
+        assert!(
+            missing.is_empty(),
+            "{name}'s @api matcher does not cover, or wrongly covers: {missing:?}"
+        );
+    }
+}
+
+/// The routes `caddyfile`'s `@api` matcher gets wrong: a public one it does
+/// not cover, or a `Loopback` one it covers.
+fn uncovered_routes(caddyfile: &str, all: &[Route]) -> Vec<&'static str> {
+    let api_line = caddyfile
         .lines()
         .find(|line| line.trim_start().starts_with("@api path "))
-        .expect("the Caddyfile has an @api matcher");
+        .expect("the file has an @api matcher");
     let listed: Vec<&str> = api_line.split_whitespace().skip(2).collect();
+    let covers = |path: &str| {
+        listed.iter().any(|entry| match entry.strip_suffix("/*") {
+            Some(prefix) => path.starts_with(&format!("{prefix}/")),
+            None => *entry == path,
+        })
+    };
 
-    let mut missing = Vec::new();
-    for route in routes::all() {
-        if route.access == Access::Loopback {
-            continue;
-        }
-        let mut segments = route.path.trim_start_matches('/').split('/');
-        let first = segments.next().unwrap_or_default();
-        let nested = segments.next().is_some();
-        let covered = listed.contains(&format!("/{first}/*").as_str())
-            || (!nested && listed.contains(&format!("/{first}").as_str()));
-        if !covered {
-            missing.push(route.path);
+    let mut wrong = Vec::new();
+    for route in all {
+        // A path parameter stands for one segment: `{id}` is checked as `x`.
+        let concrete = route
+            .path
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    "x"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if covers(&concrete) != (route.access != Access::Loopback) {
+            wrong.push(route.path);
         }
     }
-    assert!(
-        missing.is_empty(),
-        "the Caddyfile's @api matcher does not cover: {missing:?}"
-    );
+    wrong
+}
+
+/// R18: `/x/*` does not cover `/x`, as Caddy matches, so a matcher with
+/// `/open-seats/*` and not `/open-seats` is refused; and a covered `Loopback`
+/// route is too.
+#[test]
+fn the_route_check_matches_as_caddy_does() {
+    let all = routes::all();
+    assert!(uncovered_routes(CADDYFILE, &all).is_empty());
+
+    let wrong_form = CADDYFILE.replace(" /open-seats ", " /open-seats/* ");
+    assert!(wrong_form.contains("/open-seats/*"));
+    assert_eq!(uncovered_routes(&wrong_form, &all), vec!["/open-seats"]);
+
+    let loopback_covered = CADDYFILE.replace(" /games ", " /admin/* /games ");
+    assert!(!uncovered_routes(&loopback_covered, &all).is_empty());
 }

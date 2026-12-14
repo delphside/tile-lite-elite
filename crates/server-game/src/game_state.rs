@@ -278,9 +278,9 @@ pub struct GameSession {
     /// list — the `creator_player_id` counterpart to `Seat::hidden_by_player`.
     /// Belongs to the game itself rather than to any seat because an unseated
     /// creator (e.g. an Engine vs Engine game set up to watch) has no seat to
-    /// carry the flag; a seated creator's hide goes on their own seat instead,
-    /// same as any other participant. Private: only `apply` sets it (a `Hide`
-    /// with no seat); read through [`GameSession::removed_by_creator`].
+    /// carry the flag. Private: only `apply` sets it (a creator's `Hide`, with
+    /// their own seat or none, once the game is over); read through
+    /// [`GameSession::removed_by_creator`].
     removed_by_creator: bool,
     pub random_seed: u64,
     pub rules: VariantRules,

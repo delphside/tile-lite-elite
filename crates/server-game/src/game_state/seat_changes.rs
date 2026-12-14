@@ -221,33 +221,39 @@ impl GameSession {
     }
 
     /// Hides the game from one player's list: a flag on their seat, or on the
-    /// game for a creator who holds none. Only once they are no longer playing
-    /// in it: their seat is declined, withdrawn or departed, or the game is
-    /// over. It changes nobody's view, so no counter moves.
-    pub(super) fn hide(&mut self, seat: Option<SeatId>) -> Result<GameEvent, ApplyError> {
+    /// game for its creator. Only once they are no longer playing in it: their
+    /// seat is declined, withdrawn or departed, or the game is over. The
+    /// creator's hide once the game is over, with their own seat or with none,
+    /// marks the game as well, so it leaves their list; before it is over a
+    /// creator's seat-hide hides only that seat. It changes nobody's view, so
+    /// no counter moves.
+    pub(super) fn hide(
+        &mut self,
+        seat: Option<SeatId>,
+        sender: Option<&PlayerId>,
+    ) -> Result<GameEvent, ApplyError> {
         let over = matches!(self.status, GameStatus::Finished | GameStatus::Aborted);
-        match seat {
-            Some(id) => {
-                let held = self
-                    .seats
-                    .iter_mut()
-                    .find(|held| held.id == id)
-                    .ok_or(ApplyError::UnknownSeatId(id))?;
-                let finished_with = matches!(
-                    held.state,
-                    SeatState::Declined | SeatState::Withdrawn | SeatState::Departed { .. }
-                );
-                if !over && !finished_with {
-                    return Err(ApplyError::GameNotOver);
-                }
-                held.hidden_by_player = true;
+        let by_creator = sender
+            .is_some_and(|player| self.creator_player_id.as_deref() == Some(player.0.as_str()));
+        if let Some(id) = seat {
+            let held = self
+                .seats
+                .iter_mut()
+                .find(|held| held.id == id)
+                .ok_or(ApplyError::UnknownSeatId(id))?;
+            let finished_with = matches!(
+                held.state,
+                SeatState::Declined | SeatState::Withdrawn | SeatState::Departed { .. }
+            );
+            if !over && !finished_with {
+                return Err(ApplyError::GameNotOver);
             }
-            None => {
-                if !over {
-                    return Err(ApplyError::GameNotOver);
-                }
-                self.removed_by_creator = true;
-            }
+            held.hidden_by_player = true;
+        } else if !over {
+            return Err(ApplyError::GameNotOver);
+        }
+        if over && (seat.is_none() || by_creator) {
+            self.removed_by_creator = true;
         }
         Ok(GameEvent::SeatHidden { seat })
     }

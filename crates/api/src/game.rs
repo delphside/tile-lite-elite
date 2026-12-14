@@ -70,7 +70,10 @@ pub enum GameMessageDto {
     ChatPosted {
         body: String,
     },
-    /// `None`: a creator who holds no seat.
+    /// Takes the game off the sender's list. `Some`: their own seat, once
+    /// they are no longer playing in it. `None`: the game itself, the
+    /// creator's once it is over. A creator's `Some(own)` once it is over
+    /// does the same as `None`; before then it hides only the seat.
     Hide {
         seat: Option<u32>,
     },
@@ -339,7 +342,7 @@ pub enum GameRelationship {
     Participant,
     /// You created the game and hold no unhidden seat in it. The creator
     /// keeps the game in their list, whatever they do with their own seat,
-    /// until they hide it as its creator, once it is over.
+    /// until the game is over and they hide it, with their own seat or none.
     Creator,
     /// A seat in the game is `Invited` with you as its addressee.
     Invited,
