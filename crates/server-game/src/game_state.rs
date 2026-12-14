@@ -1627,6 +1627,36 @@ mod tests {
         assert!(!game.may_chat(&PlayerId("mallory".to_string())));
     }
 
+    /// GAME-12: a decliner may not chat, and may again once the creator gives
+    /// them a new `Invited` seat in the same game.
+    #[test]
+    fn a_player_who_declined_chats_again_once_given_a_new_invited_seat() {
+        let mut game = two_human_game(Some("carol"));
+        let bob = PlayerId("bob".to_string());
+        game.seats[1].state = SeatState::Declined;
+        assert!(!game.may_chat(&bob));
+        assert!(chat(&mut game, "bob", "hello").is_err());
+
+        let added = GameCommand::sent_by(
+            Some(PlayerId("carol".to_string())),
+            GameMessage::SeatAdded {
+                seat: game_wire::NewSeat::ByName {
+                    display_name: "bob".to_string(),
+                },
+            },
+        )
+        .resolving(Resolved {
+            player: Some(bob.clone()),
+            display_name: "bob".to_string(),
+            engine_id: None,
+        });
+        game.apply(added, NOW).expect("the creator adds a seat");
+
+        assert!(game.may_chat(&bob), "bob is the addressee of a new seat");
+        chat(&mut game, "bob", "hello again").expect("and may post");
+        assert_eq!(game.messages.len(), 1);
+    }
+
     #[test]
     fn post_chat_message_rejects_an_empty_body() {
         let mut game = two_human_game(Some("alice"));

@@ -1,0 +1,362 @@
+//! `GET /games`: whose list a game is in (#105; 71-03, *One version, moved in
+//! one place* and the `Hide` row), driven through the routes as a client does.
+//!
+//! The rule, from the documents and not from the code: a seat names its player
+//! while they hold it and after they declined it or were withdrawn from it; it
+//! keeps the game in that player's list until the player hides it with
+//! `Hide { seat: Some }`; a player's own withdrawal hides it in the same change;
+//! and nothing one player does moves another player's list.
+
+use super::tests::{
+    create_test_state, read_json, register_player, send_empty_auth, send_json_auth,
+    test_database_url,
+};
+use super::tests_send::*;
+use super::*;
+use api::game::{GameRelationship, GameSummaryDto};
+use api::{CreateGameRequest, CreateSeatRequest, SeatClaim, SeatKind};
+use axum::http::Method;
+
+struct Three {
+    app: Router,
+    game_id: String,
+    alice: api::PlayerSessionDto,
+    bob: api::PlayerSessionDto,
+    carol: api::PlayerSessionDto,
+}
+
+const ALICE_SEAT: u32 = 0;
+const BOB_SEAT: u32 = 1;
+const CAROL_SEAT: u32 = 2;
+
+/// Alice creates a game for herself, Bob and Carol, and invites the two by
+/// name: every seat is as listed, `Waiting`, with the two invitations unanswered.
+async fn invited_game() -> Three {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state);
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let seat = |name: &str, claim| CreateSeatRequest {
+        kind: SeatKind::Human,
+        display_name: name.to_string(),
+        engine_id: None,
+        claim: Some(claim),
+    };
+    let named = |name: &str| SeatClaim::Named {
+        display_name: name.to_string(),
+    };
+    let created: api::game::GameStateDto = read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            &CreateGameRequest {
+                seats: vec![
+                    seat("Alice", SeatClaim::Creator),
+                    seat("Bob", named("Bob")),
+                    seat("Carol", named("Carol")),
+                ],
+                seed: Some(42),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    Three {
+        app,
+        game_id: created.id,
+        alice,
+        bob,
+        carol,
+    }
+}
+
+impl Three {
+    /// Both invitations accepted: the game is `Waiting` with three claimed
+    /// seats.
+    async fn accepted(self) -> Self {
+        for (token, seat) in [
+            (&self.bob.session_token, BOB_SEAT),
+            (&self.carol.session_token, CAROL_SEAT),
+        ] {
+            accepted(send_accept(self.app.clone(), token, &self.game_id, seat).await).await;
+        }
+        self
+    }
+
+    /// Alice, Bob and Carol's lists, as `(relationship)` of this game, in that
+    /// order: `None` where it is not listed.
+    async fn relationships(&self) -> [Option<GameRelationship>; 3] {
+        let mut told = [None; 3];
+        for (slot, player) in told.iter_mut().zip([&self.alice, &self.bob, &self.carol]) {
+            *slot = self.entry(player).await.map(|game| game.relationship);
+        }
+        told
+    }
+
+    async fn entry(&self, player: &api::PlayerSessionDto) -> Option<GameSummaryDto> {
+        let listed: Vec<GameSummaryDto> = read_json(
+            send_empty_auth(
+                self.app.clone(),
+                Method::GET,
+                "/games",
+                Some(&player.session_token),
+            )
+            .await,
+        )
+        .await;
+        listed.into_iter().find(|game| game.id == self.game_id)
+    }
+}
+
+use GameRelationship::{Creator, Invited, Participant, YourTurn};
+
+#[tokio::test]
+async fn a_seat_the_creator_withdraws_keeps_its_game_in_its_players_list_until_they_hide_it() {
+    let game = invited_game().await.accepted().await;
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), Some(Participant), Some(Participant)]
+    );
+
+    accepted(
+        send_withdraw(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            BOB_SEAT,
+        )
+        .await,
+    )
+    .await;
+
+    // Bob did not withdraw: the game is still his to see, with his seat spent.
+    let bobs = game.entry(&game.bob).await.expect("still in Bob's list");
+    assert_eq!(bobs.relationship, Participant);
+    assert!(
+        bobs.seats
+            .iter()
+            .any(|seat| seat.id == BOB_SEAT && seat.state == api::game::SeatStateDto::Withdrawn),
+        "the list shows the seat as withdrawn"
+    );
+    // Nobody else's list moved.
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), Some(Participant), Some(Participant)]
+    );
+
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            Some(BOB_SEAT),
+        )
+        .await,
+    )
+    .await;
+
+    // Hidden by its player: it leaves Bob's list and nobody else's.
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), None, Some(Participant)]
+    );
+}
+
+#[tokio::test]
+async fn a_player_withdrawing_from_their_own_seat_has_the_game_leave_their_list_at_once() {
+    let game = invited_game().await.accepted().await;
+
+    accepted(
+        send_withdraw(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            BOB_SEAT,
+        )
+        .await,
+    )
+    .await;
+
+    // In the same change, with no hide sent.
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), None, Some(Participant)]
+    );
+}
+
+#[tokio::test]
+async fn a_seat_declined_keeps_its_game_in_its_players_list_until_they_hide_it() {
+    let game = invited_game().await;
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), Some(Invited), Some(Invited)]
+    );
+
+    accepted(
+        send_decline(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            BOB_SEAT,
+        )
+        .await,
+    )
+    .await;
+
+    let bobs = game.entry(&game.bob).await.expect("still in Bob's list");
+    assert_eq!(bobs.relationship, Participant);
+    assert_eq!(bobs.invitation_seat, None, "nothing is left to answer");
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), Some(Participant), Some(Invited)]
+    );
+
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            Some(BOB_SEAT),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), None, Some(Invited)]
+    );
+}
+
+#[tokio::test]
+async fn a_seat_departed_from_a_game_in_play_keeps_it_listed_until_the_player_hides_it() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    // Alice is on turn in seat 0, and a seat may resign when it is not.
+    assert_eq!(
+        game.relationships().await,
+        [Some(YourTurn), Some(Participant), Some(Participant)]
+    );
+
+    accepted(send_resign(game.app.clone(), &game.bob.session_token, &game.game_id, 1).await).await;
+
+    // Two seats still play, so the game goes on, and Bob's departed seat keeps
+    // it in his list.
+    assert_eq!(
+        game.relationships().await,
+        [Some(YourTurn), Some(Participant), Some(Participant)]
+    );
+
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            Some(BOB_SEAT),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(
+        game.relationships().await,
+        [Some(YourTurn), None, Some(Participant)]
+    );
+}
+
+/// The seat Alice holds is never touched by any of this, and her own seat's
+/// withdrawal does not hide her game from her either: she still created it.
+#[tokio::test]
+async fn a_creator_who_withdraws_their_own_seat_still_has_their_game() {
+    let game = invited_game().await.accepted().await;
+
+    accepted(
+        send_withdraw(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            ALICE_SEAT,
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(
+        game.relationships().await,
+        [Some(Creator), Some(Participant), Some(Participant)]
+    );
+}
+
+/// A player who declined and is then invited again has the game listed as an
+/// invitation to answer, not as a seat they hold or hid.
+#[tokio::test]
+async fn a_decliner_invited_again_finds_the_new_invitation_in_their_list() {
+    let game = invited_game().await;
+    accepted(
+        send_decline(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            BOB_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send_add_seat(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            api::game::NewSeatDto::ByName {
+                display_name: "Bob".to_string(),
+            },
+        )
+        .await,
+    )
+    .await;
+
+    let bobs = game.entry(&game.bob).await.expect("listed");
+    assert_eq!(bobs.relationship, Invited);
+    assert_eq!(bobs.invitation_seat, Some(3));
+}
+
+/// The list's seats carry no rack, whatever the viewer holds (`rack` is always
+/// `None` there): a started game, where the caller's own rack is visible in
+/// `GET /games/{id}`, lists its seats without one.
+#[tokio::test]
+async fn a_listed_game_carries_no_rack() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+
+    // The game itself shows Alice her own rack, so there is one to leak.
+    let full: api::game::GameStateDto = read_json(
+        send_empty_auth(
+            game.app.clone(),
+            Method::GET,
+            &format!("/games/{}", game.game_id),
+            Some(&game.alice.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        full.seats.iter().any(|seat| seat.rack.is_some()),
+        "the control: the game's own read shows the caller a rack"
+    );
+
+    for player in [&game.alice, &game.bob, &game.carol] {
+        let listed = game.entry(player).await.expect("listed");
+        assert_eq!(listed.seats.len(), 3);
+        assert!(
+            listed.seats.iter().all(|seat| seat.rack.is_none()),
+            "a listed seat carries no rack"
+        );
+    }
+}

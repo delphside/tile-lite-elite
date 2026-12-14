@@ -71,6 +71,8 @@ mod tests_errors;
 #[cfg(test)]
 mod tests_event_stream;
 #[cfg(test)]
+mod tests_game_list;
+#[cfg(test)]
 mod tests_game_lock;
 #[cfg(test)]
 mod tests_game_service;

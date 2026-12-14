@@ -8,7 +8,7 @@ use api::{CreateSeatRequest, GameStatus, SeatClaim, SeatKind};
 use dioxus::prelude::*;
 use std::collections::HashMap;
 
-const DEFAULT_ENGINE_ID: &str = "greedy-v1";
+pub(crate) const DEFAULT_ENGINE_ID: &str = "greedy-v1";
 
 /// Whole hours in a move time limit, rounded down. The form takes its default
 /// and bounds from the server's own limits (`api::settings`) through this, so

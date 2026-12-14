@@ -113,7 +113,7 @@ jobs:
         run: >
           cargo fmt
           -p api -p engine-core -p rules-shared -p game-wire
-          -p server-game -p admin-cli -p tile-lite-elite-ui
+          -p server-game -p admin-cli -p tile-lite-elite-ui -p test-client
           --check
 
       # This repository's own Python tests, on the standard library's runner

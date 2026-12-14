@@ -2943,7 +2943,7 @@ async fn add_seat(
 ) -> Result<GameStateDto, String> {
     let seat = match (kind, claim) {
         (SeatKind::Engine, _) => NewSeatDto::Bot {
-            player_id: "greedy-v1".to_string(),
+            player_id: crate::components::games_panel::DEFAULT_ENGINE_ID.to_string(),
         },
         (SeatKind::Human, Some(SeatClaim::Named { display_name })) => {
             NewSeatDto::ByName { display_name }

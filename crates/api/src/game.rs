@@ -333,7 +333,8 @@ pub struct ChatMessageDto {
 pub enum GameRelationship {
     /// You hold a seat in a game in play, and it is on turn.
     YourTurn,
-    /// You hold a seat, and it is not on turn.
+    /// You hold a seat, and it is not on turn; or a seat of yours was declined
+    /// or withdrawn and you have not hidden it.
     Participant,
     /// You created the game and hold no seat in it.
     Creator,

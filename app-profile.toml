@@ -63,6 +63,8 @@ non_shipping = [
   # a generator with a human step, built by hand and never by the Dockerfile:
   # Application Tooling (programme applications/tile-lite-elite/3.1.2)
   'crates/wordlist-tools/',
+  # the test client: WP A's drivers, test code like e2e/, never built by the Dockerfile
+  'crates/test-client/',
   'LICENSE',
   '\.gitignore$',
   '\.markdownlint',
