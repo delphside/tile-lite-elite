@@ -17,7 +17,8 @@ fn bot_name_refused() -> ApiProblem {
 /// are read from their settings, never written into a message.
 fn display_name_refused(refusal: DisplayNameRefusal) -> ApiProblem {
     use api::settings::{
-        DISPLAY_NAME_MAX_GRAPHEMES, DISPLAY_NAME_MIN_GRAPHEMES, DISPLAY_NAME_PUNCTUATION,
+        DISPLAY_NAME_MAX_CODE_POINTS, DISPLAY_NAME_MAX_GRAPHEMES, DISPLAY_NAME_MIN_GRAPHEMES,
+        DISPLAY_NAME_PUNCTUATION,
     };
     match refusal {
         DisplayNameRefusal::Length { graphemes } => {
@@ -34,6 +35,17 @@ fn display_name_refused(refusal: DisplayNameRefusal) -> ApiProblem {
             )
             .with_violation("display_name", graphemes as u64, limit as u64)
         }
+        DisplayNameRefusal::CodePoints { code_points } => ApiProblem::new(
+            Reason::DisplayNameLength,
+            format!(
+                "User ID must be {DISPLAY_NAME_MIN_GRAPHEMES} to {DISPLAY_NAME_MAX_GRAPHEMES} characters, made of at most {DISPLAY_NAME_MAX_CODE_POINTS} Unicode code points"
+            ),
+        )
+        .with_violation(
+            "display_name_code_points",
+            code_points as u64,
+            DISPLAY_NAME_MAX_CODE_POINTS as u64,
+        ),
         DisplayNameRefusal::Character(_) => {
             let marks: Vec<String> = DISPLAY_NAME_PUNCTUATION
                 .iter()
@@ -392,10 +404,22 @@ pub(crate) async fn update_player_details(
     {
         return Err(ApiProblem::new(Reason::EmailBlank, "Email cannot be blank"));
     }
-    let display_name = request.display_name.as_deref().map(map_display_name);
+    // The account as it is now: a name sent back exactly as stored (the form
+    // always sends the current name with a changed email) is not a rename, so a
+    // name set before the rules, which may break them, never blocks an email
+    // change. Only a name that differs is mapped and held to the rules.
+    let stored = persistence::get_player_by_id(&state.db, &player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?;
+    let renamed_from = stored.map(|player| player.display_name);
+    let display_name = request
+        .display_name
+        .as_deref()
+        .filter(|sent| Some(*sent) != renamed_from.as_deref())
+        .map(map_display_name);
     let display_name = display_name.as_deref();
     let email = request.email.as_deref().map(str::trim);
-    if display_name.is_none() && email.is_none() {
+    if request.display_name.is_none() && email.is_none() {
         return Err(ApiProblem::new(
             Reason::NothingToUpdate,
             "Nothing to update",
@@ -424,12 +448,6 @@ pub(crate) async fn update_player_details(
             "That User ID is already taken",
         ));
     }
-
-    // The name before the change: a rename to the same name tells no game.
-    let renamed_from = persistence::get_player_by_id(&state.db, &player_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .map(|player| player.display_name);
 
     // Same race as registration — #380 R5.
     persistence::update_player_details(&state.db, &player_id, display_name, email)

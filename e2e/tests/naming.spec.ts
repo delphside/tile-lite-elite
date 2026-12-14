@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { accountName, runPrefixFor, SUITE_PREFIX } from '../naming';
+import { accountName, MAX_NAME_LENGTH, runPrefixFor, SUITE_PREFIX } from '../naming';
 
 // Pure assertions about how a test account is named (#252 R1). No browser and
 // no server: these are properties of a string, and they are here rather than
@@ -52,5 +52,24 @@ test.describe('test account naming', () => {
     const earlier = runPrefixFor(now.toString(36));
     const later = runPrefixFor((now + 60_000).toString(36));
     expect([later, earlier].sort()).toEqual([earlier, later]);
+  });
+
+  test('every base the suite uses gives a name a display name may have', () => {
+    // The shape of a real run id: eight base36 characters of timestamp and two
+    // random ones (global-setup.ts). The bases are every `uniqueName(...)` call
+    // in the specs, the widest `rack<width>` and `w<width>` included.
+    const runId = `${Date.now().toString(36)}zz`;
+    const bases = [
+      'abortstg', 'b67', 'bot', 'dd', 'empty', 'exch', 'guest', 'host', 'login',
+      'logout', 'newtab', 'ntabstay', 'pwstay', 'pwtab', 'rack1024', 'w1024', 'reg',
+      'reload', 'rm', 'rmstage', 'sel', 'staged', 'stay', 'switch',
+    ];
+    for (const base of bases) {
+      expect(accountName(runId, base).length, base).toBeLessThanOrEqual(MAX_NAME_LENGTH);
+    }
+  });
+
+  test('a base too long for the limit is refused here, not by the server', () => {
+    expect(() => accountName('12345678zz', 'abortstage')).toThrow(/over the 30/);
   });
 });

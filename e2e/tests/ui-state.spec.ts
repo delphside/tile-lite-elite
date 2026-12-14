@@ -148,7 +148,7 @@ async function stageOneTile(page: Page) {
 // deploy.sh judges that run, so a red suite here would block every release.
 test.fixme('aborting a game clears the move being composed', async ({ page }) => {
   test.slow();
-  await register(page, uniqueName('abortstage'));
+  await register(page, uniqueName('abortstg'));
   await startBotGame(page);
   await stageOneTile(page);
 

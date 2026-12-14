@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod display_name;
 pub mod game;
 pub mod settings;
 

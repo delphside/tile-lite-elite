@@ -227,7 +227,10 @@ pub async fn connect(database_url: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
 /// two passes (each to a value no name has, then to its own) so the unique index
 /// never sees two rows with one value part-way. Returns how many rows changed.
 pub async fn rebuild_display_name_folds(pool: &Pool<Sqlite>) -> Result<usize, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    // `BEGIN IMMEDIATE`, as the app's other read-then-write transactions: it
+    // takes the write lock before anything is read, so a deploy's rebuild waits
+    // for a writer instead of failing with a busy database mid-transaction.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let rows: Vec<(String, String, Option<String>)> =
         sqlx::query_as("select id, display_name, display_name_folded from players order by id")
             .fetch_all(&mut *tx)
@@ -244,7 +247,10 @@ pub async fn rebuild_display_name_folds(pool: &Pool<Sqlite>) -> Result<usize, sq
             .collect();
         return Err(sqlx::Error::Protocol(format!(
             "display names collide under the current fold, so the unique index cannot be \
-             rebuilt; nothing was changed; accounts (ids) that fold to one name: {}",
+             rebuilt; nothing was changed; accounts (IDs) that fold to one name: {}. Rename \
+             all but one of each group directly in the database (`update players set \
+             display_name = '<new name>' where id = '<id>'`; the fold is rebuilt from \
+             `display_name` at the next start), then start again",
             described.join("; ")
         )));
     }

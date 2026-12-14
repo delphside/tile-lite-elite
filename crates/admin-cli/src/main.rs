@@ -860,8 +860,10 @@ fn check_response(
 /// terminal and type it somewhere.
 /// Turn a display name or an account id into an id.
 ///
-/// `display_name` is `not null unique` in the schema, so a name identifies
-/// exactly one account — which is what makes accepting either safe. The
+/// A name is compared as the server compares it
+/// (`api::display_name::fold_display_name`): `display_name_folded` is unique in
+/// the schema, so a name, however typed, identifies exactly one account, which
+/// is what makes accepting either safe. The
 /// admin API only takes ids, so a name is resolved here by listing users
 /// rather than by adding a lookup endpoint for one caller.
 ///
@@ -884,13 +886,22 @@ fn resolve_user(
     .json()
     .map_err(fmt_err)?;
 
-    match users
-        .iter()
-        .find(|candidate| candidate.display_name == user)
-    {
+    match find_user_by_name(&users, user) {
         Some(found) => Ok(found.id.clone()),
         None => Ok(user.to_string()),
     }
+}
+
+/// The user whose display name is `name`, compared as the server compares
+/// names: both folded, so case, spacing and compatibility forms do not matter.
+fn find_user_by_name<'a>(
+    users: &'a [api::AdminPlayerSummaryDto],
+    name: &str,
+) -> Option<&'a api::AdminPlayerSummaryDto> {
+    let wanted = api::display_name::fold_display_name(name);
+    users
+        .iter()
+        .find(|candidate| api::display_name::fold_display_name(&candidate.display_name) == wanted)
 }
 
 fn generate_password() -> String {
@@ -905,6 +916,40 @@ fn generate_password() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user(id: &str, display_name: &str) -> api::AdminPlayerSummaryDto {
+        api::AdminPlayerSummaryDto {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            email: String::new(),
+            created_at: 0,
+            last_seen_at: None,
+            rating: None,
+            games_rated: 0,
+        }
+    }
+
+    #[test]
+    fn a_name_is_found_as_the_server_compares_names() {
+        // The server's unique key is the fold, so the tool must find an account
+        // by case, spacing, a full-width form or an invisible character.
+        let users = [user("a", "José Garcia"), user("b", "ＪＯＨＮ")];
+        for typed in [
+            "josé garcia",
+            "  JOSÉ   Garcia ",
+            "Jos\u{e9}\u{200B} Garcia",
+        ] {
+            assert_eq!(
+                find_user_by_name(&users, typed).map(|u| u.id.as_str()),
+                Some("a")
+            );
+        }
+        assert_eq!(
+            find_user_by_name(&users, "john").map(|u| u.id.as_str()),
+            Some("b")
+        );
+        assert!(find_user_by_name(&users, "nobody").is_none());
+    }
 
     #[test]
     fn formats_an_epoch_second_as_a_utc_date_time() {

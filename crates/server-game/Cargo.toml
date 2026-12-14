@@ -24,17 +24,9 @@ tower-http = { version = "0.6", features = ["cors", "trace", "set-header", "catc
 tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-# Unicode NFC/NFKC normalization for the display-name pipeline (see
-# display_name) — so composed vs decomposed accents, and compatibility forms
-# such as full-width letters, are one name.
+# Unicode NFKC, for the bot look-alike check's skeleton (persistence::
+# is_bot_display_name); the display-name pipeline itself is in the `api` crate.
 unicode-normalization = "0.1"
-# Unicode general categories (UAX #44): which characters a display name
-# removes (format and control) and allows (letters and numbers). Already in the
-# lock through unicode-bidi's dependents; MIT OR Apache-2.0.
-unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
-# Grapheme clusters (UAX #29), the unit a display name's length is counted in.
-# Already in the lock; MIT OR Apache-2.0.
-unicode-segmentation = "1"
 # The UTS #39 confusable skeleton, so a name that only looks like a bot's is refused
 # (persistence::is_bot_display_name). MIT OR Apache-2.0; it adds unicode-script.
 unicode-security = "0.1"

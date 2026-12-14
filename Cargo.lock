@@ -112,6 +112,9 @@ version = "0.11.1"
 dependencies = [
  "serde",
  "serde_json",
+ "unicode-normalization",
+ "unicode-properties",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -4801,9 +4804,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
- "unicode-properties",
  "unicode-security",
- "unicode-segmentation",
  "uuid",
 ]
 

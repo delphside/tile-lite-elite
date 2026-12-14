@@ -29,14 +29,23 @@ pub const MAX_MOVE_TIME_LIMIT_SECONDS: u64 = 40 * 24 * 60 * 60;
 /// Fewest grapheme clusters (UAX #29) a display name may have, after mapping.
 ///
 /// Two, so a name is never a single mark and a roster entry is never a bare
-/// letter. A product choice (D47), not a measurement.
+/// letter. A product choice, not a measurement.
 pub const DISPLAY_NAME_MIN_GRAPHEMES: usize = 2;
 
 /// Most grapheme clusters a display name may have, after mapping.
 ///
 /// Long enough for a full name with spaces, short enough that a roster and
-/// the top bar lay out. A judgement (D47), the number most likely to change.
+/// the top bar lay out. A judgement, the number most likely to change.
 pub const DISPLAY_NAME_MAX_GRAPHEMES: usize = 30;
+
+/// Most code points a display name may have, after mapping, whatever the
+/// grapheme count.
+///
+/// A cap on what a name costs to store and to process, since a long run of
+/// combining or Hangul-joining characters is one grapheme cluster (UAX #29) and
+/// so passes the grapheme limit. Four times the grapheme limit: room for a name
+/// whose letters each carry a few marks, with no real name near it.
+pub const DISPLAY_NAME_MAX_CODE_POINTS: usize = 120;
 
 /// The punctuation a display name may hold beside letters, digits and the
 /// space: a hyphen, an apostrophe, a full stop and an underscore.
@@ -57,8 +66,28 @@ pub const RESERVED_DISPLAY_NAMES: [&str; 7] = [
 /// What a display name may be, in words: the hint under the registration and
 /// rename forms, built from the settings above so it cannot disagree with them.
 pub fn display_name_rule_hint() -> String {
+    let marks: Vec<String> = DISPLAY_NAME_PUNCTUATION
+        .iter()
+        .map(char::to_string)
+        .collect();
     format!(
         "{DISPLAY_NAME_MIN_GRAPHEMES} to {DISPLAY_NAME_MAX_GRAPHEMES} characters: letters, \
-         digits, spaces, and - ' . _ (at least one letter or digit)"
+         digits, spaces, and {} (at least one letter or digit)",
+        marks.join(" ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hint_names_the_bounds_and_every_allowed_mark_from_the_settings() {
+        let hint = display_name_rule_hint();
+        assert!(hint.contains(&DISPLAY_NAME_MIN_GRAPHEMES.to_string()));
+        assert!(hint.contains(&DISPLAY_NAME_MAX_GRAPHEMES.to_string()));
+        for mark in DISPLAY_NAME_PUNCTUATION {
+            assert!(hint.contains(mark), "the hint lacks {mark:?}: {hint}");
+        }
+    }
 }

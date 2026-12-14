@@ -91,11 +91,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // `--migrate-only`: apply pending migrations and exit, without binding a
+    // `--migrate-only`: apply pending migrations and the display-name fold
+    // rebuild (`persistence::connect` runs both) and exit, without binding a
     // port or loading any games.
     //
-    // Exists so a deploy can find out whether this build's migrations apply
-    // to the live database *before* it becomes the live server. Migrations
+    // Exists so a deploy can find out whether this build's migrations and
+    // fold rebuild apply to the live database *before* it becomes the live server. Migrations
     // otherwise run as a side effect of startup, which fuses two questions
     // that want separate answers: "does the schema change work" and "does
     // the new version serve traffic". Fused, a failing migration takes the
@@ -113,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!(
             database_url,
             schema_version = version.unwrap_or(0),
-            "migrations applied; exiting (--migrate-only)"
+            "migrations and fold rebuild applied; exiting (--migrate-only)"
         );
         return Ok(());
     }

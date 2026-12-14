@@ -217,6 +217,130 @@ async fn a_stored_name_that_breaks_the_rules_still_signs_in() {
     }
 }
 
+/// A grandfathered account, written straight to the table as one from before the
+/// rules is, signed in; returns its session token.
+async fn grandfathered(app: &Router, state: &AppState, name: &str) -> String {
+    persistence::create_player(
+        &state.db,
+        "old-id",
+        name,
+        "old@example.com",
+        &super::auth::hash_password("pw-pw-pw").unwrap(),
+    )
+    .await
+    .unwrap();
+    let (status, body) = call(
+        app,
+        "/auth/login",
+        None,
+        json!({"display_name": name, "password": "pw-pw-pw", "stay_logged_in": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{name:?}: {body}");
+    body["session_token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn an_account_whose_stored_name_breaks_the_rules_can_change_its_email() {
+    // The form always sends the current name with a changed email. A stored
+    // name of one character (too short) or holding a zero-width space (which
+    // mapping would remove) is not a rename, so it is not held to the rules.
+    for name in ["J", "Zed\u{200b}", "Ad@min", "Staff"] {
+        let (app, state) = fresh().await;
+        let token = grandfathered(&app, &state, name).await;
+        let (status, body) = call(
+            &app,
+            "/auth/update-details",
+            Some(&token),
+            json!({"display_name": name, "email": "new@example.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name:?}: {body}");
+        assert_eq!(body["display_name"], name, "stored name unchanged");
+        assert_eq!(body["email"], "new@example.com");
+        let stored: String = sqlx::query_scalar("select display_name from players")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(stored, name);
+    }
+}
+
+#[tokio::test]
+async fn a_grandfathered_account_renaming_to_another_name_is_held_to_the_rules() {
+    let (app, state) = fresh().await;
+    let token = grandfathered(&app, &state, "J").await;
+    for (name, reason) in [
+        ("K", "DISPLAY_NAME_LENGTH"),
+        ("Ad@min", "DISPLAY_NAME_CHARACTERS"),
+    ] {
+        let (status, body) = call(
+            &app,
+            "/auth/update-details",
+            Some(&token),
+            json!({"display_name": name, "email": "new@example.com"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+        assert_eq!(body["reason"], reason, "{name}");
+    }
+    let (status, body) = call(
+        &app,
+        "/auth/update-details",
+        Some(&token),
+        json!({"display_name": "Jay"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["display_name"], "Jay");
+}
+
+#[tokio::test]
+async fn a_typographic_apostrophe_is_stored_as_the_plain_one() {
+    let (app, state) = fresh().await;
+    let (status, body) = register(&app, "O\u{2019}Brien", 1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["display_name"], "O'Brien");
+    let stored: String = sqlx::query_scalar("select display_name from players")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, "O'Brien");
+    // Typed either way, it is the one name.
+    assert_eq!(
+        register(&app, "O'Brien", 2).await.1["reason"],
+        "DISPLAY_NAME_TAKEN"
+    );
+}
+
+#[tokio::test]
+async fn a_chain_of_code_points_is_refused_as_length_with_the_cap_read_from_the_settings() {
+    let (app, _) = fresh().await;
+    let (status, body) = register(&app, &format!("a{}", "\u{1100}".repeat(5003)), 1).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["reason"], "DISPLAY_NAME_LENGTH");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{}", api::settings::DISPLAY_NAME_MAX_CODE_POINTS)),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn a_hangul_filler_is_removed_not_kept_as_a_letter() {
+    let (app, _) = fresh().await;
+    let (status, body) = register(&app, "Bob\u{3164}", 1).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["display_name"], "Bob");
+    let (_, body) = register(&app, "\u{3164}\u{ffa0}", 2).await;
+    assert_eq!(
+        body["reason"], "DISPLAY_NAME_LENGTH",
+        "nothing is left of it"
+    );
+}
+
 #[tokio::test]
 async fn search_folds_the_prefix_and_returns_the_name_as_stored() {
     let (app, _) = fresh().await;
@@ -328,6 +452,10 @@ async fn a_collision_under_the_new_fold_stops_the_rebuild_with_the_ids_and_chang
         "{message}"
     );
     assert!(!message.contains("id-three"), "{message}");
+    assert!(
+        message.contains("Rename all but one") && message.contains("directly in the database"),
+        "the error names the remedy: {message}"
+    );
     assert_eq!(folds(&state.db).await, before, "nothing was changed");
 }
 

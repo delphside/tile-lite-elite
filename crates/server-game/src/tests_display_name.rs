@@ -1,14 +1,14 @@
 //! The display-name pipeline's rules, in the units that hold them — #363,
-//! D47 as 4.2.5 *Display names* states it, with invisible characters removed
-//! rather than refused (owner, 2026-12-14).
+//! as 4.2.5 *Display names* states them.
 //!
-//! Written from the rules, not from the code: mapping (RFC 8266 §2.1 and our
-//! removal of `Cf` and non-white-space `Cc`), validating (UAX #29 length,
+//! Written from the rules, not from the code: mapping (after RFC 8266, and our
+//! removal of invisible characters), validating (UAX #29 length,
 //! Unicode general categories, the reserved names) and folding (NFKC then
-//! lower case, RFC 8266 §2.3).
+//! lower case, after RFC 8266).
 
 use crate::display_name::{
-    DisplayNameRefusal, fold_display_name, map_display_name, validate_display_name,
+    DEFAULT_IGNORABLE_RANGES, DisplayNameRefusal, TYPOGRAPHIC_MARKS, fold_display_name,
+    is_invisible, map_display_name, validate_display_name,
 };
 
 fn valid(name: &str) -> bool {
@@ -203,9 +203,9 @@ fn characters_outside_the_allowed_set_are_refused() {
 }
 
 #[test]
-fn the_marks_a_script_needs_are_refused_because_d47_allows_letters_and_digits_only() {
+fn the_marks_a_script_needs_are_refused_because_only_letters_and_digits_are_allowed() {
     // Devanagari vowel signs are `Mn`/`Mc`, not `L`: a recorded consequence of
-    // D47's wording, not a goal. See 4.2.5.
+    // allowing letters and digits only. See 4.2.5.
     assert!(matches!(refusal("हिन्दी"), DisplayNameRefusal::Character(_)));
 }
 
@@ -276,7 +276,7 @@ fn compatibility_forms_fold_together() {
 
 #[test]
 fn the_fold_is_nfkc_then_lower_case_not_case_folding() {
-    // D47 says lower case. `ß` has no lower-case form but itself, so `Straße`
+    // The fold is lower case, not case folding. `ß` has no lower-case form but itself, so `Straße`
     // and `STRASSE` stay two names; case folding would make them one.
     assert_eq!(fold_display_name("Straße"), "straße");
     assert_ne!(fold_display_name("Straße"), fold_display_name("STRASSE"));
@@ -299,4 +299,145 @@ fn distinct_names_stay_distinct_and_punctuation_is_kept() {
         }
     }
     assert_eq!(fold_display_name("O'Brien"), "o'brien");
+}
+
+// ---- invisible characters: the Unicode Default_Ignorable_Code_Point set -----
+
+#[test]
+fn mapping_removes_the_hangul_fillers_which_are_letters_but_invisible() {
+    // U+3164, U+FFA0, U+115F and U+1160 are category `Lo`, so the general
+    // categories alone pass them as letters; they are Default_Ignorable.
+    for filler in ['\u{3164}', '\u{ffa0}', '\u{115f}', '\u{1160}'] {
+        assert_eq!(
+            map_display_name(&format!("Bo{filler}b")),
+            "Bob",
+            "U+{:04X}",
+            filler as u32
+        );
+        // A name of fillers alone maps to nothing, so it is refused as empty.
+        assert_eq!(map_display_name(&format!("{filler}{filler}")), "");
+        assert!(!valid(&format!("{filler}{filler}")));
+    }
+}
+
+#[test]
+fn mapping_removes_variation_selectors_and_the_rest_of_the_ignorable_set() {
+    // Combining grapheme joiner, Arabic letter mark, Khmer vowel inherent,
+    // Mongolian free variation selector, variation selector 16 and 17 (U+E0100),
+    // function application, tag space: all Default_Ignorable_Code_Point.
+    for invisible in [
+        '\u{034f}',
+        '\u{061c}',
+        '\u{17b4}',
+        '\u{180b}',
+        '\u{180e}',
+        '\u{fe0f}',
+        '\u{e0100}',
+        '\u{2061}',
+        '\u{e0020}',
+        '\u{1d173}',
+        '\u{1bca0}',
+        '\u{fff0}',
+    ] {
+        assert!(is_invisible(invisible), "U+{:04X}", invisible as u32);
+        assert_eq!(map_display_name(&format!("Bo{invisible}b")), "Bob");
+    }
+}
+
+#[test]
+fn every_range_of_the_ignorable_list_is_removed_at_both_ends() {
+    for &(first, last) in &DEFAULT_IGNORABLE_RANGES {
+        for code in [first, last] {
+            let c = char::from_u32(code).expect("a scalar value");
+            assert!(is_invisible(c), "U+{code:04X}");
+        }
+    }
+}
+
+#[test]
+fn visible_characters_next_to_the_ignorable_ranges_are_kept() {
+    // One before and one after: `¬` (U+00AC), `®` (U+00AE), `Ā`-range letters,
+    // U+3163 and U+3165 (Hangul vowel and consonant), U+FFA1.
+    for visible in ['\u{00ac}', '\u{3163}', '\u{3165}', '\u{ffa1}', 'a', '7'] {
+        assert!(!is_invisible(visible), "U+{:04X}", visible as u32);
+    }
+    // White space is mapped to a space, not removed.
+    assert_eq!(map_display_name("a\u{0085}b"), "a b");
+}
+
+// ---- mapping: typographic marks ---------------------------------------------
+
+#[test]
+fn a_curly_apostrophe_is_stored_as_the_plain_one() {
+    // `O’Brien` typed on a phone is the name `O'Brien`.
+    assert_eq!(map_display_name("O\u{2019}Brien"), "O'Brien");
+    assert!(valid("O\u{2019}Brien"));
+    assert_eq!(
+        fold_display_name("O\u{2019}Brien"),
+        fold_display_name("O'Brien")
+    );
+}
+
+#[test]
+fn each_typographic_mark_becomes_its_plain_form() {
+    for (from, to) in [
+        ('\u{2019}', '\''),
+        ('\u{2018}', '\''),
+        ('\u{201b}', '\''),
+        ('\u{2032}', '\''),
+        ('\u{2010}', '-'),
+        ('\u{2011}', '-'),
+        ('\u{2013}', '-'),
+    ] {
+        assert_eq!(
+            map_display_name(&format!("Ab{from}cd")),
+            format!("Ab{to}cd"),
+            "U+{:04X}",
+            from as u32
+        );
+        assert!(TYPOGRAPHIC_MARKS.contains(&(from, to)));
+    }
+    assert_eq!(TYPOGRAPHIC_MARKS.len(), 7);
+}
+
+#[test]
+fn the_em_dash_and_the_double_quote_are_not_canonicalised() {
+    // Only the table's marks change; anything else stays what it was and is
+    // then refused by the character rule.
+    assert_eq!(map_display_name("Ab\u{2014}cd"), "Ab\u{2014}cd");
+    assert!(matches!(
+        refusal("Ab\u{2014}cd"),
+        DisplayNameRefusal::Character(_)
+    ));
+}
+
+// ---- validating: the code-point cap ------------------------------------------
+
+#[test]
+fn a_chain_of_hangul_leading_consonants_is_one_grapheme_but_capped_by_code_points() {
+    // U+1100 chains into one cluster (UAX #29 rule GB6), so the grapheme count
+    // alone would let any length pass.
+    let chain = "\u{1100}".repeat(5003);
+    assert_eq!(map_display_name(&chain), chain);
+    assert!(matches!(
+        refusal(&format!("a{chain}")),
+        DisplayNameRefusal::CodePoints { code_points: 5004 }
+    ));
+}
+
+#[test]
+fn the_code_point_cap_is_inclusive() {
+    use api::settings::DISPLAY_NAME_MAX_CODE_POINTS;
+    // Two letters then combining marks: two graphemes, so only the cap can
+    // refuse it for length; at the cap the marks are refused as characters.
+    let at_cap = format!("ab{}", "\u{0301}".repeat(DISPLAY_NAME_MAX_CODE_POINTS - 2));
+    let over = format!("ab{}", "\u{0301}".repeat(DISPLAY_NAME_MAX_CODE_POINTS - 1));
+    assert!(matches!(
+        validate_display_name(&at_cap),
+        Err(DisplayNameRefusal::Character(_))
+    ));
+    assert!(matches!(
+        validate_display_name(&over),
+        Err(DisplayNameRefusal::CodePoints { .. })
+    ));
 }
