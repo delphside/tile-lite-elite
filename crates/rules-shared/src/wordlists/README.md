@@ -71,7 +71,7 @@ Why these results confine `rustrict` to the mature list is in
 
 ## Rejecting a denied word as not a word
 
-A denied word gets the ordinary invalid-word message, and why is
+Why a denied word gets the ordinary invalid-word message is
 [4.1.0 WORD-5](../../../../docs/4.1.0-rules.md#rude-words).
 
 ## Languages
