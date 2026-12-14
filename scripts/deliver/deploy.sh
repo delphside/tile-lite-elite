@@ -1703,8 +1703,9 @@ if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "
   echo "error: migrations failed (or timed out) — this build's schema change does not apply" >&2
   echo "       to production's database, two accounts' names fold to one (the output names" >&2
   echo "       their IDs; 4.3.6 §5), or the image ignored --migrate-only and hung." >&2
-  echo "       Nothing was swapped in. SQLite wraps each migration in a transaction," >&2
-  echo "       so the database is unchanged, and the previous version is still installed." >&2
+  echo "       Nothing was swapped in, and the previous version is still installed." >&2
+  echo "       A failed migration leaves no trace (SQLite wraps each in a transaction)," >&2
+  echo "       but the migrations before it, or before a fold collision, stay applied." >&2
   echo "       Restoring the snapshot and restarting it now, to be certain." >&2
   roll_back
   exit 1

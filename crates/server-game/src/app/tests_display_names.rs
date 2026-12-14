@@ -489,8 +489,8 @@ async fn a_collision_under_the_new_fold_stops_the_rebuild_with_the_ids_and_chang
     );
     assert!(!message.contains("id-three"), "{message}");
     assert!(
-        message.contains("Rename all but one") && message.contains("directly in the database"),
-        "the error names the remedy: {message}"
+        message.contains("4.3.6 §5") && message.contains("wrote nothing"),
+        "the error points to the remedy and says what it wrote: {message}"
     );
     assert_eq!(folds(&state.db).await, before, "nothing was changed");
 }

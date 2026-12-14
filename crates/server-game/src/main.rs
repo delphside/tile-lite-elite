@@ -97,8 +97,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     //
     // Exists so a deploy can find out whether this build's migrations and
     // fold rebuild apply to the live database *before* it becomes the live
-    // server. Migrations otherwise run as a side effect of startup, which fuses two questions
-    // that want separate answers: "does the schema change work" and "does
+    // server. Migrations otherwise run as a side effect of startup, which fuses
+    // two questions that want separate answers: "does the schema change work" and "does
     // the new version serve traffic". Fused, a failing migration takes the
     // site down — the old container has already been replaced and the new
     // one exits, restarts, exits. Asked separately, the old version is still
