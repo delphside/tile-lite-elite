@@ -239,6 +239,12 @@ pub(crate) async fn submit_if_handle(
 ///
 /// The rename is already stored, so a game that cannot be saved is logged and
 /// the rest still told; its watchers read the new name with the next change.
+///
+/// A game just saved by `create` may be a moment from the map: its insert waits
+/// on the map's lock, and a pass that walked the map in that instant misses the
+/// game. No client holds a stale name from it, because nobody can read the game
+/// before it is in the map (every route finds a game through the map), and a
+/// name is looked up when a view is built, not stored in the game.
 pub(crate) async fn tell_games_of_rename(state: &AppState, player_id: &str) {
     let player = PlayerId(player_id.to_string());
     for handle in state.game_handles().await {
@@ -488,6 +494,12 @@ pub(crate) async fn reload(state: &AppState, game: &mut GameGuard) -> Result<(),
 /// every stored game is held, so a pass that visits the held games (a rename's
 /// fan-out) reaches it. Nothing is subscribed to a game that was not there, so
 /// nothing is published. The handle is returned for the caller's own reads.
+///
+/// Between the save's commit and the insert there is an instant, the insert's
+/// wait on the map's lock, in which the game is stored and not held. A rename
+/// whose fan-out walked the map then misses it, and no client can hold a stale
+/// name from that: nobody reads the game before it is in the map, and the names
+/// in a view are looked up when the view is built.
 pub(crate) async fn create(
     state: &AppState,
     game: GameSession,

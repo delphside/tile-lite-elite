@@ -381,7 +381,7 @@ pub(crate) async fn create_game(
     // stays stored: a stored game is never without a handle.
     let game_id = game.id.clone();
     let seats = game.seats().to_vec();
-    game_service::create(&state, game, &creator_player_id).await?;
+    let handle = game_service::create(&state, game, &creator_player_id).await?;
 
     // Every invited seat's invitation goes out with the game (71-04, *Adding
     // an invited seat sends its invitation*): a row under the ID the seat was
@@ -400,11 +400,11 @@ pub(crate) async fn create_game(
     );
 
     // The game as it stands now, which is the saved game or a later version of
-    // it if a change (a rename) came in meanwhile.
-    let game = state
-        .read_saved_game(&game_id)
-        .await?
-        .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
+    // it if a change (a rename) came in meanwhile. It is read from the handle
+    // `create` returned, never looked up again, so the answer cannot be a 404 or
+    // a 503 for a game that was made; the copy is taken and the guard dropped
+    // before the names and ratings are read.
+    let game = GameSession::clone(&*handle.read().await);
     let dto = state_dto_for(&state, &game, &Viewer::Account(PlayerId(creator_player_id))).await?;
     Ok(Json(dto))
 }

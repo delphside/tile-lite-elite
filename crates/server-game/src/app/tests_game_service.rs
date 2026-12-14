@@ -1131,3 +1131,27 @@ async fn deleting_reads_the_stored_status_of_a_game_left_unsaved() {
     assert_eq!(deletion, Deletion::InPlay);
     assert!(state.read_game(&id).await.is_some(), "the game is kept");
 }
+
+/// A held game left unsaved whose row is gone has no stored status to read: the
+/// in-play check is skipped, and the deletion answers no such game rather than
+/// refusing it as in play on the strength of memory.
+#[tokio::test]
+async fn deleting_a_game_left_unsaved_with_no_stored_row_answers_no_such_game() {
+    let state = create_test_state(&test_database_url()).await;
+    let id = started_game(&state).await;
+    assert!(
+        persistence::delete_game(&state.db, &id)
+            .await
+            .expect("the row is removed")
+    );
+    {
+        let mut game = state.lock_game(&id).await.expect("the game is held");
+        game.set_unsaved(true);
+    }
+
+    let deletion = delete_game_unless(&state, &id, true)
+        .await
+        .expect("the deletion is answered");
+
+    assert_eq!(deletion, Deletion::NoSuchGame);
+}

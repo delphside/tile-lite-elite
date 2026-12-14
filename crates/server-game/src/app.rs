@@ -461,18 +461,21 @@ pub(crate) async fn delete_game_unless(
     };
     // A game a failed save left unsaved is reloaded before its status is read,
     // as `run` does: the status in memory is ahead of the database.
+    let mut skip_in_play_check = false;
     if let Some(game) = guard.as_mut()
         && !game.deleted
         && game.is_unsaved()
     {
         match game_service::reload(state, game).await {
-            // No stored row: nothing to read the status of, and the deletion
-            // below answers "no such game".
-            Ok(()) | Err(sqlx::Error::RowNotFound) => {}
+            Ok(()) => {}
+            // No stored row: there is no status to read, so the in-play check is
+            // skipped and the deletion below answers "no such game".
+            Err(sqlx::Error::RowNotFound) => skip_in_play_check = true,
             Err(error) => return Err(error),
         }
     }
     if refuse_in_play
+        && !skip_in_play_check
         && guard
             .as_ref()
             .is_some_and(|game| !game.deleted && game.status == api::GameStatus::Active)

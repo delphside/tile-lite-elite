@@ -104,7 +104,13 @@ async fn ok(answer: Answer) {
 /// A game in which `zed` is named as `role` says, taken to `state`; `None`
 /// where a game cannot be in that state with that role (the start drops a
 /// declined or withdrawn seat and refuses while a seat is still invited).
-async fn game_with(app: &Router, cast: &Cast, role: Role, state: State) -> Option<String> {
+async fn game_with(
+    app: &Router,
+    app_state: &AppState,
+    cast: &Cast,
+    role: Role,
+    state: State,
+) -> Option<String> {
     let Cast { alice, bob, zed } = cast;
     let (a, b, z) = (&alice.session_token, &bob.session_token, &zed.session_token);
     let (id, creator, bobs_seat) = match role {
@@ -180,7 +186,24 @@ async fn game_with(app: &Router, cast: &Cast, role: Role, state: State) -> Optio
             if role == Role::ChatAuthor {
                 ok(send_start(app.clone(), creator, &id).await).await;
             }
-            ok(send_abort(app.clone(), creator, &id).await).await
+            ok(send_abort(app.clone(), creator, &id).await).await;
+            if role == Role::ChatAuthor {
+                // What the comment above says, held: the game names Zed in the
+                // chat and in no seat, so a fan-out that finds it is finding
+                // the chat entry.
+                let game = app_state.read_game(&id).await.expect("the game is held");
+                let zed = Some(zed.player_id.clone());
+                assert!(
+                    game.seats()
+                        .iter()
+                        .all(|seat| seat.player.as_ref().map(|p| &p.0) != zed.as_ref())
+                );
+                assert!(
+                    game.messages
+                        .iter()
+                        .any(|m| Some(&m.player_id) == zed.as_ref())
+                );
+            }
         }
     }
     Some(id)
@@ -240,7 +263,7 @@ async fn a_rename_reaches_every_game_that_names_the_player_in_every_state() {
             State::Finished,
             State::Aborted,
         ] {
-            if let Some(id) = game_with(&app, &cast, role, game_state).await {
+            if let Some(id) = game_with(&app, &state, &cast, role, game_state).await {
                 reached.push((role, game_state, id));
             }
         }
@@ -341,7 +364,7 @@ async fn a_rename_to_the_same_name_sends_nothing() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
     let cast = cast(&app).await;
-    let id = game_with(&app, &cast, Role::Seat, State::Active)
+    let id = game_with(&app, &state, &cast, Role::Seat, State::Active)
         .await
         .expect("a game");
     let (version, rows) = (version_of(&state, &id).await, log(&state, &id).await.len());
@@ -415,7 +438,7 @@ async fn a_client_watching_the_game_is_told_the_new_name() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
     let cast = cast(&app).await;
-    let id = game_with(&app, &cast, Role::Seat, State::Waiting)
+    let id = game_with(&app, &state, &cast, Role::Seat, State::Waiting)
         .await
         .expect("a game");
     let mut watcher = watch(&state, &id, &cast.alice).await;
