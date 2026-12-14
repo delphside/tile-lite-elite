@@ -2,9 +2,9 @@
 //! engine will choose.
 //!
 //! See docs/4.1.0-rules.md, *Rude words*, for why they exist and why the first
-//! is deliberately narrow, and `wordlists/README.md` for where the contents
-//! come from. This module is only the
-//! mechanism — parsing, and matching whole words exactly.
+//! is deliberately narrow, and docs/4.3.5 for where the contents come from.
+//! This module is only the mechanism — parsing, and matching whole words
+//! exactly.
 
 use std::collections::HashSet;
 
