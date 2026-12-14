@@ -11,6 +11,11 @@ use std::borrow::Cow;
 pub(crate) struct TempDatabase(std::path::PathBuf);
 
 impl TempDatabase {
+    /// The file's path.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
     /// The URL a server opens the file by.
     pub(crate) fn url(&self) -> String {
         format!("sqlite://{}", self.0.display())

@@ -107,6 +107,61 @@ async fn a_person_row_without_an_address_or_a_password_is_an_error_to_read() {
     ));
 }
 
+/// A row is a bot's or a person's by its credentials, not by its name: a person
+/// who registered before the rule was widened keeps signing in, and a rename to
+/// another name the rule refuses is still refused.
+#[tokio::test]
+async fn a_person_whose_name_the_rule_now_refuses_loads_and_signs_in() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let zed = register_player(app.clone(), "Zed").await;
+    sqlx::query(
+        "update players set display_name = 'Zed(bot)', display_name_folded = 'zed(bot)'
+         where id = ?1",
+    )
+    .bind(&zed.player_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let row = persistence::get_player_by_id(&state.db, &zed.player_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.is_bot(), "a row with credentials is a person");
+    assert_eq!(row.display_name, "Zed(bot)");
+
+    let response = send_json(
+        app.clone(),
+        Method::POST,
+        "/auth/login",
+        &api::LoginPlayerRequest {
+            display_name: "Zed(bot)".to_string(),
+            password: "correct horse battery staple".to_string(),
+            stay_logged_in: false,
+        },
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session = read_json::<api::PlayerSessionDto>(response).await;
+
+    // Renaming to another such name is refused; to an ordinary name it succeeds.
+    for name in ["Zed (bot)", "Zed(BOT)"] {
+        let response = send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/auth/update-details",
+            Some(&session.session_token),
+            &api::UpdatePlayerDetailsRequest {
+                display_name: Some(name.to_string()),
+                email: None,
+            },
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_password_sign_in_to_a_bot_always_fails() {
     let state = create_test_state(&test_database_url()).await;
@@ -177,6 +232,9 @@ async fn no_person_can_register_or_rename_to_a_bots_name_and_other_names_succeed
         "Zed\u{ff08}bot\u{ff09}", // full-width brackets
         "Zed\u{a0}(bot)",         // no-break space
         "Zed (bot)\u{200b}",      // zero-width space
+        "Zed (B\u{39f}T)",        // Greek capitals
+        "Zed (b0t)",
+        "Zed (b\u{3c3}t)",
     ] {
         let response = register(&app, name).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
@@ -207,7 +265,14 @@ async fn no_person_can_register_or_rename_to_a_bots_name_and_other_names_succeed
 
     // A rename is refused in the same way.
     let person = person.unwrap();
-    for name in ["Yan (bot)", "Yan (BOT)  ", "Yan(bot)", "Yan (b\u{3bf}t)"] {
+    for name in [
+        "Yan (bot)",
+        "Yan (BOT)  ",
+        "Yan(bot)",
+        "Yan (b\u{3bf}t)",
+        "Yan (\u{392}\u{39f}\u{3a4})",
+        "Yan (b0t)",
+    ] {
         let response = send_json_auth(
             app.clone(),
             Method::POST,
@@ -623,15 +688,17 @@ fn a_bots_name_is_matched_in_any_case_and_with_trailing_spaces() {
     }
 }
 
-/// The one rule (71-09; design authority, 2026-12-14): the name's skeleton, after
-/// NFKC and with all whitespace removed, ends in `(bot)`.
+/// The one rule (71-09; design authority, 2026-12-14): `g(lower(name))` or
+/// `g(upper(name))` ends with `g("(bot)")`, where `g` is NFKC, the confusable
+/// skeleton, lower case and no whitespace.
 #[test]
 fn a_name_that_only_looks_like_a_bots_is_one() {
     for name in [
         "Alice (bot)",
         "Alice(bot)",
         "(bot)",
-        "日本語(bot)",
+        "Alice (BOT)",
+        "\u{65e5}\u{672c}\u{8a9e}(bot)",
         "Alice (b\u{3bf}t)",        // Greek omicron
         "Alice (b\u{43e}t)",        // Cyrillic o
         "Alice\u{ff08}bot\u{ff09}", // full-width brackets
@@ -640,10 +707,16 @@ fn a_name_that_only_looks_like_a_bots_is_one() {
         "Alice\u{3000}(bot)\u{a0}",
         "Alice (bot)\u{200b}",
         "Alice ( bot )",
-        // Upper-case look-alikes, folded before the skeleton.
-        "Alice (B\u{39f}T)", // Greek capital omicron
-        "Alice (B\u{41e}T)", // Cyrillic capital o
-        "Alice\u{ff08}\u{ff22}\u{ff2f}\u{ff34}\u{ff09}",
+        // Capitals that read as other letters than their small ones do.
+        "Alice (\u{392}\u{39f}\u{3a4})", // Greek capitals
+        "Alice (\u{412}ot)",             // Cyrillic capital Ve
+        "Alice (bo\u{422})",             // Cyrillic capital Te
+        "Alice (B\u{39f}T)",             // Greek capital omicron
+        "Alice (B\u{41e}T)",             // Cyrillic capital o
+        "Alice (b0t)",
+        // Small letters that read as an `o`, which their capitals do not.
+        "Alice (b\u{3c3}t)", // Greek small sigma
+        "Alice (b\u{3a3}t)", // Greek capital sigma, which lower-cases to it
         // Whitespace NFKC leaves alone, which the rule removes all the same.
         "Alice\t(bot)",
         "Alice\u{2028}(bot)",
@@ -660,7 +733,6 @@ fn a_name_that_only_looks_like_a_bots_is_one() {
         "bot",
         "Alice (bot) x",
         "(bot)x",
-        "Alice (b0t)",
     ] {
         assert!(!persistence::is_bot_display_name(name), "{name:?}");
     }
@@ -675,19 +747,21 @@ fn a_name_that_only_looks_like_a_bots_is_one() {
 #[tokio::test]
 async fn the_read_of_bot_names_lists_the_matching_accounts_and_changes_nothing() {
     let (pool, file) = pool_at(9).await;
-    for (id, name) in [
-        ("a", "Alice"),
-        ("b", "Bob (b\u{3bf}t)"),
-        ("c", "Cy(bot)"),
-        ("d", "Dee (bots)"),
-        ("e", "Eve (bot)"),
+    for (id, name, credentials) in [
+        ("a", "Alice", true),
+        ("b", "Bob (b\u{3bf}t)", true),
+        ("c", "Cy(bot)", true),
+        ("d", "Dee (bots)", true),
+        ("e", "Eve (bot)", false),
     ] {
         sqlx::query(
-            "insert into players (id, display_name, display_name_folded, created_at, updated_at)
-             values (?1, ?2, ?2, 1, 1)",
+            "insert into players (id, display_name, display_name_folded, email, password_hash,
+                created_at, updated_at)
+             values (?1, ?2, ?2, iif(?3, ?1 || '@example.com', null), iif(?3, 'h', null), 1, 1)",
         )
         .bind(id)
         .bind(name)
+        .bind(credentials)
         .execute(&pool)
         .await
         .unwrap();
@@ -698,12 +772,22 @@ async fn the_read_of_bot_names_lists_the_matching_accounts_and_changes_nothing()
         .unwrap();
     pool.close().await;
 
-    let found = persistence::list_bot_display_names(&file.url())
+    // The URL asks to create and write (`mode=rwc`); the read must still not.
+    let bytes_before = std::fs::read(file.path()).unwrap();
+    let found = persistence::list_bot_display_names(&format!("{}?mode=rwc", file.url()))
         .await
         .unwrap();
-    let ids: Vec<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        std::fs::read(file.path()).unwrap(),
+        bytes_before,
+        "the database file is unchanged"
+    );
+    let ids: Vec<&str> = found.iter().map(|(id, _, _)| id.as_str()).collect();
     assert_eq!(ids, ["b", "c", "e"]);
     assert_eq!(found[0].1, "Bob (b\u{3bf}t)");
+    // The third column says whether the account has credentials: a person, or a bot.
+    let credentials: Vec<bool> = found.iter().map(|(_, _, has)| *has).collect();
+    assert_eq!(credentials, [true, true, false]);
 
     // Not migrated, not created, not written: 0009 is still the last, and a
     // path with no database is an error rather than a new file.
@@ -723,7 +807,7 @@ async fn the_read_of_bot_names_lists_the_matching_accounts_and_changes_nothing()
         uuid::Uuid::new_v4()
     ));
     assert!(
-        persistence::list_bot_display_names(&format!("sqlite://{}", missing.display()))
+        persistence::list_bot_display_names(&format!("sqlite://{}?mode=rwc", missing.display()))
             .await
             .is_err()
     );

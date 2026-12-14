@@ -59,15 +59,16 @@ in number order. The tables they create are in
   (`<engine> (bot)`), for a trigger or a view, or for a foreign key that a copy
   breaks. `0008_game_events.sql` is not edited: 0009 rebuilds the table it made.
 
-## Migrations that are additive, and have no reader yet
+## Migrations that are additive
 
 - **`0010_activity_and_the_rest_of_the_storage_columns.sql`** adds
   `games.last_activity_at` (backfilled with `created_at`; the game's save writes
   it for RET-3's activity), `players.stats_private`, the tables
   `push_subscriptions` and `notification_preferences` with their foreign keys,
-  and `idx_game_invitations_invited_email`. Only `last_activity_at` has code
-  behind it: the rest are 71-08's *Database* table, built now because every
-  schema change the project needs ships in 1.0.0 (D64).
+  and `idx_game_invitations_invited_email`. Only `last_activity_at` has a
+  reader or writer in the code: the rest have none yet, and are 71-08's *Database*
+  table, built now because every schema change the project needs ships in 1.0.0
+  (D64).
 
 Rolling back across any migration, additive or not, restores the database from
 the snapshot taken before it

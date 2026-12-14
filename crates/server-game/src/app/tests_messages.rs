@@ -1705,6 +1705,13 @@ async fn a_seat_change_and_a_keep_on_a_waiting_game_set_the_last_activity() {
         created_at,
         "a new game's last activity is its creation"
     );
+    // The creation is long ago, so a save that wrote it (or it plus a second)
+    // as the activity could not pass for the time of the change.
+    sqlx::query("update games set created_at = created_at - 100000 where id = ?1")
+        .bind(&game_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     let seat = |n| seat_id(&state, &game_id, n);
     let (alice_seat, bob_seat, dan_seat, open_seat, link_seat) = (
         seat(0).await,
@@ -1747,22 +1754,24 @@ async fn a_seat_change_and_a_keep_on_a_waiting_game_set_the_last_activity() {
         ("claimed", e, None),
     ] {
         forget_activity(&state, &game_id).await;
+        let before = now_unix_seconds();
         let answer = match message {
             Some(message) => send(&state, token, &game_id, message).await,
             None => claim(&state, Some(token), &link).await,
         };
         assert_eq!(answer.status(), StatusCode::OK, "{name}");
         assert!(
-            activity_of(&state, &game_id).await > 0,
-            "{name} sets last_activity_at"
+            activity_of(&state, &game_id).await >= before,
+            "{name} sets last_activity_at to the time of the change"
         );
     }
 }
 
-/// And none of these does: a chat, a hide, a rename, a reminder, a refused
-/// message, a keep after the start and a move.
+/// And none of these does: a chat, a hide, a reminder, a refused message and a
+/// keep after the start. (A rename saves no game: it writes the player's row
+/// only, so there is no game for it to touch.)
 #[tokio::test]
-async fn a_chat_a_hide_a_rename_a_reminder_and_a_move_leave_the_last_activity_alone() {
+async fn a_chat_a_hide_a_reminder_and_a_late_keep_leave_the_last_activity_alone() {
     let state = create_test_state(&test_database_url()).await;
     let (game_id, alice, bob) = game_under_way(&state).await;
     let alice_seat = seat_id(&state, &game_id, 0).await;
@@ -1809,21 +1818,6 @@ async fn a_chat_a_hide_a_rename_a_reminder_and_a_move_leave_the_last_activity_al
         Reason::NotYourSeat,
     )
     .await;
-    fixed(&state).await;
-
-    // A rename of a player in the game.
-    let renamed = send_json_auth(
-        build_router(state.clone()),
-        Method::POST,
-        "/auth/update-details",
-        Some(&alice),
-        &api::UpdatePlayerDetailsRequest {
-            display_name: Some("Alicia".to_string()),
-            email: None,
-        },
-    )
-    .await;
-    assert_eq!(renamed.status(), StatusCode::OK);
     fixed(&state).await;
 
     // A reminder: logged, saved, and not activity.

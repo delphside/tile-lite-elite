@@ -990,31 +990,40 @@ impl PlayerRecord {
 const BOT_NAME_SUFFIX: &str = " (bot)";
 
 /// What a name is compared as when the rule asks whether it ends in `(bot)`:
-/// NFKC (full-width letters and brackets, no-break spaces), case folded (by
-/// `to_lowercase`, which agrees with Unicode's default folding for every letter
-/// of `bot`, and is done before the skeleton, which maps a capital `O` to `0`), the
-/// UTS #39 confusable skeleton (a Greek omicron reads as an `o`, and the
-/// invisible characters it ignores go), and then every whitespace character
-/// removed, so that no spacing hides the suffix.
+/// `g(x) = remove_whitespace(lower(skeleton(NFKC(x))))`. NFKC turns full-width
+/// letters and brackets and no-break spaces into their plain forms; the UTS #39
+/// confusable skeleton reads a Greek omicron as an `o` (and maps `0` to `O`, so
+/// a `b0t` reads as `bot` after the lower-casing), and drops the invisible
+/// characters it ignores; every whitespace character is then removed, so that no
+/// spacing hides the suffix.
 fn bot_name_skeleton(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let lowered = name.nfkc().collect::<String>().to_lowercase();
-    unicode_security::confusable_detection::skeleton(&lowered)
+    let nfkc = name.nfkc().collect::<String>();
+    unicode_security::confusable_detection::skeleton(&nfkc)
+        .collect::<String>()
+        .to_lowercase()
+        .chars()
         .filter(|c| !c.is_whitespace())
         .collect()
 }
 
-/// Whether a display name is a bot's or looks like one: its skeleton
-/// ([`bot_name_skeleton`]) ends in `(bot)`. So `Alice (bot)`, `Alice(bot)`,
-/// `Alice (BOT)  `, `Alice (bοt)` (Greek omicron), `Alice（bot）` (full-width)
-/// and `Alice\u{a0}(bot)` all are, and `Bottom`, `Alice (bots)` and `Robot` are
-/// not (71-09; the design authority, 2026-12-14). No player can register or
-/// rename to one, so a bot's name never clashes with a person's and a name that
-/// only looks like a bot's cannot defeat the rule. **The one place the rule is
-/// written**: registration, rename, the bot list and the reading of an account
-/// row all ask it, and [`bot_name_stem`] asks it first.
+/// Whether a display name is a bot's or looks like one: `g(lower(name))` or
+/// `g(upper(name))` ([`bot_name_skeleton`] is `g`) ends with `g("(bot)")`. Both
+/// cases are asked because a capital reads as a different letter than its small
+/// one (Greek capital `ΒΟΤ` is `BOT`; the small letters are not). So
+/// `Alice (bot)`, `Alice(bot)`, `Alice (BOT)  `, `Alice (bοt)` (Greek omicron),
+/// `Alice (ΒΟΤ)`, `Alice (b0t)`, `Alice（bot）` (full-width) and
+/// `Alice\u{a0}(bot)` all are, and `Bottom`, `Alice (bots)`, `Robot` and
+/// `Alice (bot) x` are not (71-09; the design authority, 2026-12-14). No player
+/// can register or rename to one, so a bot's name never clashes with a person's
+/// and a name that only looks like a bot's cannot defeat the rule. **The one
+/// place the rule is written**: registration, rename, the bot list's stem and
+/// the pre-deploy read all ask it. The reading of an account row does not: it
+/// goes by credentials ([`player_from_row`]).
 pub fn is_bot_display_name(name: &str) -> bool {
-    bot_name_skeleton(name).ends_with(&bot_name_skeleton("(bot)"))
+    let suffix = bot_name_skeleton("(bot)");
+    bot_name_skeleton(&name.to_lowercase()).ends_with(&suffix)
+        || bot_name_skeleton(&name.to_uppercase()).ends_with(&suffix)
 }
 
 /// What precedes a bot's ` (bot)` in its display name (the engine's id for the
@@ -1036,30 +1045,39 @@ pub fn bot_name_stem(name: &str) -> Option<&str> {
     stem.ends_with(' ').then(|| stem.trim_end_matches(' '))
 }
 
+/// How the read of the bot names opens a database: read-only, and never
+/// creating it, whatever the URL asks (`?mode=rwc` included).
+fn read_only_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::Error> {
+    Ok(SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(false)
+        .read_only(true))
+}
+
 /// Every account whose display name is a bot's or looks like one, as
-/// `(id, display_name)`, oldest first: what the read of production before the
-/// 1.0.0 deploy lists (`server --list-bot-names`, 4.3.4). **A read only**: the
+/// `(id, display_name, has_credentials)`, oldest first: what the read of
+/// production before the 1.0.0 deploy lists (`server --list-bot-names`; 4.4.2's
+/// 0009 row). `has_credentials` is true for a person (an address and a password
+/// hash) and false for a bot. **A read only**: the
 /// database is opened read-only, is not migrated and is not created, so nothing
 /// in it changes. A name a person registered before the rule was widened is
 /// found here, and renaming such a person is the owner's decision.
 pub async fn list_bot_display_names(
     database_url: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    let options = SqliteConnectOptions::from_str(database_url)?
-        .create_if_missing(false)
-        .read_only(true);
+) -> Result<Vec<(String, String, bool)>, sqlx::Error> {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
-        .connect_with(options)
+        .connect_with(read_only_options(database_url)?)
         .await?;
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("select id, display_name from players order by created_at, id")
-            .fetch_all(&pool)
-            .await?;
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "select id, display_name, email is not null and password_hash is not null
+         from players order by created_at, id",
+    )
+    .fetch_all(&pool)
+    .await?;
     pool.close().await;
     Ok(rows
         .into_iter()
-        .filter(|(_, name)| is_bot_display_name(name))
+        .filter(|(_, name, _)| is_bot_display_name(name))
         .collect())
 }
 
@@ -1072,32 +1090,24 @@ pub fn bot_display_name(engine: &str) -> String {
 const PLAYER_COLUMNS: &str =
     "id, display_name, email, password_hash, created_at, updated_at, last_seen_at";
 
-/// Reads a `players` row selected with [`PLAYER_COLUMNS`]. **A row that breaks
-/// the rule is an error**: a bot (by its name) with an address or a password
-/// hash, or a person without both.
+/// Reads a `players` row selected with [`PLAYER_COLUMNS`]. **A row is classed by
+/// its credentials, never by its name**: no address and no password hash is a
+/// bot; both is a person; anything else is an error. So a person who registered
+/// under a name the rule now refuses (`Zed(bot)`) loads and signs in as before.
 fn player_from_row(row: sqlx::sqlite::SqliteRow) -> Result<PlayerRecord, sqlx::Error> {
     let id: String = row.get(0);
     let display_name: String = row.get(1);
     let email: Option<String> = row.get(2);
     let password_hash: Option<String> = row.get(3);
-    let credentials = match (is_bot_display_name(&display_name), email, password_hash) {
-        (true, None, None) => Credentials::Bot,
-        (false, Some(email), Some(password_hash)) => Credentials::Human {
+    let credentials = match (email, password_hash) {
+        (None, None) => Credentials::Bot,
+        (Some(email), Some(password_hash)) => Credentials::Human {
             email,
             password_hash,
         },
-        (true, _, _) => {
+        _ => {
             return Err(sqlx::Error::Decode(
-                format!(
-                    "the account {id} is a bot's by its name and has an address or a password hash"
-                )
-                .into(),
-            ));
-        }
-        (false, _, _) => {
-            return Err(sqlx::Error::Decode(
-                format!("the account {id} is a person's and lacks an address or a password hash")
-                    .into(),
+                format!("the account {id} has an address or a password hash but not both").into(),
             ));
         }
     };
@@ -1957,5 +1967,22 @@ fn status_name(status: &GameStatus) -> &'static str {
         GameStatus::Active => "active",
         GameStatus::Finished => "finished",
         GameStatus::Aborted => "aborted",
+    }
+}
+
+#[cfg(test)]
+mod read_only_options_tests {
+    use super::read_only_options;
+
+    /// The read opens a database as read-only and not to be created, whatever the
+    /// URL asks. Each setting is also what the other relies on in sqlx 0.8: a
+    /// read-only open never creates a file, so removing `create_if_missing(false)`
+    /// alone changes no behaviour a test can see, and is caught here instead.
+    #[test]
+    fn the_read_opens_read_only_and_never_creates() {
+        let options = read_only_options("sqlite:///x/y.sqlite3?mode=rwc").unwrap();
+        let shown = format!("{options:?}");
+        assert!(shown.contains("read_only: true"), "{shown}");
+        assert!(shown.contains("create_if_missing: false"), "{shown}");
     }
 }
