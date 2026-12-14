@@ -22,7 +22,7 @@ test('the add-seat form adds a seat without reloading the page', async ({ browse
   const guest = await guestContext.newPage();
   const host = await hostContext.newPage();
 
-  const guestName = uniqueName('seatguest');
+  const guestName = uniqueName('seatgst');
   await register(guest, guestName);
   await register(host, uniqueName('seathost'));
 
