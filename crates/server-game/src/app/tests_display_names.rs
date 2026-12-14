@@ -267,6 +267,38 @@ async fn an_account_whose_stored_name_breaks_the_rules_can_change_its_email() {
 }
 
 #[tokio::test]
+async fn sending_the_stored_name_alone_is_not_a_rename_and_is_accepted() {
+    let (app, state) = fresh().await;
+    let token = grandfathered(&app, &state, "J").await;
+    let (status, body) = call(
+        &app,
+        "/auth/update-details",
+        Some(&token),
+        json!({"display_name": "J"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["display_name"], "J");
+}
+
+#[tokio::test]
+async fn the_read_before_the_deploy_labels_a_typographic_mark_as_a_mapping_change() {
+    use crate::persistence::game_log_tests::pool_at;
+    let (pool, file) = pool_at(10).await;
+    insert(&pool, "a", "O\u{2019}Brien", "o'brien", true).await;
+    pool.close().await;
+    let report = persistence::read_display_name_report(&format!("{}?mode=rwc", file.url()))
+        .await
+        .unwrap();
+    assert_eq!(report.rule_breaking.len(), 1);
+    let label = &report.rule_breaking[0].2;
+    assert!(
+        label.contains("typographic marks") && !label.contains("irregular"),
+        "{label}"
+    );
+}
+
+#[tokio::test]
 async fn a_grandfathered_account_renaming_to_another_name_is_held_to_the_rules() {
     let (app, state) = fresh().await;
     let token = grandfathered(&app, &state, "J").await;
@@ -319,6 +351,10 @@ async fn a_chain_of_code_points_is_refused_as_length_with_the_cap_read_from_the_
     let (status, body) = register(&app, &format!("a{}", "\u{1100}".repeat(5003)), 1).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["reason"], "DISPLAY_NAME_LENGTH");
+    assert_eq!(
+        body["violations"][0]["field"], "display_name",
+        "one entry per request field at fault: {body}"
+    );
     assert!(
         body["message"]
             .as_str()

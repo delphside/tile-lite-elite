@@ -80,7 +80,7 @@ account's name says which run made it and what the test called it. Its parts:
 | `T-` | a test account, by convention: a player can take a name of this shape, so a prefix delete can match accounts no test made |
 | `e2e` | the suite |
 | `<run>` | the *run ID*, one value for the whole run: a base36 timestamp and two random characters, timestamp first, so sorting names sorts the runs |
-| `<base>` | the account within the run, as the test named it: at most eight characters, so the whole name fits a display name's limit of 30 |
+| `<base>` | the account within the run, as the test named it: at most eight characters, so the whole name fits `DISPLAY_NAME_MAX_GRAPHEMES` ([4.4.1](../docs/4.4.1-configuration.md#product-settings-held-in-code)) |
 | `<rand>` | four random characters, because both projects run the same specs and `display_name` is unique |
 
 **The name gives three prefixes**, and

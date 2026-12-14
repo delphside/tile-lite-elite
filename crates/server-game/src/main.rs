@@ -96,8 +96,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // port or loading any games.
     //
     // Exists so a deploy can find out whether this build's migrations and
-    // fold rebuild apply to the live database *before* it becomes the live server. Migrations
-    // otherwise run as a side effect of startup, which fuses two questions
+    // fold rebuild apply to the live database *before* it becomes the live
+    // server. Migrations otherwise run as a side effect of startup, which fuses two questions
     // that want separate answers: "does the schema change work" and "does
     // the new version serve traffic". Fused, a failing migration takes the
     // site down — the old container has already been replaced and the new

@@ -17,7 +17,7 @@
 
 use crate::settings::{
     DISPLAY_NAME_MAX_CODE_POINTS, DISPLAY_NAME_MAX_GRAPHEMES, DISPLAY_NAME_MIN_GRAPHEMES,
-    DISPLAY_NAME_PUNCTUATION, RESERVED_DISPLAY_NAMES,
+    DISPLAY_NAME_PUNCTUATION, RESERVED_DISPLAY_NAMES, TYPOGRAPHIC_MARKS,
 };
 use unicode_normalization::UnicodeNormalization;
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
@@ -26,8 +26,9 @@ use unicode_segmentation::UnicodeSegmentation;
 /// The code points with the Unicode property `Default_Ignorable_Code_Point`
 /// (UAX #44, `DerivedCoreProperties.txt`, Unicode 16.0), as inclusive ranges.
 /// They are invisible, and several are letters (the Hangul fillers, category
-/// `Lo`) that the general categories alone would pass. No crate in the lock
-/// carries the property, so the list is written out here, the one place.
+/// `Lo`) that the general categories alone would pass. The list is written out
+/// here, the one place, as the `unicode-properties` crate in use carries only
+/// the general category.
 pub const DEFAULT_IGNORABLE_RANGES: [(u32, u32); 17] = [
     (0x00AD, 0x00AD),
     (0x034F, 0x034F),
@@ -46,22 +47,6 @@ pub const DEFAULT_IGNORABLE_RANGES: [(u32, u32); 17] = [
     (0x1BCA0, 0x1BCA3),
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
-];
-
-/// The typographic marks the mapping replaces with the plain one a keyboard
-/// types, as `(from, to)`: the curly and prime apostrophes (U+2019, U+2018,
-/// U+201B, U+2032) become `'`, and the hyphen, non-breaking hyphen and en dash
-/// (U+2010, U+2011, U+2013) become `-`. So `O’Brien` typed on a phone is the
-/// name `O'Brien`. Ours (owner, 2026-12-14); this table is the one place to
-/// change it.
-pub const TYPOGRAPHIC_MARKS: [(char, char); 7] = [
-    ('\u{2019}', '\''),
-    ('\u{2018}', '\''),
-    ('\u{201B}', '\''),
-    ('\u{2032}', '\''),
-    ('\u{2010}', '-'),
-    ('\u{2011}', '-'),
-    ('\u{2013}', '-'),
 ];
 
 /// The rule a name broke, with the detail its message needs.

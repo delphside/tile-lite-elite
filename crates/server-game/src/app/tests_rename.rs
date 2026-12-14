@@ -401,6 +401,30 @@ async fn a_rename_to_the_same_name_sends_nothing() {
     assert_eq!(version_of(&state, &id).await, version + 1);
 }
 
+/// A name that only adds invisible characters to the stored one maps back to the
+/// stored name: the rename succeeds, changes nothing and tells no game.
+#[tokio::test]
+async fn a_rename_that_only_adds_invisible_characters_changes_nothing_and_tells_no_game() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let cast = cast(&app).await;
+    let id = game_with(&app, &state, &cast, Role::Seat, State::Active)
+        .await
+        .expect("a game");
+    let (version, rows) = (version_of(&state, &id).await, log(&state, &id).await.len());
+
+    assert_eq!(rename(&app, &cast.zed, "Zed\u{200B}").await, StatusCode::OK);
+
+    let stored: String = sqlx::query_scalar("select display_name from players where id = ?1")
+        .bind(&cast.zed.player_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, "Zed");
+    assert_eq!(version_of(&state, &id).await, version);
+    assert_eq!(log(&state, &id).await.len(), rows);
+}
+
 /// A game that no longer names the player, which `prepare` finds under the
 /// game's lock, applies nothing and moves no version, though it is sent the
 /// rename.

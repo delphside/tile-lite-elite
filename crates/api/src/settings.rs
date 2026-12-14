@@ -41,15 +41,30 @@ pub const DISPLAY_NAME_MAX_GRAPHEMES: usize = 30;
 /// Most code points a display name may have, after mapping, whatever the
 /// grapheme count.
 ///
-/// A cap on what a name costs to store and to process, since a long run of
-/// combining or Hangul-joining characters is one grapheme cluster (UAX #29) and
-/// so passes the grapheme limit. Four times the grapheme limit: room for a name
+/// A cap on what a name costs to store, since a long run of combining or
+/// Hangul-joining characters is one grapheme cluster (UAX #29) and so passes the
+/// grapheme limit. Four times the grapheme limit: room for a name
 /// whose letters each carry a few marks, with no real name near it.
 pub const DISPLAY_NAME_MAX_CODE_POINTS: usize = 120;
 
 /// The punctuation a display name may hold beside letters, digits and the
 /// space: a hyphen, an apostrophe, a full stop and an underscore.
 pub const DISPLAY_NAME_PUNCTUATION: [char; 4] = ['-', '\'', '.', '_'];
+
+/// The typographic marks the mapping replaces with the plain one a keyboard
+/// types, as `(from, to)`: the curly and prime apostrophes (U+2019, U+2018,
+/// U+201B, U+2032) become `'`, and the hyphen, non-breaking hyphen and en dash
+/// (U+2010, U+2011, U+2013) become `-`. So `O’Brien` typed on a phone is the
+/// name `O'Brien`. Ours (owner, 2026-12-14).
+pub const TYPOGRAPHIC_MARKS: [(char, char); 7] = [
+    ('\u{2019}', '\''),
+    ('\u{2018}', '\''),
+    ('\u{201B}', '\''),
+    ('\u{2032}', '\''),
+    ('\u{2010}', '-'),
+    ('\u{2011}', '-'),
+    ('\u{2013}', '-'),
+];
 
 /// Names no person may register, compared after the display-name fold (so
 /// `ADMIN` and full-width `ａｄｍｉｎ` are refused too).
@@ -66,10 +81,13 @@ pub const RESERVED_DISPLAY_NAMES: [&str; 7] = [
 /// What a display name may be, in words: the hint under the registration and
 /// rename forms, built from the settings above so it cannot disagree with them.
 pub fn display_name_rule_hint() -> String {
-    let marks: Vec<String> = DISPLAY_NAME_PUNCTUATION
-        .iter()
-        .map(char::to_string)
-        .collect();
+    display_name_rule_hint_for(&DISPLAY_NAME_PUNCTUATION)
+}
+
+/// [`display_name_rule_hint`] for a given list of allowed marks (the public
+/// function passes the setting), so a test can change the list.
+fn display_name_rule_hint_for(punctuation: &[char]) -> String {
+    let marks: Vec<String> = punctuation.iter().map(char::to_string).collect();
     format!(
         "{DISPLAY_NAME_MIN_GRAPHEMES} to {DISPLAY_NAME_MAX_GRAPHEMES} characters: letters, \
          digits, spaces, and {} (at least one letter or digit)",
@@ -88,6 +106,15 @@ mod tests {
         assert!(hint.contains(&DISPLAY_NAME_MAX_GRAPHEMES.to_string()));
         for mark in DISPLAY_NAME_PUNCTUATION {
             assert!(hint.contains(mark), "the hint lacks {mark:?}: {hint}");
+        }
+    }
+
+    #[test]
+    fn the_hint_lists_whatever_marks_it_is_given_not_a_fixed_list() {
+        let hint = display_name_rule_hint_for(&['~', '#']);
+        assert!(hint.contains("~ #"), "{hint}");
+        for mark in DISPLAY_NAME_PUNCTUATION {
+            assert!(!hint.contains(mark), "a fixed list leaks {mark:?}: {hint}");
         }
     }
 }

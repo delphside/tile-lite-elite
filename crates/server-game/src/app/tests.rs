@@ -7585,7 +7585,7 @@ async fn display_name_matching_is_unicode_case_insensitive() {
     assert_eq!(logged_in.player_id, jose.player_id);
 
     // The same name spelled with a *decomposed* accent (e + combining acute)
-    // folds to the same value via NFC normalization, so registering it is
+    // folds to the same value (the display-name fold), so registering it is
     // rejected as already taken.
     let decomposed = "jose\u{0301}";
     let dup = send_json(

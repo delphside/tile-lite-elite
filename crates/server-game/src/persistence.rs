@@ -250,7 +250,12 @@ pub async fn rebuild_display_name_folds(pool: &Pool<Sqlite>) -> Result<usize, sq
              rebuilt; nothing was changed; accounts (IDs) that fold to one name: {}. Rename \
              all but one of each group directly in the database (`update players set \
              display_name = '<new name>' where id = '<id>'`; the fold is rebuilt from \
-             `display_name` at the next start), then start again",
+             `display_name` at the next start), then start again. That is a production \
+             write, the owner's to run; the new name must obey the rules of 4.2.5 \
+             *Display names*, and the person is not told of it. After a failed deploy is \
+             restored, the older build runs and the renamed account keeps its old fold \
+             (it signs in by its old name, which stays taken) until the new build starts \
+             and refolds",
             described.join("; ")
         )));
     }
@@ -1183,7 +1188,10 @@ pub async fn read_display_name_report(
         .filter_map(|(id, name, _)| {
             let mapped = crate::display_name::map_display_name(name);
             let broken = if mapped != *name {
-                Some("holds invisible or irregular space characters".to_string())
+                Some(
+                    "changes under mapping (invisible characters, typographic marks or spacing)"
+                        .to_string(),
+                )
             } else {
                 crate::display_name::validate_display_name(&mapped)
                     .err()
@@ -1309,9 +1317,9 @@ pub async fn create_bot_player(
 }
 
 /// Case-**insensitive** lookup by display name, Unicode-aware (see
-/// [`fold_display_name`], which maps the entered name first), so a player logs in as "alice"/"ALICE"/"José"/"josé"
-/// interchangeably. The name is still stored and shown exactly as entered —
-/// only the *match* is folded. Backs login, the registration "already taken"
+/// [`fold_display_name`], which maps the entered name first), so a player logs
+/// in as "alice"/"ALICE"/"José"/"josé" interchangeably. The name is stored and
+/// shown as mapped, case preserved — only the *match* is folded. Backs login, the registration "already taken"
 /// check, and the update-details check, so all three fold identically; the
 /// `idx_players_display_name_folded` unique index (migration 0006) is the
 /// matching DB-level guarantee against a case-variant slipping in via a race.

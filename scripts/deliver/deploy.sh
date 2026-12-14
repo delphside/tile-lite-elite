@@ -766,7 +766,8 @@ Fails partway through an already-started deploy (exit 1) on:
     -> "error: the image build failed. Nothing has been cached." or
        "error: saving the images failed. Nothing has been cached."
   - migrations failing or timing out on the target host (production is
-    left on the previous version, not mid-migration)
+    left on the previous version, not mid-migration), a failure that includes
+    two accounts' names folding to one (4.3.6 §5)
     -> "error: migrations failed (or timed out) — this build's schema
         change does not apply"
   - the new version not answering healthy within 60s, which triggers
@@ -1700,7 +1701,8 @@ if ! ssh "${SSH_OPTS[@]}" "$REMOTE" "
     timeout 300 docker compose run --rm --no-deps server --migrate-only
 "; then
   echo "error: migrations failed (or timed out) — this build's schema change does not apply" >&2
-  echo "       to production's database, or the image ignored --migrate-only and hung." >&2
+  echo "       to production's database, two accounts' names fold to one (the output names" >&2
+  echo "       their IDs; 4.3.6 §5), or the image ignored --migrate-only and hung." >&2
   echo "       Nothing was swapped in. SQLite wraps each migration in a transaction," >&2
   echo "       so the database is unchanged, and the previous version is still installed." >&2
   echo "       Restoring the snapshot and restarting it now, to be certain." >&2

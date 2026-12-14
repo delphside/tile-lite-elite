@@ -7,9 +7,10 @@
 //! lower case, after RFC 8266).
 
 use crate::display_name::{
-    DEFAULT_IGNORABLE_RANGES, DisplayNameRefusal, TYPOGRAPHIC_MARKS, fold_display_name,
-    is_invisible, map_display_name, validate_display_name,
+    DEFAULT_IGNORABLE_RANGES, DisplayNameRefusal, fold_display_name, is_invisible,
+    map_display_name, validate_display_name,
 };
+use api::settings::TYPOGRAPHIC_MARKS;
 
 fn valid(name: &str) -> bool {
     validate_display_name(&map_display_name(name)).is_ok()

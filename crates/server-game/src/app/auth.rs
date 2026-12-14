@@ -42,7 +42,7 @@ fn display_name_refused(refusal: DisplayNameRefusal) -> ApiProblem {
             ),
         )
         .with_violation(
-            "display_name_code_points",
+            "display_name",
             code_points as u64,
             DISPLAY_NAME_MAX_CODE_POINTS as u64,
         ),
