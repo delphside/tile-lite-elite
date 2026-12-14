@@ -6,20 +6,18 @@
 //! through [`game_service::submit_with`], where it is applied, saved and
 //! published like any other.
 //!
-//! **Who a bot is, until bot accounts exist** (migration 0009 adds them): an
-//! engine seat has no account, so its identity is the seat's own id, which the
-//! start's renumbering never changes. The link views the game as
-//! [`Viewer::EngineSeat`], so the bot is shown exactly what a person holding
-//! that seat is, its own rack included, and it sends commands with no sender
-//! ([`GameCommand`]'s `sender` stays an `Option` until then). The link checks,
-//! before the command reaches `apply`, that the seat a message names is the
-//! bot's own, as a route checks a person's.
+//! **Who a bot is.** An engine seat is held by the account of a bot the server
+//! runs ([`BotList`], `TILE_LITE_ELITE_BOTS`): a row of `players` with no
+//! address and no password. The link views the game as that account, so the bot
+//! is shown exactly what a person holding the seat is, its own rack included,
+//! and it sends its commands as that account. The link checks, before the
+//! command reaches `apply`, that the seat a message names is the bot's own, as
+//! a route checks a person's.
 //!
-//! **Configuration.** The engine and its level come from the seat itself
-//! (`engine_id`, the engine's default level) until the list of bots the server
-//! runs, `TILE_LITE_ELITE_BOTS`, can name accounts. The bound on
-//! searches is `engine_limit` (`TILE_LITE_ELITE_ENGINE_CONCURRENCY`) and the
-//! time each gets is [`ENGINE_TURN_TIMEOUT`], both in 4.4.1.
+//! **Configuration.** The engine and its level come from the bot list, found by
+//! the seat's account. The bound on searches is `engine_limit`
+//! (`TILE_LITE_ELITE_ENGINE_CONCURRENCY`) and the time each gets is
+//! [`ENGINE_TURN_TIMEOUT`], both in 4.4.1.
 //!
 //! **One bot for each seat.** [`ensure_bot`] starts one where none is running
 //! for the seat. The Game service calls it after every change that leaves a
@@ -157,7 +155,7 @@ impl AppState {
 
 /// One bot's whole life: its engine, its link and its loop.
 async fn play(state: &AppState, game_id: &str, seat: SeatId) {
-    let engine = {
+    let (engine, level) = {
         let game = match state.read_saved_game(game_id).await {
             Ok(Some(game)) => game,
             // Deleted, or unreadable: nothing to play, and the next change
@@ -167,19 +165,20 @@ async fn play(state: &AppState, game_id: &str, seat: SeatId) {
         let Some(held) = game.seats().iter().find(|held| held.id == seat) else {
             return;
         };
-        let engine = held
-            .engine_id
-            .as_deref()
-            .and_then(|id| state.engines.find(id));
-        match engine {
-            Some(engine)
+        let listed = held
+            .player
+            .as_ref()
+            .and_then(|account| state.bot_list.by_account(&account.0));
+        let engine = listed.and_then(|bot| state.engines.find(&bot.engine_id));
+        match (listed, engine) {
+            (Some(listed), Some(engine))
                 if engine
                     .metadata()
                     .supported_variants
                     .iter()
                     .any(|variant| variant == &game.variant) =>
             {
-                engine
+                (engine, listed.level)
             }
             _ => {
                 // The seat stays on turn, as a silent person's would, and the
@@ -187,7 +186,7 @@ async fn play(state: &AppState, game_id: &str, seat: SeatId) {
                 tracing::error!(
                     game_id,
                     seat_id = seat.0,
-                    "no engine in this build plays this seat's game; the seat stays on turn"
+                    "no bot this server runs plays this seat's game; the seat stays on turn"
                 );
                 return;
             }
@@ -213,7 +212,7 @@ async fn play(state: &AppState, game_id: &str, seat: SeatId) {
         game_id: GameId(game_id.to_string()),
         seat,
     };
-    match Bot::new(link, seat_ref, &*engine, None, limit) {
+    match Bot::new(link, seat_ref, &*engine, Some(level), limit) {
         Ok(bot) => bot.run().await,
         Err(error) => tracing::error!(
             game_id,
@@ -231,6 +230,8 @@ pub(crate) struct InProcessLink {
     state: AppState,
     game_id: String,
     seat: SeatId,
+    /// The bot's account, which holds the seat: who the link sends as.
+    account: PlayerId,
     updates: GameUpdates,
     /// When the last view of the game was handed over: a move's time is how
     /// long the bot took to answer it.
@@ -239,17 +240,31 @@ pub(crate) struct InProcessLink {
 
 impl InProcessLink {
     /// A link scoped to one engine seat's game, which starts with the game as
-    /// it now is.
+    /// it now is. The seat's account is its bot's.
     pub(crate) async fn open(
         state: &AppState,
         game_id: &str,
         seat: SeatId,
     ) -> Result<Self, ApiProblem> {
-        let updates = updates_for(state, game_id, Viewer::EngineSeat(seat)).await?;
+        let account = {
+            let game = state
+                .read_saved_game(game_id)
+                .await?
+                .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
+            game.seats()
+                .iter()
+                .find(|held| held.id == seat && held.kind == api::SeatKind::Engine)
+                .and_then(|held| held.player.clone())
+                .ok_or_else(|| {
+                    ApiProblem::new(Reason::NotInGame, "You are not part of this game")
+                })?
+        };
+        let updates = updates_for(state, game_id, Viewer::Account(account.clone())).await?;
         Ok(Self {
             state: state.clone(),
             game_id: game_id.to_string(),
             seat,
+            account,
             updates,
             viewed_at: Mutex::new(None),
         })
@@ -287,9 +302,10 @@ impl GameLink for InProcessLink {
         let seat = self.seat;
         let elapsed_us = self.microseconds_since_view();
         let sent = game_service::submit_with(&self.state, &self.game_id, |game| {
-            require_own_engine_seat(game, seat, &message)?;
+            require_own_engine_seat(game, seat, &self.account, &message)?;
             let submission =
-                Submission::new(GameCommand::sent_by(None, message.clone())).with_snapshot();
+                Submission::new(GameCommand::sent_by(self.account.clone(), message.clone()))
+                    .with_snapshot();
             Ok(match elapsed_us {
                 Some(elapsed_us) => submission.measured(elapsed_us),
                 None => submission,
@@ -309,7 +325,7 @@ impl GameLink for InProcessLink {
             }
         };
         accepted
-            .told_to(&self.state, &Viewer::EngineSeat(seat))
+            .told_to(&self.state, &Viewer::Account(self.account.clone()))
             .await
             .map_err(refuse)
     }
@@ -320,6 +336,7 @@ impl GameLink for InProcessLink {
 fn require_own_engine_seat(
     game: &GameSession,
     seat: SeatId,
+    account: &PlayerId,
     message: &GameMessage,
 ) -> Result<(), ApiProblem> {
     let named = match message {
@@ -336,10 +353,12 @@ fn require_own_engine_seat(
             ));
         }
     };
-    let holds = game
-        .seats()
-        .iter()
-        .any(|held| held.id == seat && held.kind == api::SeatKind::Engine && held.number == named);
+    let holds = game.seats().iter().any(|held| {
+        held.id == seat
+            && held.kind == api::SeatKind::Engine
+            && held.holder() == Some(account.0.as_str())
+            && held.number == named
+    });
     if holds {
         Ok(())
     } else {

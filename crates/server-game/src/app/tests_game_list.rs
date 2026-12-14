@@ -412,6 +412,50 @@ async fn a_creator_who_played_a_finished_game_hides_it_with_their_own_seat_once(
     );
 }
 
+/// R19: in a finished game a player who is not the creator hides their own
+/// seat and the game leaves their list only: the creator still has it listed
+/// and a third player's entry is unchanged. The rule is the creator's alone, to
+/// take the game off a creator's list with their own seat (71-03's `Hide` row).
+#[tokio::test]
+async fn a_non_creator_hiding_their_own_seat_of_a_finished_game_leaves_the_creators_list_alone() {
+    let game = invited_game().await.accepted().await;
+    // Alice withdraws her seat, so the game is listed for her only as its
+    // creator, which is what a wrongful hide would take away.
+    accepted(
+        send_withdraw(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            ALICE_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    // Bob resigns: the game is over.
+    accepted(send_resign(game.app.clone(), &game.bob.session_token, &game.game_id, 0).await).await;
+    let before = game.relationships().await;
+    assert_eq!(before[0], Some(Creator));
+    assert!(before[1].is_some() && before[2].is_some());
+
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            Some(BOB_SEAT),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(
+        game.relationships().await,
+        [before[0], None, before[2]],
+        "only Bob's list loses the game: the creator keeps it and Carol's entry is as it was"
+    );
+}
+
 /// R18: the creator who withdrew and hid their own seat while the game was
 /// `Waiting` still has it listed once it is started.
 #[tokio::test]

@@ -1,4 +1,4 @@
-use api::{BoardCellDto, GameStatus, SeatKind};
+use api::{BoardCellDto, GameStatus};
 use serde::{Deserialize, Serialize};
 use sqlx::{
     Pool, Row, Sqlite,
@@ -13,7 +13,9 @@ use game_wire::SeatId;
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
 
 #[cfg(test)]
-mod game_log_tests;
+pub(crate) mod game_log_tests;
+#[cfg(test)]
+mod migration_0009_tests;
 mod snapshot_seats;
 use snapshot_seats::{
     LegacyGame, LegacyParticipant, PersistedSeat, SCHEMA_VERSION, seats_from_legacy,
@@ -191,8 +193,12 @@ pub async fn connect(database_url: &str) -> Result<Pool<Sqlite>, sqlx::Error> {
     // handful of players are active concurrently. Persists in the database
     // file itself once set — see docs/4.1-configuration.md's "Infrastructure
     // Configuration" section for the pragma verification this replaced.
+    // `foreign_keys` is set rather than left to sqlx's default: the schema's
+    // cascades (migration 0009) are what delete a game's rows and a deleted
+    // account's, so a connection without them would leave rows behind.
     let options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
+        .foreign_keys(true)
         .journal_mode(SqliteJournalMode::Wal);
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -376,20 +382,18 @@ pub async fn save_game_logged(
             .expect("compute_participant_outcomes covers every participant");
         sqlx::query(
             "insert into game_participants (
-                id, game_id, seat_number, kind, display_name, player_id, engine_id, score, joined_at, outcome, bingo_count
-            ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                game_id, seat_id, seat_number, player_id, score, joined_at, outcome, bingo_count
+            ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
+        .bind(&session.id)
         // Keyed by the seat's id, which the start never changes, where the
         // number a spent seat's drop shifts would have the row's key move.
-        .bind(format!("{}-seat-{}", session.id, participant.id.0))
-        .bind(&session.id)
+        .bind(participant.id.0 as i64)
         .bind(participant.number as i64)
-        .bind(kind_name(&participant.kind))
-        .bind(&participant.display_name)
         // Who holds the seat: a seat that is invited, declined or withdrawn
-        // names nobody here, as an unclaimed seat always did.
+        // names nobody here, as an unclaimed seat always did. A bot's seat
+        // names the bot's account.
         .bind(participant.holder())
-        .bind(&participant.engine_id)
         .bind(participant.score())
         .bind(now)
         .bind(outcome.outcome.map(crate::stats::Outcome::as_db_str))
@@ -429,13 +433,12 @@ pub async fn save_game_logged(
     for record in &session.messages {
         sqlx::query(
             "insert into game_messages (
-                id, game_id, player_id, display_name, body, created_at
-            ) values (?1, ?2, ?3, ?4, ?5, ?6)",
+                id, game_id, player_id, body, created_at
+            ) values (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(&record.id)
         .bind(&session.id)
         .bind(&record.player_id)
-        .bind(&record.display_name)
         .bind(&record.body)
         .bind(record.created_at)
         .execute(&mut *tx)
@@ -736,11 +739,15 @@ pub async fn list_player_summaries(
     pool: &Pool<Sqlite>,
 ) -> Result<Vec<api::AdminPlayerSummaryDto>, sqlx::Error> {
     let rows = sqlx::query(
-        "select p.id, p.display_name, p.email, p.created_at, p.last_seen_at,
-                r.rating, coalesce(r.games_rated, 0)
+        "select p.id, p.display_name, coalesce(p.email, ''), p.created_at, p.last_seen_at,
+                r.rating, coalesce(
+                    (select sum(games_rated) from player_ratings where player_id = p.id), 0)
          from players p
          left join player_ratings r
-             on r.subject_kind = 'player' and r.subject_id = p.id
+             on r.player_id = p.id
+            and r.edition = (select edition from player_ratings
+                             where player_id = p.id
+                             order by updated_at desc, edition limit 1)
          order by p.created_at desc",
     )
     .fetch_all(pool)
@@ -824,107 +831,49 @@ pub async fn invalidate_sessions_for_player(
     Ok(())
 }
 
-/// Deletes a player along with everything keyed to their account —
-/// sessions, invitations, outstanding password-reset tokens, and their
-/// rating record and per-game rating history — but preserves game history:
-/// `game_participants.player_id` is unclaimed (set to null) rather than
-/// deleting the participant row or the game, matching how an anonymous,
-/// never-claimed seat already behaves — the seat and its moves stay, just
-/// no longer bound to an account.
+/// Deletes a player. **The schema does the rest** (migration 0009): their
+/// sessions, outstanding password-reset tokens, invitations sent and received,
+/// rating record and rating history go with the account (`on delete cascade`),
+/// and a seat of theirs in a game is unclaimed (`on delete set null`) rather than
+/// deleted, as an anonymous, never-claimed seat already behaves.
 ///
-/// The rating rows go because they're keyed by `subject_id = players.id`
-/// with no foreign key to enforce it: left behind, `GET
-/// /players/{id}/stats` keeps serving a deleted account's rating and
-/// history indefinitely. The reset tokens go for the same reason — a live
-/// emailed link outliving the account it was issued for.
+/// The rating rows go because they belong to the account: left behind, `GET
+/// /players/{id}/stats` would keep serving a deleted account's rating and
+/// history indefinitely. The reset tokens go for the same reason: a live
+/// emailed link must not outlive the account it was issued for.
 pub async fn delete_player(pool: &Pool<Sqlite>, player_id: &str) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("delete from sessions where player_id = ?1")
-        .bind(player_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("delete from password_reset_tokens where player_id = ?1")
-        .bind(player_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "delete from game_invitations where invited_player_id = ?1 or inviting_player_id = ?1",
-    )
-    .bind(player_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("delete from player_ratings where subject_kind = 'player' and subject_id = ?1")
-        .bind(player_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("delete from rating_history where subject_kind = 'player' and subject_id = ?1")
-        .bind(player_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("update game_participants set player_id = null where player_id = ?1")
-        .bind(player_id)
-        .execute(&mut *tx)
-        .await?;
     let result = sqlx::query("delete from players where id = ?1")
         .bind(player_id)
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
-    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
-/// Deletes a game and everything that belongs to it (participants, moves,
-/// chat, invitations). Doesn't touch player accounts. This is the database
-/// side only: delete a game through `app::delete_game`, which takes the game's
-/// lock, retires it from the in-memory `AppState.games` map and sends the
-/// deleted notice.
+/// Deletes a game and everything that belongs to it: its seats, moves, chat,
+/// invitations and log go by the foreign keys (`on delete cascade`, migration
+/// 0009). Doesn't touch player accounts. This is the database side only: delete
+/// a game through `app::delete_game`, which takes the game's lock, retires it
+/// from the in-memory `AppState.games` map and sends the deleted notice.
 ///
 /// **`rating_history` survives.** A player's rating history belongs to the
-/// player rather than to the games that produced it (docs/1.0-rules.md,
-/// ACC-3 and RET-2), and it is what makes deleting games acceptable at all —
-/// every game is deleted eventually, so history that went with them would
-/// mean nobody had one.
+/// player rather than to the games that produced it (docs/4.1.0-rules.md,
+/// ACC-3 and RET-2), and it is what makes deleting games acceptable at all:
+/// every game is deleted eventually, so history that went with them would mean
+/// nobody had one. Each point's `game_id` becomes null (`on delete set null`),
+/// which `RatingPointDto` tells a client as no game (#66), where a surviving ID
+/// would name a game nobody can open.
 ///
-/// This did delete it, for a reason that turned out to cost more than it
-/// saved: each row carries the `game_id` it came from and `RatingPointDto`
-/// hands that id to the client, so a surviving row leaves the graph plotting
-/// a point that links to a game nobody can open. That is a broken link. The
-/// alternative was a rating graph that quietly emptied itself a week after
-/// each game, which is data loss.
-///
-/// What this still deliberately does *not* do is unwind the rating itself —
-/// `player_ratings.rating` keeps the value this game moved it to.
-/// Recomputing every subsequent game's ELO to excise one result is far more
-/// than a delete should do.
+/// What this deliberately does *not* do is unwind the rating itself:
+/// `player_ratings.rating` keeps the value this game moved it to. Recomputing
+/// every subsequent game's ELO to excise one result is far more than a delete
+/// should do.
 pub async fn delete_game(pool: &Pool<Sqlite>, game_id: &str) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("delete from game_moves where game_id = ?1")
-        .bind(game_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("delete from game_messages where game_id = ?1")
-        .bind(game_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("delete from game_participants where game_id = ?1")
-        .bind(game_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("delete from game_invitations where game_id = ?1")
-        .bind(game_id)
-        .execute(&mut *tx)
-        .await?;
-    // By hand until the rebuild declares the foreign key (migration 0008 has
-    // none).
-    sqlx::query("delete from game_events where game_id = ?1")
-        .bind(game_id)
-        .execute(&mut *tx)
-        .await?;
+    // One statement: the foreign keys delete the game's moves, messages, seats,
+    // invitations and log, and set `rating_history.game_id` to null.
     let result = sqlx::query("delete from games where id = ?1")
         .bind(game_id)
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
-    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -970,15 +919,109 @@ pub async fn upsert_engine_profiles(
 
 // ========== Authentication Functions ==========
 
+/// What an account can sign in with: a person has an address and a password
+/// hash, a bot has neither (71-09, *A bot account's `players` row*). The rule is
+/// Rust's, not a check in the database: a row that breaks it cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credentials {
+    Human {
+        email: String,
+        password_hash: String,
+    },
+    Bot,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlayerRecord {
     pub id: String,
     pub display_name: String,
-    pub email: String,
-    pub password_hash: String,
+    pub credentials: Credentials,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_seen_at: Option<i64>,
+}
+
+impl PlayerRecord {
+    /// The address of a person's account; a bot has none.
+    pub fn email(&self) -> Option<&str> {
+        match &self.credentials {
+            Credentials::Human { email, .. } => Some(email),
+            Credentials::Bot => None,
+        }
+    }
+
+    /// The hash of a person's password; a bot has none, so no password signs in
+    /// to its account.
+    pub fn password_hash(&self) -> Option<&str> {
+        match &self.credentials {
+            Credentials::Human { password_hash, .. } => Some(password_hash),
+            Credentials::Bot => None,
+        }
+    }
+
+    pub fn is_bot(&self) -> bool {
+        self.credentials == Credentials::Bot
+    }
+}
+
+/// The suffix that makes a display name a bot's: a space and `(bot)`.
+const BOT_NAME_SUFFIX: &str = " (bot)";
+
+/// Whether a display name is a bot's: it ends in a space and `(bot)`, compared
+/// folded and with trailing spaces trimmed (71-09). No player can register or
+/// rename to one, so a bot's name never clashes with a person's.
+pub fn is_bot_display_name(name: &str) -> bool {
+    fold_display_name(name)
+        .trim_end_matches(' ')
+        .ends_with(BOT_NAME_SUFFIX)
+}
+
+/// The display name of the account a listed engine's bot plays under:
+/// `<engine> (bot)`.
+pub fn bot_display_name(engine: &str) -> String {
+    format!("{engine}{BOT_NAME_SUFFIX}")
+}
+
+const PLAYER_COLUMNS: &str =
+    "id, display_name, email, password_hash, created_at, updated_at, last_seen_at";
+
+/// Reads a `players` row selected with [`PLAYER_COLUMNS`]. **A row that breaks
+/// the rule is an error**: a bot (by its name) with an address or a password
+/// hash, or a person without both.
+fn player_from_row(row: sqlx::sqlite::SqliteRow) -> Result<PlayerRecord, sqlx::Error> {
+    let id: String = row.get(0);
+    let display_name: String = row.get(1);
+    let email: Option<String> = row.get(2);
+    let password_hash: Option<String> = row.get(3);
+    let credentials = match (is_bot_display_name(&display_name), email, password_hash) {
+        (true, None, None) => Credentials::Bot,
+        (false, Some(email), Some(password_hash)) => Credentials::Human {
+            email,
+            password_hash,
+        },
+        (true, _, _) => {
+            return Err(sqlx::Error::Decode(
+                format!(
+                    "the account {id} is a bot's by its name and has an address or a password hash"
+                )
+                .into(),
+            ));
+        }
+        (false, _, _) => {
+            return Err(sqlx::Error::Decode(
+                format!("the account {id} is a person's and lacks an address or a password hash")
+                    .into(),
+            ));
+        }
+    };
+    Ok(PlayerRecord {
+        id,
+        display_name,
+        credentials,
+        created_at: row.get(4),
+        updated_at: row.get(5),
+        last_seen_at: row.get(6),
+    })
 }
 
 pub async fn create_player(
@@ -1006,8 +1049,41 @@ pub async fn create_player(
     Ok(PlayerRecord {
         id: id.to_string(),
         display_name: display_name.to_string(),
-        email: email.to_string(),
-        password_hash: password_hash.to_string(),
+        credentials: Credentials::Human {
+            email: email.to_string(),
+            password_hash: password_hash.to_string(),
+        },
+        created_at: now,
+        updated_at: now,
+        last_seen_at: None,
+    })
+}
+
+/// Makes the account of a bot: `display_name` is `<engine> (bot)`, and the row
+/// has no address and no password hash. Registration cannot make one; the
+/// migration makes those of the engines that had ratings, and the server makes
+/// the rest of a default bot list at start-up.
+pub async fn create_bot_player(
+    pool: &Pool<Sqlite>,
+    id: &str,
+    display_name: &str,
+) -> Result<PlayerRecord, sqlx::Error> {
+    debug_assert!(is_bot_display_name(display_name));
+    let now = now_unix_seconds();
+    sqlx::query(
+        "insert into players (id, display_name, display_name_folded, created_at, updated_at)
+         values (?1, ?2, ?3, ?4, ?4)",
+    )
+    .bind(id)
+    .bind(display_name)
+    .bind(fold_display_name(display_name))
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(PlayerRecord {
+        id: id.to_string(),
+        display_name: display_name.to_string(),
+        credentials: Credentials::Bot,
         created_at: now,
         updated_at: now,
         last_seen_at: None,
@@ -1037,23 +1113,14 @@ pub async fn get_player_by_name(
     pool: &Pool<Sqlite>,
     display_name: &str,
 ) -> Result<Option<PlayerRecord>, sqlx::Error> {
-    let row = sqlx::query(
-        "select id, display_name, email, password_hash, created_at, updated_at, last_seen_at
-         from players where display_name_folded = ?1",
-    )
+    let row = sqlx::query(&format!(
+        "select {PLAYER_COLUMNS} from players where display_name_folded = ?1"
+    ))
     .bind(fold_display_name(display_name))
     .fetch_optional(pool)
     .await?;
 
-    Ok(row.map(|r| PlayerRecord {
-        id: r.get(0),
-        display_name: r.get(1),
-        email: r.get(2),
-        password_hash: r.get(3),
-        created_at: r.get(4),
-        updated_at: r.get(5),
-        last_seen_at: r.get(6),
-    }))
+    row.map(player_from_row).transpose()
 }
 
 /// Case-sensitive exact match, same as `get_player_by_name` — email
@@ -1075,23 +1142,14 @@ pub async fn get_player_by_email(
     pool: &Pool<Sqlite>,
     email: &str,
 ) -> Result<Option<PlayerRecord>, sqlx::Error> {
-    let row = sqlx::query(
-        "select id, display_name, email, password_hash, created_at, updated_at, last_seen_at
-         from players where email = ?1",
-    )
+    let row = sqlx::query(&format!(
+        "select {PLAYER_COLUMNS} from players where email = ?1"
+    ))
     .bind(email)
     .fetch_optional(pool)
     .await?;
 
-    Ok(row.map(|r| PlayerRecord {
-        id: r.get(0),
-        display_name: r.get(1),
-        email: r.get(2),
-        password_hash: r.get(3),
-        created_at: r.get(4),
-        updated_at: r.get(5),
-        last_seen_at: r.get(6),
-    }))
+    row.map(player_from_row).transpose()
 }
 
 /// Case-insensitive prefix match on `display_name`, for the "invite by
@@ -1124,23 +1182,14 @@ pub async fn get_player_by_id(
     pool: &Pool<Sqlite>,
     id: &str,
 ) -> Result<Option<PlayerRecord>, sqlx::Error> {
-    let row = sqlx::query(
-        "select id, display_name, email, password_hash, created_at, updated_at, last_seen_at
-         from players where id = ?1",
-    )
+    let row = sqlx::query(&format!(
+        "select {PLAYER_COLUMNS} from players where id = ?1"
+    ))
     .bind(id)
     .fetch_optional(pool)
     .await?;
 
-    Ok(row.map(|r| PlayerRecord {
-        id: r.get(0),
-        display_name: r.get(1),
-        email: r.get(2),
-        password_hash: r.get(3),
-        created_at: r.get(4),
-        updated_at: r.get(5),
-        last_seen_at: r.get(6),
-    }))
+    row.map(player_from_row).transpose()
 }
 
 #[derive(Debug, Clone)]
@@ -1603,7 +1652,7 @@ fn invitation_from_row(row: sqlx::sqlite::SqliteRow) -> InvitationRecord {
     }
 }
 
-const INVITATION_COLUMNS: &str = "id, game_id, invited_player_id, inviting_player_id, seat_number, status, created_at, responded_at, invited_email";
+const INVITATION_COLUMNS: &str = "id, game_id, invited_player_id, inviting_player_id, seat_id, status, created_at, responded_at, invited_email";
 
 pub async fn create_invitation(
     pool: &Pool<Sqlite>,
@@ -1616,7 +1665,7 @@ pub async fn create_invitation(
 ) -> Result<InvitationRecord, sqlx::Error> {
     let now = now_unix_seconds();
     sqlx::query(
-        "insert into game_invitations (id, game_id, invited_player_id, inviting_player_id, seat_number, status, created_at, invited_email)
+        "insert into game_invitations (id, game_id, invited_player_id, inviting_player_id, seat_id, status, created_at, invited_email)
          values (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7)",
     )
     .bind(id)
@@ -1764,7 +1813,7 @@ pub async fn get_pending_invitation_for_seat(
 ) -> Result<Option<InvitationRecord>, sqlx::Error> {
     let row = sqlx::query(&format!(
         "select {INVITATION_COLUMNS} from game_invitations
-         where game_id = ?1 and seat_number = ?2 and status = 'pending'"
+         where game_id = ?1 and seat_id = ?2 and status = 'pending'"
     ))
     .bind(game_id)
     .bind(seat_id.0 as i64)
@@ -1821,12 +1870,5 @@ fn status_name(status: &GameStatus) -> &'static str {
         GameStatus::Active => "active",
         GameStatus::Finished => "finished",
         GameStatus::Aborted => "aborted",
-    }
-}
-
-fn kind_name(kind: &SeatKind) -> &'static str {
-    match kind {
-        SeatKind::Human => "human",
-        SeatKind::Engine => "engine",
     }
 }

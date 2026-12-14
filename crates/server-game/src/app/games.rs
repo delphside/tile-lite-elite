@@ -218,6 +218,31 @@ pub(crate) async fn create_game(
         }
     }
 
+    // Every engine seat is held by the account of a bot the server runs
+    // (71-06b), found before anything is created so that a seat asking for a bot
+    // nobody runs fails cleanly too. The seat names the bot by its key or its
+    // engine's id; a seat that names none gets the first bot listed.
+    let mut listed_bots: HashMap<u8, ListedBot> = HashMap::new();
+    for (seat_number, seat) in request.seats.iter().enumerate() {
+        if seat.kind != api::SeatKind::Engine {
+            continue;
+        }
+        let bot = match seat.engine_id.as_deref() {
+            Some(name) => state.bot_list.named(name),
+            None => state.bot_list.bots().first(),
+        }
+        .ok_or_else(|| {
+            ApiProblem::new(
+                Reason::PlayerNotFound,
+                match seat.engine_id.as_deref() {
+                    Some(name) => format!("No bot named '{name}' is run here"),
+                    None => "No bot is run here".to_string(),
+                },
+            )
+        })?;
+        listed_bots.insert(seat_number as u8, bot.clone());
+    }
+
     let variant_name = request.variant.as_deref().unwrap_or("official");
     let rules = rules_shared::VariantRules::by_name(variant_name).ok_or_else(|| {
         ApiProblem::new(
@@ -240,11 +265,19 @@ pub(crate) async fn create_game(
             let display_name = named
                 .map(|player| player.display_name.clone())
                 .unwrap_or(seat.display_name);
-            // Only an engine seat has an engine; a human seat is rated by its
-            // player, and a seat with both is not rated at all.
+            // An engine seat is held by its bot's account, which is what it is
+            // rated as.
             match (seat.kind, seat.claim) {
                 (api::SeatKind::Engine, _) => {
-                    Seat::claimed(None, display_name, api::SeatKind::Engine, seat.engine_id)
+                    let bot = listed_bots
+                        .get(&(seat_number as u8))
+                        .expect("every engine seat was resolved above");
+                    Seat::claimed(
+                        Some(bot.account.clone()),
+                        display_name,
+                        api::SeatKind::Engine,
+                        Some(bot.engine_id.clone()),
+                    )
                 }
                 (api::SeatKind::Human, Some(api::SeatClaim::Creator)) => Seat::claimed(
                     Some(PlayerId(creator_player_id.clone())),

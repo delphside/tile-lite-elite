@@ -2073,8 +2073,9 @@ async fn the_database_size_is_recorded_once_a_day() {
 
     let today = &rows[0];
     assert_eq!(
-        today.players, 2,
-        "both registered players should be counted"
+        today.players,
+        2 + state.bot_list.bots().len() as i64,
+        "both registered players and each bot's account should be counted"
     );
     assert!(
         today.sessions >= 2,
@@ -2543,7 +2544,7 @@ async fn compute_winner_seat_ignores_a_resigned_seats_frozen_score() {
             .await
             .expect("game should exist");
         game.apply(
-            GameCommand::player(GameMessage::Resign { seat: 0 }),
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Resign { seat: 0 }),
             now_unix_seconds(),
         )
         .expect("Alice should be able to resign on her own turn");
@@ -4505,7 +4506,10 @@ async fn engine_vs_engine_game_appears_in_its_creators_list() {
     )
     .await;
     assert!(
-        created.seats.iter().all(|seat| seat.player_id.is_none()),
+        created
+            .seats
+            .iter()
+            .all(|seat| seat.player_id.as_deref() != Some(owner.player_id.as_str())),
         "the creator should not hold a seat in an all-engine game"
     );
 
@@ -5390,8 +5394,8 @@ async fn admin_user_listing_carries_rating_and_still_lists_unrated_accounts() {
     let unrated = register_player(app.clone(), "Unrated").await;
 
     sqlx::query(
-        "insert into player_ratings (subject_kind, subject_id, rating, games_rated, updated_at)
-         values ('player', ?1, 1612.5, 7, ?2)",
+        "insert into player_ratings (player_id, edition, rating, games_rated, updated_at)
+         values (?1, 'official', 1612.5, 7, ?2)",
     )
     .bind(&rated.player_id)
     .bind(now_unix_seconds())
@@ -5438,8 +5442,8 @@ async fn admin_deleting_a_user_removes_their_rating_rows_and_reset_tokens() {
     let now = now_unix_seconds();
     for player_id in [&alice.player_id, &bystander.player_id] {
         sqlx::query(
-            "insert into player_ratings (subject_kind, subject_id, rating, games_rated, updated_at)
-             values ('player', ?1, 1520.0, 3, ?2)",
+            "insert into player_ratings (player_id, edition, rating, games_rated, updated_at)
+             values (?1, 'official', 1520.0, 3, ?2)",
         )
         .bind(player_id)
         .bind(now)
@@ -5448,8 +5452,8 @@ async fn admin_deleting_a_user_removes_their_rating_rows_and_reset_tokens() {
         .expect("rating insert should succeed");
         sqlx::query(
             "insert into rating_history
-                (id, subject_kind, subject_id, game_id, rating_before, rating_after, created_at)
-             values (?1, 'player', ?2, 'some-game', 1500.0, 1520.0, ?3)",
+                (id, player_id, edition, game_id, rating_before, rating_after, created_at)
+             values (?1, ?2, 'official', null, 1500.0, 1520.0, ?3)",
         )
         .bind(format!("history-{player_id}"))
         .bind(player_id)
@@ -5483,8 +5487,8 @@ async fn admin_deleting_a_user_removes_their_rating_rows_and_reset_tokens() {
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
 
     for (table, column) in [
-        ("player_ratings", "subject_id"),
-        ("rating_history", "subject_id"),
+        ("player_ratings", "player_id"),
+        ("rating_history", "player_id"),
         ("password_reset_tokens", "player_id"),
     ] {
         let remaining: i64 =
@@ -5526,16 +5530,18 @@ async fn admin_deleting_a_game_keeps_its_rating_history() {
     let doomed = create_and_start_engine_game(app.clone(), "RatingHistoryDoomed").await;
     let survivor = create_and_start_engine_game(app.clone(), "RatingHistorySurvivor").await;
 
+    let someone = register_player(app.clone(), "Someone").await;
     let now = now_unix_seconds();
     for game_id in [&doomed.id, &survivor.id] {
         sqlx::query(
             "insert into rating_history
-                (id, subject_kind, subject_id, game_id, rating_before, rating_after, created_at)
-             values (?1, 'player', 'someone', ?2, 1500.0, 1516.0, ?3)",
+                (id, player_id, edition, game_id, rating_before, rating_after, created_at)
+             values (?1, ?4, 'official', ?2, 1500.0, 1516.0, ?3)",
         )
         .bind(format!("history-{game_id}"))
         .bind(game_id)
         .bind(now)
+        .bind(&someone.player_id)
         .execute(&state.db)
         .await
         .expect("history insert should succeed");
@@ -5551,15 +5557,17 @@ async fn admin_deleting_a_game_keeps_its_rating_history() {
     .await;
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
 
-    let kept: i64 = sqlx::query_scalar("select count(*) from rating_history where game_id = ?1")
-        .bind(&doomed.id)
-        .fetch_one(&state.db)
-        .await
-        .expect("count should succeed");
+    let kept: Vec<Option<String>> =
+        sqlx::query_scalar("select game_id from rating_history where id = ?1")
+            .bind(format!("history-{}", doomed.id))
+            .fetch_all(&state.db)
+            .await
+            .expect("select should succeed");
     assert_eq!(
-        kept, 1,
+        kept,
+        [None],
         "rating history belongs to the player, not to the game that produced \
-         it (ACC-3), so deleting the game leaves it standing"
+         it (ACC-3), so deleting the game leaves it standing, naming no game (#66)"
     );
 
     let survivor_points: i64 =
@@ -7914,7 +7922,7 @@ async fn adding_a_seat_keeps_the_engine_id_on_an_engine_seat() {
             &waiting.alice.session_token,
             &waiting.game.id,
             NewSeatDto::Bot {
-                player_id: "greedy-v1".to_string(),
+                player_id: greedy_account(&state),
             },
         )
         .await,

@@ -41,6 +41,7 @@ use rules_shared::format_move_error;
 // together. See docs/1.2-components-and-interactions.md.
 mod admin;
 mod auth;
+mod bot_list;
 mod bots;
 mod catalog;
 mod common;
@@ -62,6 +63,8 @@ mod sweeps_game;
 mod tests;
 #[cfg(test)]
 mod tests_account_lifecycle;
+#[cfg(test)]
+mod tests_bot_accounts;
 #[cfg(test)]
 mod tests_bots;
 #[cfg(test)]
@@ -102,6 +105,7 @@ use self::ratings::*;
 use self::sweeps_capacity::*;
 use self::sweeps_game::*;
 
+pub use self::bot_list::{BOTS_SETTING, BotList, BotListError, ListedBot};
 pub use self::scheduler_jobs::spawn_scheduler;
 pub use self::support_mail::SupportMailConfig;
 
@@ -140,6 +144,9 @@ pub struct AppState {
     /// *going away* (1001) rather than vanish. See `begin_shutdown`.
     pub(crate) shutdown: tokio::sync::watch::Sender<bool>,
     pub engines: EngineRegistry,
+    /// The bots the server runs, each with the account it plays as
+    /// (`TILE_LITE_ELITE_BOTS`, 71-06b), resolved when the state is made.
+    pub bot_list: Arc<BotList>,
     /// Where the web client is actually served from — needed server-side
     /// only for building an absolute link into a password-reset email
     /// (`{public_base_url}/reset-password?token=...`). Everything else the
@@ -207,16 +214,63 @@ fn concurrency_from_env(var: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Why the server could not be made: the database, or the list of bots.
+#[derive(Debug)]
+pub enum StartError {
+    Database(sqlx::Error),
+    /// `TILE_LITE_ELITE_BOTS` names what cannot be run; the error names the
+    /// setting.
+    BotList(BotListError),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "the database could not be opened: {error}"),
+            Self::BotList(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+impl From<sqlx::Error> for StartError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<BotListError> for StartError {
+    fn from(error: BotListError) -> Self {
+        Self::BotList(error)
+    }
+}
+
 impl AppState {
+    /// The server, with its bots from `TILE_LITE_ELITE_BOTS`.
     pub async fn new(
         database_url: &str,
         public_base_url: String,
         email: crate::email::EmailConfig,
-    ) -> Result<Self, sqlx::Error> {
+    ) -> Result<Self, StartError> {
+        let bots = std::env::var(BOTS_SETTING).ok();
+        Self::new_with_bots(database_url, public_base_url, email, bots.as_deref()).await
+    }
+
+    /// [`AppState::new`] with the setting's value given, which a test uses
+    /// rather than the process's environment. A list that cannot be run is
+    /// refused here, so the server does not start (71-06b, G4).
+    pub async fn new_with_bots(
+        database_url: &str,
+        public_base_url: String,
+        email: crate::email::EmailConfig,
+        bots: Option<&str>,
+    ) -> Result<Self, StartError> {
         let db = persistence::connect(database_url).await?;
         let schema_version = persistence::applied_schema_version(&db).await?;
         let engines = EngineRegistry::default();
         persistence::upsert_engine_profiles(&db, &engines.metadata()).await?;
+        let bot_list = Arc::new(BotList::resolve(bots, &db, &engines).await?);
 
         let mut games = HashMap::new();
         for id in persistence::list_game_ids(&db).await? {
@@ -251,6 +305,7 @@ impl AppState {
             feeds,
             shutdown,
             engines,
+            bot_list,
             public_base_url,
             email,
             schema_version,

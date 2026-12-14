@@ -73,7 +73,8 @@ pub enum GameMessageDto {
     /// Takes the game off the sender's list. `Some`: their own seat, once
     /// they are no longer playing in it. `None`: the game itself, the
     /// creator's once it is over. A creator's `Some(own)` once it is over
-    /// does the same as `None`; before then it hides only the seat.
+    /// takes the game off their list as `None` does, and also hides the seat;
+    /// before then it hides only the seat.
     Hide {
         seat: Option<u32>,
     },

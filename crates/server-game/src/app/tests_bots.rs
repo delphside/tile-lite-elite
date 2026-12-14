@@ -80,7 +80,10 @@ async fn a_bot_ends_when_its_game_is_over() {
     game_service::submit(
         &state,
         &game_id,
-        game_service::Submission::new(GameCommand::player(GameMessage::Resign { seat: 0 })),
+        game_service::Submission::new(GameCommand::sent_by(
+            crate::game_state::anyone(),
+            GameMessage::Resign { seat: 0 },
+        )),
     )
     .await
     .unwrap_or_else(|_| panic!("the person resigns"));

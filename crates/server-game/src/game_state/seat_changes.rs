@@ -55,10 +55,10 @@ impl GameSession {
                 SeatKind::Human,
                 None,
             ),
-            // The bot's account is `lookup.player` once bots have accounts; until then the
-            // engine is named by `lookup.engine_id` and the seat holds no one.
+            // The bot's account is `lookup.player`, which holds the seat; the
+            // engine it plays is named by `lookup.engine_id` for the old DTOs.
             NewSeat::Bot { .. } => Seat::claimed(
-                lookup.player,
+                Some(lookup.player.ok_or_else(missing)?),
                 lookup.display_name,
                 SeatKind::Engine,
                 lookup.engine_id,
@@ -100,7 +100,7 @@ impl GameSession {
     pub(super) fn withdraw_seat(
         &mut self,
         id: SeatId,
-        sender: Option<&PlayerId>,
+        sender: &PlayerId,
     ) -> Result<GameEvent, ApplyError> {
         if self.status != GameStatus::Waiting {
             return Err(ApplyError::SeatChangeAfterStart(SeatChange::Withdraw));
@@ -114,8 +114,8 @@ impl GameSession {
         if seat.is_spent() {
             return Err(ApplyError::SeatSpent);
         }
-        let sender = sender.map(|player| player.0.as_str());
-        let by_its_player = sender.is_some() && seat.holder() == sender && sender != creator;
+        let sender = sender.0.as_str();
+        let by_its_player = seat.holder() == Some(sender) && Some(sender) != creator;
         seat.state = SeatState::Withdrawn;
         if by_its_player {
             seat.hidden_by_player = true;
@@ -230,11 +230,10 @@ impl GameSession {
     pub(super) fn hide(
         &mut self,
         seat: Option<SeatId>,
-        sender: Option<&PlayerId>,
+        sender: &PlayerId,
     ) -> Result<GameEvent, ApplyError> {
         let over = matches!(self.status, GameStatus::Finished | GameStatus::Aborted);
-        let by_creator = sender
-            .is_some_and(|player| self.creator_player_id.as_deref() == Some(player.0.as_str()));
+        let by_creator = self.creator_player_id.as_deref() == Some(sender.0.as_str());
         if let Some(id) = seat {
             let held = self
                 .seats
@@ -301,7 +300,7 @@ mod tests {
         message: GameMessage,
     ) -> Result<Applied, ApplyError> {
         game.apply(
-            GameCommand::sent_by(Some(PlayerId(sender.to_string())), message),
+            GameCommand::sent_by(PlayerId(sender.to_string()), message),
             NOW,
         )
     }
@@ -315,7 +314,7 @@ mod tests {
 
     fn add(game: &mut GameSession, seat: NewSeat, lookup: Resolved) -> Result<Applied, ApplyError> {
         game.apply(
-            GameCommand::sent_by(Some(alice()), GameMessage::SeatAdded { seat }).resolving(lookup),
+            GameCommand::sent_by(alice(), GameMessage::SeatAdded { seat }).resolving(lookup),
             NOW,
         )
     }
@@ -348,7 +347,7 @@ mod tests {
         let id = game.seats()[number as usize].id;
         game.apply(
             GameCommand::sent_by(
-                Some(PlayerId(player.to_string())),
+                PlayerId(player.to_string()),
                 GameMessage::InvitationAccepted { seat: id },
             )
             .resolving(lookup(player)),
@@ -375,7 +374,7 @@ mod tests {
     }
 
     fn player(message: GameMessage) -> GameCommand {
-        GameCommand::sent_by(Some(alice()), message)
+        GameCommand::sent_by(alice(), message)
     }
 
     // ---- adding a seat -----------------------------------------------------
@@ -469,14 +468,14 @@ mod tests {
         let mut game = creators_game();
         add(&mut game, NewSeat::Own, lookup("Alice")).unwrap();
         let bot = Resolved {
+            player: Some(PlayerId("greedy-bot".into())),
             display_name: "Greedy".to_string(),
             engine_id: Some("greedy-v1".to_string()),
-            ..Resolved::default()
         };
         add(
             &mut game,
             NewSeat::Bot {
-                player: PlayerId("greedy-v1".into()),
+                player: PlayerId("greedy-bot".into()),
             },
             bot,
         )
@@ -485,6 +484,11 @@ mod tests {
         assert_eq!(game.seats()[1].holder(), Some("alice"));
         assert_eq!(game.seats()[2].state, SeatState::Claimed);
         assert_eq!(game.seats()[2].kind, SeatKind::Engine);
+        assert_eq!(
+            game.seats()[2].holder(),
+            Some("greedy-bot"),
+            "the bot's account holds its seat"
+        );
         assert_eq!(game.seats()[2].engine_id.as_deref(), Some("greedy-v1"));
         assert_eq!(game.seats()[2].invitation, None);
     }
@@ -521,7 +525,7 @@ mod tests {
         let mut game = creators_game();
         add_open(&mut game);
         let no_lookup = GameCommand::sent_by(
-            Some(alice()),
+            alice(),
             GameMessage::SeatAdded {
                 seat: NewSeat::Open,
             },
@@ -533,7 +537,7 @@ mod tests {
         ));
         assert_eq!(picture(&game), before);
         let nameless = GameCommand::sent_by(
-            Some(alice()),
+            alice(),
             GameMessage::SeatAdded {
                 seat: NewSeat::ByName {
                     display_name: "x".into(),
@@ -548,12 +552,15 @@ mod tests {
 
         // Claim the open seat in the fixture's way so the game can start.
         claim(&mut game, 1, "bob");
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
         refused(
             &mut game,
             GameCommand::sent_by(
-                Some(alice()),
+                alice(),
                 GameMessage::SeatAdded {
                     seat: NewSeat::Open,
                 },
@@ -848,8 +855,11 @@ mod tests {
         let mut game = creators_game();
         add_open(&mut game);
         claim(&mut game, 1, "bob");
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
         game
     }
 
@@ -859,7 +869,10 @@ mod tests {
         let (version, turn) = (game.version(), game.turn());
 
         let applied = game
-            .apply(GameCommand::player(GameMessage::Start), NOW)
+            .apply(
+                GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+                NOW,
+            )
             .unwrap();
 
         assert_eq!(applied.event, Some(GameEvent::Started));
@@ -883,8 +896,11 @@ mod tests {
             GameMessage::SeatsSwapped { a: SeatId(0), b },
         )
         .unwrap();
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
         assert_eq!(game.current_seat, 0);
         assert_eq!(game.seats()[0].holder(), Some("bob"));
     }
@@ -895,13 +911,16 @@ mod tests {
         add_open(&mut game);
         refused(
             &mut game,
-            GameCommand::player(GameMessage::Start),
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
             ApplyError::SeatsNotFilled,
         );
         // Answered, the start goes through.
         claim(&mut game, 1, "bob");
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -912,7 +931,7 @@ mod tests {
         // GAME-3 is checked after the drop: two seats were there, one is left.
         refused(
             &mut game,
-            GameCommand::player(GameMessage::Start),
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
             ApplyError::TooFewSeats,
         );
         // And before the pending check: one seat left, another pending.
@@ -933,7 +952,7 @@ mod tests {
         .unwrap();
         refused(
             &mut one_and_pending,
-            GameCommand::player(GameMessage::Start),
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
             ApplyError::TooFewSeats,
         );
     }
@@ -947,8 +966,11 @@ mod tests {
             GameMessage::SeatWithdrawn { seat: SeatId(3) },
         )
         .unwrap();
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
         assert_eq!(game.seats().len(), 2);
     }
 
@@ -1050,18 +1072,24 @@ mod tests {
                 .id;
             game.apply(
                 GameCommand::sent_by(
-                    Some(PlayerId(who.into())),
+                    PlayerId(who.into()),
                     GameMessage::InvitationAccepted { seat },
                 ),
                 NOW,
             )
             .unwrap();
         }
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
         let carols = game.seats()[2].id;
-        game.apply(GameCommand::player(GameMessage::Resign { seat: 2 }), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Resign { seat: 2 }),
+            NOW,
+        )
+        .unwrap();
         assert!(matches!(
             game.seat(carols).unwrap().state,
             SeatState::Departed { .. }

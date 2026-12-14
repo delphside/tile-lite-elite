@@ -115,7 +115,10 @@ pub mod settings;
 // It takes away the routes the messages replace (`start`, `actions`, `chat`,
 // `abort`, `reorder-seats`, `seats` and its three, `invite`, `accept`,
 // `reject` and `remove`) and the old DTOs, and `GameInvitationDto` names its
-// seat by id. The admin routes keep their own shapes.
+// seat by id. The admin routes keep their own shapes. It also brings
+// `RatingPointDto.game_id` as an `Option`, `None` for a point whose game has
+// been deleted (#66; migration 0009): a changed shape, in the same unreleased
+// 3.0, so the number does not move.
 pub const API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 0 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -385,6 +388,7 @@ pub enum Reason {
     InvitationAlreadyAnswered,
     AccountHasGames,
     AccountSignedIn,
+    AccountIsListedBot,
     UnknownStatusFilter,
     MalformedRequest,
     NoSuchRoute,
@@ -459,6 +463,7 @@ impl Reason {
         Self::InvitationAlreadyAnswered,
         Self::AccountHasGames,
         Self::AccountSignedIn,
+        Self::AccountIsListedBot,
         Self::UnknownStatusFilter,
         Self::MalformedRequest,
         Self::NoSuchRoute,
@@ -529,6 +534,7 @@ impl Reason {
             Self::InvitationAlreadyAnswered => (400, ErrorType::Business, false),
             Self::AccountHasGames => (400, ErrorType::Business, false),
             Self::AccountSignedIn => (400, ErrorType::Business, false),
+            Self::AccountIsListedBot => (400, ErrorType::Business, false),
             Self::UnknownStatusFilter => (400, ErrorType::Business, false),
             Self::MalformedRequest => (400, ErrorType::Business, false),
             Self::NoSuchRoute => (404, ErrorType::Business, false),
@@ -975,7 +981,10 @@ pub struct PlayerStatsDto {
 /// immediately after one specific game.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RatingPointDto {
-    pub game_id: String,
+    /// The game the point came from, or `None` once that game has been deleted:
+    /// a point outlives its game (RET-2), and a client is told so plainly
+    /// rather than handed an ID that names nothing (#66).
+    pub game_id: Option<String>,
     pub rating_after: f64,
     pub created_at: i64,
 }

@@ -63,7 +63,7 @@ pub(crate) async fn post_game_message(
         let message = message_from_dto(message, &game.rules).map_err(wire_problem)?;
         authorise(game, &headers, &sender, &message)?;
         followup = Followup::of(game, &sender, &message);
-        let mut command = GameCommand::sent_by(Some(sender.clone()), message);
+        let mut command = GameCommand::sent_by(sender.clone(), message);
         if let Some(resolved) = resolved {
             command = command.resolving(resolved);
         }
@@ -114,15 +114,22 @@ async fn resolve(
     Ok(match message {
         GameMessageDto::SeatAdded { seat } => Some(match seat {
             NewSeatDto::Own => named(callers_name(state, caller).await?),
-            // Until bots have accounts, a listed bot is named by its engine.
-            NewSeatDto::Bot { player_id } => Resolved {
-                player: None,
-                display_name: state.engines.find(player_id).map_or_else(
-                    || player_id.clone(),
-                    |engine| engine.metadata().name.clone(),
-                ),
-                engine_id: Some(player_id.clone()),
-            },
+            // A bot's seat names the account of a bot the server runs
+            // (71-06b): its engine is the one it plays, and the seat shows the
+            // engine's name.
+            NewSeatDto::Bot { player_id } => {
+                let bot = state.bot_list.by_account(player_id).ok_or_else(|| {
+                    ApiProblem::new(Reason::PlayerNotFound, "That account is not a bot run here")
+                })?;
+                Resolved {
+                    player: Some(bot.account.clone()),
+                    display_name: state.engines.find(&bot.engine_id).map_or_else(
+                        || bot.display_name.clone(),
+                        |engine| engine.metadata().name.clone(),
+                    ),
+                    engine_id: Some(bot.engine_id.clone()),
+                }
+            }
             NewSeatDto::ByName { display_name } => {
                 let player = persistence::get_player_by_name(&state.db, display_name)
                     .await
@@ -238,7 +245,7 @@ fn authorise(
         }
         // Hiding the game itself, without naming a seat, is the creator's, once
         // it is over; a caller who holds a seat names it.
-        GameMessage::Hide { seat: None } => creator_only("hide a game without a seat"),
+        GameMessage::Hide { seat: None } => creator_only("hide a game without naming a seat"),
     }
 }
 

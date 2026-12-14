@@ -38,6 +38,21 @@ in number order. The tables they create are in
    2. in a later release, stop writing the old column and drop it in a
       migration.
 
+## Migrations that are not additive
+
+- **`0009_foreign_keys_and_bot_accounts.sql`** is not additive, and drops
+  columns without the two releases of rule 4, as 3.0 is unreleased and 71-08
+  allows (the design authority's answers 1 and 2). It runs in sqlx's one
+  transaction: it renames each table it changes to `*_old` before it creates
+  any new one, drops the old indexes first (an index keeps its name through a
+  rename), creates the tables with their foreign keys, copies what is kept and
+  drops the `*_old` tables. It **deletes every game** and what is keyed to one,
+  makes an account (no address, no password) for each engine that has ratings,
+  and keys ratings by account and edition. It stops, leaving the database at
+  0008, naming the account, for a player already holding a bot's name
+  (`<engine> (bot)`), for a trigger or a view, or for a foreign key that a copy
+  breaks. `0008_game_events.sql` is not edited: 0009 rebuilds the table it made.
+
 Rolling back across any migration, additive or not, restores the database from
 the snapshot taken before it
 ([4.3.6](../../../docs/4.3.6-when-a-release-goes-wrong.md#2-roll-back-across-a-migration)).

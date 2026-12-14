@@ -24,10 +24,7 @@ pub(super) const ALICE: &str = "alice";
 pub(super) const BOB: &str = "bob";
 
 pub(super) fn from(sender: &str, message: GameMessage) -> Submission {
-    Submission::new(GameCommand::sent_by(
-        Some(PlayerId(sender.to_string())),
-        message,
-    ))
+    Submission::new(GameCommand::sent_by(PlayerId(sender.to_string()), message))
 }
 
 pub(super) fn system(message: SystemMessage) -> Submission {
@@ -37,6 +34,18 @@ pub(super) fn system(message: SystemMessage) -> Submission {
 /// A game of Alice (its creator) and Bob, created through the Game service,
 /// waiting to start, and in the map.
 pub(super) async fn waiting_game(state: &AppState) -> String {
+    // Their accounts, which a seat names: a seat's player is a foreign key.
+    for name in [ALICE, BOB] {
+        if persistence::get_player_by_id(&state.db, name)
+            .await
+            .expect("the account is looked up")
+            .is_none()
+        {
+            persistence::create_player(&state.db, name, name, &format!("{name}@example.com"), "x")
+                .await
+                .expect("the account is made");
+        }
+    }
     let seats = [ALICE, BOB]
         .iter()
         .map(|name| {
@@ -740,7 +749,7 @@ async fn every_message_that_changes_a_game_leaves_a_row_naming_who_made_the_chan
 /// An engine's turn is a change like any other: logged, with no account to
 /// name, and published.
 #[tokio::test]
-async fn an_engines_turns_are_logged_with_no_actor_and_published_one_at_a_time() {
+async fn an_engines_turns_are_logged_as_its_bots_account_and_published_one_at_a_time() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
     let alice = super::tests::register_player(app.clone(), "Alice").await;
@@ -791,11 +800,12 @@ async fn an_engines_turns_are_logged_with_no_actor_and_published_one_at_a_time()
     assert_eq!(rows[1].actor_id.as_deref(), Some(alice.player_id.as_str()));
     let turns = &rows[2..];
     assert!(turns.len() >= 2, "the engines played the game out");
+    let bot = greedy_account(&state);
     assert!(
         turns
             .iter()
-            .all(|row| row.actor_id.is_none() && row.kind != "created"),
-        "an engine seat has no account: {turns:?}"
+            .all(|row| row.actor_id.as_deref() == Some(bot.as_str()) && row.kind != "created"),
+        "an engine seat's changes are its bot's account's: {turns:?}"
     );
     // One version for each row that moved it, in order.
     let versions: Vec<i64> = rows.iter().map(|row| row.version).collect();

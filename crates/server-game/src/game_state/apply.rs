@@ -23,12 +23,13 @@ pub enum GameCommand {
     ///
     /// `apply` is a function of the game and the message, and the sender is
     /// checked before it (71-03, *Who sent a message is checked before
-    /// `apply`*). It is here only because a chat message records its author,
-    /// which `GameMessage::ChatPosted` does not name; `None` is a seat with
-    /// no account, an engine's today. No other message reads it.
+    /// `apply`*). It is here because a chat message records its author, which
+    /// `GameMessage::ChatPosted` does not name, and because a hide, a seat's
+    /// withdrawal and an invitation's answer are the sender's own. **Every
+    /// message has an account to name**: the link a message comes through knows
+    /// its caller, a bot's account included.
     Player {
-        /// Becomes `PlayerId` once every engine seat has an account.
-        sender: Option<PlayerId>,
+        sender: PlayerId,
         message: GameMessage,
         /// What a message that adds a seat needs and a game cannot look up
         /// for itself, which its sender's Game service has.
@@ -39,17 +40,8 @@ pub enum GameCommand {
 }
 
 impl GameCommand {
-    /// A player's message with no sender known.
-    pub fn player(message: GameMessage) -> Self {
-        Self::Player {
-            sender: None,
-            message,
-            resolved: None,
-        }
-    }
-
     /// A player's message, sent by `sender`.
-    pub fn sent_by(sender: Option<PlayerId>, message: GameMessage) -> Self {
+    pub fn sent_by(sender: PlayerId, message: GameMessage) -> Self {
         Self::Player {
             sender,
             message,
@@ -70,13 +62,13 @@ impl GameCommand {
 /// seat, because a game holds no accounts: `apply` is a function of the game
 /// and the message, and a name or a bot's engine is neither.
 ///
-/// `engine_id` is transitional: a bot's account (#268's database rebuild)
-/// replaces it with `player`, and `display_name` goes with the other copies of
-/// a name on the seat when #268 switches reads to the new DTOs.
+/// `engine_id` is transitional: the bot's account is `player`, and the old DTOs
+/// still read the engine from the seat. `display_name` goes with the other
+/// copies of a name on the seat when #268 switches reads to the new DTOs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Resolved {
     /// The account the message's name resolves to (a seat by name), or a
-    /// bot's (a bot's seat, once bots have accounts).
+    /// bot's (a bot's seat).
     pub player: Option<PlayerId>,
     /// What the seat is called: the name as its owner spells it for a seat by
     /// name, otherwise the label the creator gave it.
@@ -584,18 +576,17 @@ impl GameSession {
                     GameEvent::Started
                 }
                 GameMessage::ChatPosted { body } => {
-                    let player = sender.ok_or(ApplyError::NotSeated)?;
-                    self.post_chat(&player, body, resolved, now)?;
-                    GameEvent::ChatPosted { player }
+                    self.post_chat(&sender, body, resolved, now)?;
+                    GameEvent::ChatPosted { player: sender }
                 }
                 GameMessage::SeatAdded { seat } => self.add_seat(seat, resolved)?,
                 GameMessage::InvitationAccepted { seat } => {
-                    self.accept_invitation(seat, sender.as_ref(), resolved)?
+                    self.accept_invitation(seat, &sender, resolved)?
                 }
                 GameMessage::InvitationDeclined { seat } => {
-                    self.decline_invitation(seat, sender.as_ref())?
+                    self.decline_invitation(seat, &sender)?
                 }
-                GameMessage::SeatWithdrawn { seat } => self.withdraw_seat(seat, sender.as_ref())?,
+                GameMessage::SeatWithdrawn { seat } => self.withdraw_seat(seat, &sender)?,
                 GameMessage::KeepRequested => match self.status {
                     GameStatus::Waiting => GameEvent::KeepRequested,
                     // A keep after the start is a success that changes
@@ -612,7 +603,7 @@ impl GameSession {
                     None => return Ok(Applied::nothing(self.version)),
                 },
                 GameMessage::Hide { seat } => {
-                    let event = self.hide(seat, sender.as_ref())?;
+                    let event = self.hide(seat, &sender)?;
                     // One player's own list, not what any client is shown.
                     visible = false;
                     event
@@ -734,7 +725,10 @@ mod tests {
     }
 
     fn send(game: &mut GameSession, message: GameMessage) -> Result<Applied, ApplyError> {
-        game.apply(GameCommand::player(message), NOW)
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), message),
+            NOW,
+        )
     }
 
     fn rack_of(letters: &[char]) -> Rack {
@@ -819,18 +813,33 @@ mod tests {
         let mut game = started(3);
         let mut last = game.version();
         let plan: Vec<(GameCommand, bool)> = vec![
-            (GameCommand::player(GameMessage::Pass { seat: 0 }), true),
-            (GameCommand::player(GameMessage::Pass { seat: 0 }), false),
+            (
+                GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Pass { seat: 0 }),
+                true,
+            ),
+            (
+                GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Pass { seat: 0 }),
+                false,
+            ),
             (
                 GameCommand::sent_by(
-                    Some(PlayerId("carol".into())),
+                    PlayerId("carol".into()),
                     GameMessage::ChatPosted { body: "hi".into() },
                 ),
                 true,
             ),
-            (GameCommand::player(GameMessage::Resign { seat: 2 }), true),
-            (GameCommand::player(GameMessage::Resign { seat: 2 }), false),
-            (GameCommand::player(GameMessage::Pass { seat: 1 }), true),
+            (
+                GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Resign { seat: 2 }),
+                true,
+            ),
+            (
+                GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Resign { seat: 2 }),
+                false,
+            ),
+            (
+                GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Pass { seat: 1 }),
+                true,
+            ),
         ];
         for (command, accepted) in plan {
             let result = game.apply(command, NOW);
@@ -1035,7 +1044,7 @@ mod tests {
     fn an_engines_resignation_records_the_time_it_took_to_choose() {
         let mut game = started(2);
         game.apply_measured(
-            GameCommand::player(GameMessage::Resign { seat: 0 }),
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Resign { seat: 0 }),
             NOW,
             Some(1234),
         )
@@ -1110,7 +1119,7 @@ mod tests {
         let applied = game
             .apply(
                 GameCommand::sent_by(
-                    Some(PlayerId("bob".into())),
+                    PlayerId("bob".into()),
                     GameMessage::ChatPosted {
                         body: "  gg ".into(),
                     },
@@ -1131,13 +1140,13 @@ mod tests {
     }
 
     #[test]
-    fn chat_is_refused_for_a_stranger_for_no_sender_and_for_a_bad_body() {
+    fn chat_is_refused_for_a_stranger_and_for_a_bad_body() {
         let mut game = started(2);
-        let mut try_chat = |sender: Option<&str>, body: String| {
+        let mut try_chat = |sender: &str, body: String| {
             let before = picture(&game);
             let result = game.apply(
                 GameCommand::sent_by(
-                    sender.map(|s| PlayerId(s.to_string())),
+                    PlayerId(sender.to_string()),
                     GameMessage::ChatPosted { body },
                 ),
                 NOW,
@@ -1145,15 +1154,11 @@ mod tests {
             assert_eq!(picture(&game), before);
             result.unwrap_err()
         };
-        assert_eq!(
-            try_chat(Some("mallory"), "hi".into()),
-            ApplyError::NotSeated
-        );
-        assert_eq!(try_chat(None, "hi".into()), ApplyError::NotSeated);
-        assert_eq!(try_chat(Some("bob"), "   ".into()), ApplyError::ChatEmpty);
+        assert_eq!(try_chat("mallory", "hi".into()), ApplyError::NotSeated);
+        assert_eq!(try_chat("bob", "   ".into()), ApplyError::ChatEmpty);
         let limit = MAX_CHAT_MESSAGE_LEN;
         assert_eq!(
-            try_chat(Some("bob"), "x".repeat(limit + 1)),
+            try_chat("bob", "x".repeat(limit + 1)),
             ApplyError::ChatTooLong { length: limit + 1 }
         );
     }
@@ -1163,10 +1168,7 @@ mod tests {
         let mut game = started(2);
         let body = "x".repeat(MAX_CHAT_MESSAGE_LEN);
         game.apply(
-            GameCommand::sent_by(
-                Some(PlayerId("bob".into())),
-                GameMessage::ChatPosted { body },
-            ),
+            GameCommand::sent_by(PlayerId("bob".into()), GameMessage::ChatPosted { body }),
             NOW,
         )
         .expect("the limit itself is allowed");

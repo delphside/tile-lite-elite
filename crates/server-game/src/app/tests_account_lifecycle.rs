@@ -700,13 +700,13 @@ async fn personal_rows(state: &AppState, player_id: &str) -> (i64, i64, i64, i64
         count(state, "select count(*) from sessions where player_id = ?1", player_id).await,
         count(
             state,
-            "select count(*) from player_ratings where subject_kind = 'player' and subject_id = ?1",
+            "select count(*) from player_ratings where player_id = ?1",
             player_id,
         )
         .await,
         count(
             state,
-            "select count(*) from rating_history where subject_kind = 'player' and subject_id = ?1",
+            "select count(*) from rating_history where player_id = ?1",
             player_id,
         )
         .await,
@@ -903,12 +903,16 @@ async fn retention_keeps_rating_history_when_it_sweeps_a_game() {
     )
     .await;
 
-    let after = count(
-        &state,
-        "select count(*) from rating_history where game_id = ?1",
-        &playing.game.id,
-    )
-    .await;
+    // The rows are the players', and name no game once the game is gone (#66).
+    let mut after = 0;
+    for player in [&playing.alice.player_id, &playing.bob.player_id] {
+        after += count(
+            &state,
+            "select count(*) from rating_history where player_id = ?1 and game_id is null",
+            player,
+        )
+        .await;
+    }
     assert_eq!(
         after, before,
         "every history row should outlive the game that produced it"

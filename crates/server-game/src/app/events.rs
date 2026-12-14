@@ -170,7 +170,7 @@ async fn read_player(
             None
         }
     };
-    let current_rating = match stats::current_player_rating(&state.db, &id.0).await {
+    let current_rating = match stats::current_player_rating(&state.db, &id.0, &game.variant).await {
         Ok(rating) => Some(rating),
         Err(error) => {
             tracing::warn!(game_id = %game.id, %error, "a rating could not be read for a game's view");

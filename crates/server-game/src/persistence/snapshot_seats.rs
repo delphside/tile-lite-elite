@@ -424,7 +424,7 @@ mod tests {
             VariantRules::official(),
             3600,
         );
-        let sender = Some(PlayerId("alice".into()));
+        let sender = PlayerId("alice".into());
         let withdraw = |game: &mut GameSession, seat| {
             game.apply(
                 GameCommand::sent_by(sender.clone(), GameMessage::SeatWithdrawn { seat }),
@@ -476,10 +476,16 @@ mod tests {
             VariantRules::official(),
             3600,
         );
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
-        game.apply(GameCommand::player(GameMessage::Resign { seat: 2 }), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Resign { seat: 2 }),
+            NOW,
+        )
+        .unwrap();
         let loaded = session_from_snapshot_json(&snapshot_json(&game)).unwrap();
         assert_eq!(loaded.seats(), game.seats());
         assert!(matches!(
@@ -573,8 +579,11 @@ mod tests {
             VariantRules::official(),
             3600,
         );
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
         for (seat, kind) in [(1u8, "resign"), (2, "timeout")] {
             game.moves.push(crate::game_state::MoveRecord {
                 move_number: seat as i64,
@@ -631,10 +640,16 @@ mod tests {
             VariantRules::official(),
             3600,
         );
-        game.apply(GameCommand::player(GameMessage::Start), NOW)
-            .unwrap();
-        game.apply(GameCommand::player(GameMessage::Abort), NOW)
-            .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Abort),
+            NOW,
+        )
+        .unwrap();
         // The old abort marked every seat resigned, whoever had left.
         let json = old_shape(
             &game,

@@ -26,7 +26,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use api::{GameStatus, SeatKind};
-use game_wire::GameMessage;
+use game_wire::{GameMessage, PlayerId};
 use rules_shared::MoveGenerator as _;
 use rules_shared::VariantRules;
 use server_game::game_state::{
@@ -253,9 +253,14 @@ const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 // Defensive cap, in case a future rules bug ever made a game fail to terminate.
 const MAX_TURNS_PER_GAME: usize = 500;
 
-fn engine_participant(_seat_number: u8, display_name: &str) -> Seat {
+/// The account of the bot at a seat: a bench has no database, so it is a name.
+fn bot_account(seat_number: u8) -> PlayerId {
+    PlayerId(format!("bench-bot-{seat_number}"))
+}
+
+fn engine_participant(seat_number: u8, display_name: &str) -> Seat {
     Seat::claimed(
-        None,
+        Some(bot_account(seat_number)),
         display_name.to_string(),
         SeatKind::Engine,
         Some(ENGINE_ID.to_string()),
@@ -324,7 +329,7 @@ async fn main() {
             72 * 60 * 60,
         );
         game.apply(
-            GameCommand::player(GameMessage::Start),
+            GameCommand::sent_by(bot_account(0), GameMessage::Start),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("after the epoch")
@@ -369,9 +374,12 @@ async fn main() {
             };
             let cpu_before = process_cpu_ms();
             let before = Instant::now();
-            let seat_id = game.seats()[seat].id;
+            let account = bot_account(seat as u8);
             let view = game
-                .view_as(Some(&Viewer::EngineSeat(seat_id)), &PlayerLookup::default())
+                .view_as(
+                    Some(&Viewer::Account(account.clone())),
+                    &PlayerLookup::default(),
+                )
                 .expect("a known variant");
             let message = game_wire::take_turn(
                 &mut *players[seat],
@@ -383,7 +391,7 @@ async fn main() {
             let advanced = match message {
                 Some(message) => {
                     game.apply(
-                        GameCommand::sent_by(None, message),
+                        GameCommand::sent_by(account, message),
                         std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .expect("after the epoch")

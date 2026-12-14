@@ -227,12 +227,12 @@ pub(super) fn seat_name(game: &api::game::GameStateDto, index: usize) -> &str {
         .display_name
 }
 
-/// What the game did to the ratings, as saved: the subject, its rating
+/// What the game did to the ratings, as saved: the account, its rating
 /// before and its rating after, one row for each seat that was rated.
 pub(super) async fn rating_rows(state: &AppState, game_id: &str) -> Vec<(String, f64, f64)> {
     sqlx::query_as::<_, (String, f64, f64)>(
-        "select subject_id, rating_before, rating_after from rating_history \
-         where game_id = ?1 order by subject_id",
+        "select player_id, rating_before, rating_after from rating_history \
+         where game_id = ?1 order by player_id",
     )
     .bind(game_id)
     .fetch_all(&state.db)
@@ -249,4 +249,16 @@ pub(super) async fn open_seat_of(app: Router, token: &str, game_id: &str) -> u32
         .find(|seat| seat.game_id == game_id)
         .expect("the open seat should appear on the open-seats list")
         .seat
+}
+
+/// The account of the bot that plays Greedy: the one the server's bot list names
+/// for it, which a seat for that bot is added by.
+pub(super) fn greedy_account(state: &AppState) -> String {
+    state
+        .bot_list
+        .named("greedy-v1")
+        .expect("the server runs Greedy")
+        .account
+        .0
+        .clone()
 }

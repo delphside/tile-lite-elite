@@ -88,6 +88,17 @@ pub(crate) async fn admin_delete_user(
     State(state): State<AppState>,
     Path(player_id): Path<String>,
 ) -> Result<StatusCode, ApiProblem> {
+    // The account of a bot the server runs is the bot's identity: deleting it
+    // would take the bot out from under the games it plays (owner, 2026-11-15).
+    // Taking it off the list is the operator's, and the server's next start.
+    if state.bot_list.lists(&player_id) {
+        return Err(ApiProblem::new(
+            Reason::AccountIsListedBot,
+            "That account is one of the bots this server runs. Remove it from \
+             TILE_LITE_ELITE_BOTS and restart the server, then delete the account.",
+        ));
+    }
+
     // Refuse while anything still refers to the account — a game it created,
     // a seat it holds, or an invitation it has not answered
     // (docs/1.0-rules.md, DEL-2).

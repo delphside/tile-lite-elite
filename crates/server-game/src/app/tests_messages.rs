@@ -428,7 +428,7 @@ async fn the_creator_adds_each_kind_of_seat_and_each_invited_seat_is_sent() {
             &game_id,
             M::SeatAdded {
                 seat: NewSeatDto::Bot {
-                    player_id: "greedy-v1".to_string(),
+                    player_id: greedy_account(&state),
                 },
             },
         )
@@ -1129,7 +1129,7 @@ async fn a_claim_is_refused_in_the_order_the_design_gives() {
             &started_game,
             M::SeatAdded {
                 seat: NewSeatDto::Bot {
-                    player_id: "greedy-v1".to_string(),
+                    player_id: greedy_account(&state),
                 },
             },
         )
@@ -1290,7 +1290,7 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
             &started,
             M::SeatAdded {
                 seat: NewSeatDto::Bot {
-                    player_id: "greedy-v1".to_string(),
+                    player_id: greedy_account(&state),
                 },
             },
         )

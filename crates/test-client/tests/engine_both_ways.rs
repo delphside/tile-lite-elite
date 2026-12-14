@@ -9,8 +9,13 @@
 //! same racks, so the two engines face the same positions, and every move of
 //! the one game must be the move of the other.
 //!
-//! **Until step 12 gives bots accounts**, a `Bot<ExternalLink>` signs in as an
-//! ordinary test account holding the seat; it is a human seat to the server.
+//! **A `Bot<ExternalLink>` signs in as an ordinary test account** holding the
+//! seat, and is a human seat to the server. A listed bot's account cannot be
+//! signed in to by design (71-09: it has no password and no address, and a
+//! password sign-in to it always fails), and a session is only ever made by a
+//! sign-in, so the link has no way in as the bot's own account. The server's
+//! own `Bot<InProcessLink>` plays as the account; nothing is added to a bot to
+//! let the test client in.
 
 mod common;
 

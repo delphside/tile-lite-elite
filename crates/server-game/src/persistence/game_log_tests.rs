@@ -1,6 +1,6 @@
 //! The game log's table (migration 0008, 71-08 *Database*): it is added to a
 //! database that already holds games, keeps them, takes a row once for each
-//! version that moved, and goes with its game.
+//! version that moved, and, from 0009, goes with its game.
 
 use super::*;
 use sqlx::sqlite::SqlitePoolOptions;
@@ -8,7 +8,14 @@ use std::borrow::Cow;
 
 /// A database file in the temp directory, removed with its journal files when
 /// the test is over, pass or fail.
-struct TempDatabase(std::path::PathBuf);
+pub(crate) struct TempDatabase(std::path::PathBuf);
+
+impl TempDatabase {
+    /// The URL a server opens the file by.
+    pub(crate) fn url(&self) -> String {
+        format!("sqlite://{}", self.0.display())
+    }
+}
 
 impl Drop for TempDatabase {
     fn drop(&mut self) {
@@ -20,7 +27,8 @@ impl Drop for TempDatabase {
     }
 }
 
-async fn pool_at(version: i64) -> (Pool<Sqlite>, TempDatabase) {
+/// A database as a server at `version` left it: the migrations up to it applied.
+pub(crate) async fn pool_at(version: i64) -> (Pool<Sqlite>, TempDatabase) {
     let path = std::env::temp_dir().join(format!(
         "tile-lite-elite-migration-{}.sqlite3",
         uuid::Uuid::new_v4()
@@ -34,7 +42,13 @@ async fn pool_at(version: i64) -> (Pool<Sqlite>, TempDatabase) {
         .connect_with(options)
         .await
         .expect("a database is opened");
-    // The migrations a database had before 0008, as an older server ran them.
+    migrate_to(&pool, version).await;
+    (pool, file)
+}
+
+/// Applies the migrations up to `version`, as a server that carried no later one
+/// did.
+pub(crate) async fn migrate_to(pool: &Pool<Sqlite>, version: i64) {
     let mut older = sqlx::migrate!("./migrations");
     older.migrations = Cow::Owned(
         older
@@ -44,11 +58,10 @@ async fn pool_at(version: i64) -> (Pool<Sqlite>, TempDatabase) {
             .cloned()
             .collect(),
     );
-    older.run(&pool).await.expect("the older migrations run");
-    (pool, file)
+    older.run(pool).await.expect("the older migrations run");
 }
 
-async fn insert_old_game(pool: &Pool<Sqlite>, id: &str) {
+pub(crate) async fn insert_old_game(pool: &Pool<Sqlite>, id: &str) {
     sqlx::query(
         "insert into games (id, created_at, status, variant, language, board_layout,
             turn_number, current_seat, random_seed, snapshot_json)
@@ -86,7 +99,7 @@ async fn the_migration_adds_the_log_to_a_database_that_holds_games_and_keeps_the
             .unwrap();
     assert_eq!(before, None, "the old database has no log");
 
-    migrate(&pool).await.expect("0008 applies");
+    migrate_to(&pool, 8).await;
 
     let games: i64 = sqlx::query_scalar("select count(*) from games")
         .fetch_one(&pool)
@@ -134,7 +147,7 @@ async fn a_version_is_logged_once_and_a_hide_and_a_reminder_log_beside_it() {
 
 #[tokio::test]
 async fn delete_game_deletes_its_log_rows_and_no_other_games() {
-    let (pool, _file) = pool_at(8).await;
+    let (pool, _file) = pool_at(9).await;
     insert_old_game(&pool, "a").await;
     insert_old_game(&pool, "b").await;
     for game in ["a", "b"] {
@@ -151,16 +164,22 @@ async fn delete_game_deletes_its_log_rows_and_no_other_games() {
     assert_eq!(left, ["b"]);
 }
 
-/// A game saved by a server before 0008 has no log. Loaded after the migration,
-/// its first change is logged at the version after the one it holds, as the
-/// log's first row: there is no `created` row for a game that was created
-/// before the log, and no gap is made up.
+/// A game saved with no log row (a game from before 0008, which 0009 deletes,
+/// is the one this was once written for) has none to follow. Its first change
+/// is logged at the version after the one it holds, as the log's first row:
+/// there is no `created` row for a game that was created before the log, and no
+/// gap is made up.
 #[tokio::test]
-async fn the_first_change_to_a_game_from_before_the_log_is_logged_at_the_next_version() {
+async fn the_first_change_to_a_game_with_no_log_is_logged_at_the_next_version() {
     use crate::game_state::{GameCommand, Seat};
     use game_wire::{GameMessage, PlayerId};
 
-    let (pool, _file) = pool_at(7).await;
+    let (pool, _file) = pool_at(9).await;
+    for name in ["alice", "bob"] {
+        create_player(&pool, name, name, &format!("{name}@example.com"), "hash")
+            .await
+            .expect("the account is made");
+    }
     let seats = ["alice", "bob"]
         .iter()
         .map(|name| {
@@ -180,10 +199,9 @@ async fn the_first_change_to_a_game_from_before_the_log_is_logged_at_the_next_ve
         rules_shared::VariantRules::official(),
         3600,
     );
-    // Saved as the older server did: no log, so no `game_events` to write.
+    // Saved with no log row.
     let held = game.version();
     save_game_logged(&pool, &game, None).await.expect("saved");
-    migrate(&pool).await.expect("0008 applies");
 
     let mut loaded = load_game(&pool, "old-game")
         .await
@@ -192,7 +210,7 @@ async fn the_first_change_to_a_game_from_before_the_log_is_logged_at_the_next_ve
     assert_eq!(loaded.version(), held);
     let applied = loaded
         .apply(
-            GameCommand::sent_by(Some(PlayerId("alice".to_string())), GameMessage::Start),
+            GameCommand::sent_by(PlayerId("alice".to_string()), GameMessage::Start),
             1000,
         )
         .expect("the game starts");

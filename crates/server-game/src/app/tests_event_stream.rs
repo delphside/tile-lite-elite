@@ -63,7 +63,10 @@ fn session(seats: Vec<Seat>, creator: &str) -> GameSession {
 /// seat's holder.
 fn started(seats: Vec<Seat>, creator: &str) -> GameSession {
     let mut game = session(seats, creator);
-    let first = game.seats()[0].player.clone();
+    let first = game.seats()[0]
+        .player
+        .clone()
+        .expect("the first seat has an account");
     game.apply(
         GameCommand::sent_by(first.clone(), GameMessage::Start),
         1000,
@@ -253,7 +256,7 @@ fn an_invitation_shows_each_viewer_only_what_the_rules_allow() {
 #[test]
 fn a_spent_email_seat_shows_its_addressee_to_that_account_alone() {
     let by = |game: &mut GameSession, sender: &str, message: GameMessage| {
-        game.apply(GameCommand::sent_by(Some(id(sender)), message), 1000)
+        game.apply(GameCommand::sent_by(id(sender), message), 1000)
             .expect("the change is accepted");
     };
     let named_in = |view: &GameView| view.players.iter().any(|player| player.id == id(DAVE));

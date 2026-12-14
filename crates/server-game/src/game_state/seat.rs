@@ -90,7 +90,7 @@ pub struct Seat {
     /// Set when it is known: at creation for the creator's seat, a bot's or a
     /// named seat, otherwise when the seat is claimed; kept by a seat that is
     /// declined or withdrawn, which names whoever said no or walked away. A
-    /// bot's seat has none until bot accounts exist (#268's database rebuild).
+    /// bot's seat holds its bot's account.
     pub player: Option<PlayerId>,
     /// Fixed at creation; `None` for the creator's own seat and a bot's.
     pub invitation: Option<Invitation>,

@@ -307,10 +307,10 @@ fn log_lifecycle(game: &GameSession, applied: &Applied, was_over: bool) {
 
 /// Who made the change, for the log's `actor_id`: the account that sent the
 /// message, the administrator for an administrator's, nobody for the server's
-/// own and for an engine's seat, which has no account until bots have accounts (migration 0009).
+/// own.
 fn actor_of(command: &GameCommand) -> Option<String> {
     match command {
-        GameCommand::Player { sender, .. } => sender.as_ref().map(|sender| sender.0.clone()),
+        GameCommand::Player { sender, .. } => Some(sender.0.clone()),
         GameCommand::System(SystemMessage::AdminForceEnd) => Some(ADMINISTRATOR.to_string()),
         GameCommand::System(_) => None,
     }

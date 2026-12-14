@@ -2,6 +2,15 @@ use super::*;
 
 // ========== Authentication Handlers ==========
 
+/// The answer to a name a person may not have: a bot's, which ends in a space
+/// and `(bot)`.
+fn bot_name_refused() -> ApiProblem {
+    ApiProblem::new(
+        Reason::DisplayNameTaken,
+        "That User ID is reserved for a bot",
+    )
+}
+
 pub(crate) async fn register_player(
     State(state): State<AppState>,
     Json(request): Json<RegisterPlayerRequest>,
@@ -13,6 +22,12 @@ pub(crate) async fn register_player(
             Reason::RegistrationIncomplete,
             "User ID, email, and password are all required",
         ));
+    }
+
+    // A bot's name is one no person can register (71-09): it ends in a space and
+    // `(bot)`, in any case, and registration has trimmed the trailing spaces.
+    if persistence::is_bot_display_name(display_name) {
+        return Err(bot_name_refused());
     }
 
     if persistence::get_player_by_name(&state.db, display_name)
@@ -127,7 +142,18 @@ pub(crate) async fn login_player(
         return Err(mismatch("unknown display name"));
     };
 
-    if !verify_password_bounded(&state, &request.password, &player.password_hash).await? {
+    // A bot's account has no password, so none signs in to it. It costs what a
+    // person's does (the decoy hash), and is answered as a wrong password is.
+    let verified = verify_password_bounded(
+        &state,
+        &request.password,
+        player.password_hash().unwrap_or(DECOY_PASSWORD_HASH),
+    )
+    .await?;
+    if player.is_bot() {
+        return Err(mismatch("a bot's account"));
+    }
+    if !verified {
         return Err(mismatch("wrong password"));
     }
 
@@ -146,11 +172,12 @@ pub(crate) async fn login_player(
     .await
     .map_err(ApiProblem::from_sqlx)?;
 
+    let email = player.email().unwrap_or_default().to_string();
     Ok(Json(PlayerSessionDto {
         player_id: player.id,
         session_token,
+        email,
         display_name: player.display_name,
-        email: player.email,
     }))
 }
 
@@ -175,10 +202,11 @@ pub(crate) async fn validate_session(
             ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired")
         })?;
 
+    let email = player.email().unwrap_or_default().to_string();
     Ok(Json(PlayerDto {
         id: player.id,
+        email,
         display_name: player.display_name,
-        email: player.email,
         created_at: player.created_at,
         last_seen_at: player.last_seen_at,
     }))
@@ -250,7 +278,14 @@ pub(crate) async fn change_password(
     // can sit valid on a device for a long time — proving you still know
     // the password is what makes this a deliberate account action rather
     // than something a stolen token alone can do.
-    if !verify_password_bounded(&state, &request.current_password, &player.password_hash).await? {
+    if !verify_password_bounded(
+        &state,
+        &request.current_password,
+        player.password_hash().unwrap_or(DECOY_PASSWORD_HASH),
+    )
+    .await?
+        || player.is_bot()
+    {
         tracing::warn!(
             player_id,
             "password change rejected: wrong current password"
@@ -318,6 +353,11 @@ pub(crate) async fn update_player_details(
         ));
     }
 
+    // A rename is refused a bot's name as registration is.
+    if display_name.is_some_and(persistence::is_bot_display_name) {
+        return Err(bot_name_refused());
+    }
+
     // Same uniqueness rule as registration — email deliberately isn't
     // checked here, matching how duplicate emails are already allowed at
     // registration (see `register_player`).
@@ -353,10 +393,11 @@ pub(crate) async fn update_player_details(
 
     tracing::info!(player_id, "player details updated");
 
+    let email = player.email().unwrap_or_default().to_string();
     Ok(Json(api::PlayerDto {
         id: player.id,
+        email,
         display_name: player.display_name,
-        email: player.email,
         created_at: player.created_at,
         last_seen_at: player.last_seen_at,
     }))

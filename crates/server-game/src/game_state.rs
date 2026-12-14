@@ -74,6 +74,12 @@ macro_rules! refusal {
     };
 }
 
+/// An account for a test's message that does not read its sender: most do not.
+#[cfg(test)]
+pub(crate) fn anyone() -> PlayerId {
+    PlayerId("anyone".to_string())
+}
+
 mod apply;
 mod invitation_changes;
 mod seat;
@@ -1426,7 +1432,10 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     fn send(game: &mut GameSession, message: GameMessage) -> Result<Applied, ApplyError> {
-        game.apply(GameCommand::player(message), NOW)
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), message),
+            NOW,
+        )
     }
 
     fn start(game: &mut GameSession) {
@@ -1436,7 +1445,7 @@ mod tests {
     fn chat(game: &mut GameSession, player: &str, body: &str) -> Result<Applied, ApplyError> {
         game.apply(
             GameCommand::sent_by(
-                Some(PlayerId(player.to_string())),
+                PlayerId(player.to_string()),
                 GameMessage::ChatPosted {
                     body: body.to_string(),
                 },
@@ -1638,7 +1647,7 @@ mod tests {
         assert!(chat(&mut game, "bob", "hello").is_err());
 
         let added = GameCommand::sent_by(
-            Some(PlayerId("carol".to_string())),
+            PlayerId("carol".to_string()),
             GameMessage::SeatAdded {
                 seat: game_wire::NewSeat::ByName {
                     display_name: "bob".to_string(),

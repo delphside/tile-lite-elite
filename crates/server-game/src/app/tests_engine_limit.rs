@@ -117,6 +117,12 @@ impl Drop for ReleaseOnDrop {
 async fn state_with(probe: &Arc<ProbeEngine>, permits: usize, turn_timeout: Duration) -> AppState {
     let mut state = create_test_state(&test_database_url()).await;
     state.engines.engines.push(probe.clone());
+    // The probe is a bot the server runs, under an account of its own.
+    state.bot_list = Arc::new(
+        BotList::resolve(None, &state.db, &state.engines)
+            .await
+            .expect("the bots resolve"),
+    );
     state.engine_limit = Arc::new(Semaphore::new(permits));
     state.engine_turn_timeout = turn_timeout;
     state
@@ -130,6 +136,14 @@ async fn game_with_probe_on_turn(state: &AppState, creator: &str) -> String {
     game.put_in_play();
     game.current_seat = 1;
     game.seats_mut()[1].engine_id = Some("probe".to_string());
+    game.seats_mut()[1].player = Some(
+        state
+            .bot_list
+            .named("probe")
+            .expect("the probe is listed")
+            .account
+            .clone(),
+    );
     created.id
 }
 
@@ -355,7 +369,10 @@ async fn an_answer_for_a_position_that_moved_on_is_dropped() {
     game_service::submit(
         &state,
         &id,
-        game_service::Submission::new(GameCommand::player(GameMessage::ForceResign { seat: 1 })),
+        game_service::Submission::new(GameCommand::sent_by(
+            crate::game_state::anyone(),
+            GameMessage::ForceResign { seat: 1 },
+        )),
     )
     .await
     .unwrap_or_else(|_| panic!("the creator's override resigns the engine's seat"));
@@ -427,6 +444,14 @@ async fn a_stale_answer_does_not_stop_the_other_bot() {
         let seat = &mut game.seats_mut()[0];
         seat.kind = api::SeatKind::Engine;
         seat.engine_id = Some("greedy-v1".to_string());
+        seat.player = Some(
+            state
+                .bot_list
+                .named("greedy-v1")
+                .expect("greedy is listed")
+                .account
+                .clone(),
+        );
     }
     start_bot(&state, &id, 1).await;
     probe_is_searching(&probe).await;

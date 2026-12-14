@@ -167,9 +167,13 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
         // every other caller of the `email` module this one counts it:
         // this is a scheduled job reporting through R5's health numbers,
         // not a request that must succeed regardless of Resend.
+        // A bot has no address, and it is no one to remind.
+        let Some(address) = player.email() else {
+            continue;
+        };
         let sent = crate::email::send_move_time_reminder(
             &state.email,
-            &player.email,
+            address,
             &player.id,
             &reminder.display_name,
             &format_duration_days_hours(reminder.remaining_seconds),

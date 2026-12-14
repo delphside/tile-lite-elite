@@ -42,10 +42,13 @@ pub(crate) async fn send_seat_invitation(
     let Some(inviter_display_name) = inviter_display_name else {
         return Ok(Some(record));
     };
-    if let Some(invited_player) = &invited_player {
+    if let Some(invited_player) = &invited_player
+        // A bot's account has no address to tell.
+        && let Some(address) = invited_player.email()
+    {
         crate::email::send_invitation(
             &state.email,
-            &invited_player.email,
+            address,
             Some(invited_player.id.as_str()),
             &invited_player.display_name,
             inviter_display_name,
@@ -367,7 +370,8 @@ pub(crate) async fn list_open_seats(
         .await
         .map_err(ApiProblem::from_sqlx)?;
 
-    let mut creators: HashMap<String, Option<api::game::PlayerRefDto>> = HashMap::new();
+    // By creator and edition: a rating is one for each edition.
+    let mut creators: HashMap<(String, String), Option<api::game::PlayerRefDto>> = HashMap::new();
     let mut open: Vec<api::game::OpenSeatDto> = Vec::new();
     for handle in state.game_handles().await {
         let Some(game) = read_saved_or_skip(&state, handle).await else {
@@ -391,11 +395,12 @@ pub(crate) async fn list_open_seats(
         let (game_id, variant) = (game.id.clone(), game.variant.clone());
         drop(game);
 
-        if !creators.contains_key(&creator_id) {
-            let creator = creator_ref(&state, &creator_id).await?;
-            creators.insert(creator_id.clone(), creator);
+        let key = (creator_id.clone(), variant.clone());
+        if !creators.contains_key(&key) {
+            let creator = creator_ref(&state, &creator_id, &variant).await?;
+            creators.insert(key.clone(), creator);
         }
-        let Some(Some(creator)) = creators.get(&creator_id) else {
+        let Some(Some(creator)) = creators.get(&key) else {
             // A creator whose account is gone has nobody to name.
             continue;
         };
@@ -420,10 +425,12 @@ pub(crate) async fn list_open_seats(
     Ok(Json(open))
 }
 
-/// A player as a game names one: the display name now and the rating now.
+/// A player as a game names one: the display name now and the rating now, in
+/// the game's edition.
 async fn creator_ref(
     state: &AppState,
     player_id: &str,
+    edition: &str,
 ) -> Result<Option<api::game::PlayerRefDto>, ApiProblem> {
     let Some(player) = persistence::get_player_by_id(&state.db, player_id)
         .await
@@ -431,7 +438,7 @@ async fn creator_ref(
     else {
         return Ok(None);
     };
-    let current_rating = stats::current_player_rating(&state.db, player_id)
+    let current_rating = stats::current_player_rating(&state.db, player_id, edition)
         .await
         .ok();
     Ok(Some(api::game::PlayerRefDto {

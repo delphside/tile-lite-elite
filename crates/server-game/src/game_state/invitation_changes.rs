@@ -45,22 +45,19 @@ impl GameSession {
     pub(super) fn accept_invitation(
         &mut self,
         id: SeatId,
-        sender: Option<&PlayerId>,
+        sender: &PlayerId,
         resolved: Option<Resolved>,
     ) -> Result<GameEvent, ApplyError> {
         self.check_invitations_open()?;
         let seat = self.seat_mut(id)?;
         let player = match &seat.state {
-            SeatState::Invited { addressee, .. } => {
-                let sender = sender.ok_or(ApplyError::NotYourInvitation)?;
-                match (addressee, &seat.invitation) {
-                    (Some(addressee), _) if addressee != sender => {
-                        return Err(ApplyError::NotYourInvitation);
-                    }
-                    (Some(_), _) | (None, Some(Invitation::Open)) => sender.clone(),
-                    (None, _) => return Err(ApplyError::NotYourInvitation),
+            SeatState::Invited { addressee, .. } => match (addressee, &seat.invitation) {
+                (Some(addressee), _) if addressee != sender => {
+                    return Err(ApplyError::NotYourInvitation);
                 }
-            }
+                (Some(_), _) | (None, Some(Invitation::Open)) => sender.clone(),
+                (None, _) => return Err(ApplyError::NotYourInvitation),
+            },
             SeatState::Declined | SeatState::Withdrawn => return Err(ApplyError::SeatSpent),
             _ => return Err(ApplyError::InvitationNotAvailable),
         };
@@ -81,13 +78,13 @@ impl GameSession {
     pub(super) fn decline_invitation(
         &mut self,
         id: SeatId,
-        sender: Option<&PlayerId>,
+        sender: &PlayerId,
     ) -> Result<GameEvent, ApplyError> {
         self.check_invitations_open()?;
         let seat = self.seat_mut(id)?;
         let addressee = match &seat.state {
-            SeatState::Invited { addressee, .. } => match (addressee, sender) {
-                (Some(addressee), Some(sender)) if addressee == sender => addressee.clone(),
+            SeatState::Invited { addressee, .. } => match addressee {
+                Some(addressee) if addressee == sender => addressee.clone(),
                 _ => return Err(ApplyError::NotYourInvitation),
             },
             SeatState::Declined | SeatState::Withdrawn => return Err(ApplyError::SeatSpent),
@@ -169,7 +166,7 @@ mod tests {
     fn add(game: &mut GameSession, seat: NewSeat, resolved: Resolved) -> SeatId {
         let applied = game
             .apply(
-                GameCommand::sent_by(Some(player("alice")), GameMessage::SeatAdded { seat })
+                GameCommand::sent_by(player("alice"), GameMessage::SeatAdded { seat })
                     .resolving(resolved),
                 NOW,
             )
@@ -220,18 +217,18 @@ mod tests {
 
     fn send(
         game: &mut GameSession,
-        sender: Option<&str>,
+        sender: &str,
         message: GameMessage,
     ) -> Result<Applied, ApplyError> {
-        game.apply(GameCommand::sent_by(sender.map(player), message), NOW)
+        game.apply(GameCommand::sent_by(player(sender), message), NOW)
     }
 
     fn accept(game: &mut GameSession, who: &str, seat: SeatId) -> Result<Applied, ApplyError> {
-        send(game, Some(who), GameMessage::InvitationAccepted { seat })
+        send(game, who, GameMessage::InvitationAccepted { seat })
     }
 
     fn decline(game: &mut GameSession, who: &str, seat: SeatId) -> Result<Applied, ApplyError> {
-        send(game, Some(who), GameMessage::InvitationDeclined { seat })
+        send(game, who, GameMessage::InvitationDeclined { seat })
     }
 
     fn pass(game: &mut GameSession, seat: SeatId, to: &str) -> Result<Applied, ApplyError> {
@@ -280,7 +277,7 @@ mod tests {
 
         let applied = send(
             &mut game,
-            Some("bob"),
+            "bob",
             GameMessage::InvitationAccepted { seat: id },
         );
         // No lookup was handed over: the seat keeps its name.
@@ -307,14 +304,11 @@ mod tests {
         let mut game = creators_game();
         let id = open(&mut game);
         game.apply(
-            GameCommand::sent_by(
-                Some(player("bob")),
-                GameMessage::InvitationAccepted { seat: id },
-            )
-            .resolving(Resolved {
-                display_name: "Bob".into(),
-                ..Resolved::default()
-            }),
+            GameCommand::sent_by(player("bob"), GameMessage::InvitationAccepted { seat: id })
+                .resolving(Resolved {
+                    display_name: "Bob".into(),
+                    ..Resolved::default()
+                }),
             NOW,
         )
         .unwrap();
@@ -329,12 +323,6 @@ mod tests {
 
         let wrong = accept(&mut game, "mallory", id);
         refused(wrong, &game, &before, ApplyError::NotYourInvitation);
-        let nobody = send(
-            &mut game,
-            None,
-            GameMessage::InvitationAccepted { seat: id },
-        );
-        refused(nobody, &game, &before, ApplyError::NotYourInvitation);
 
         accept(&mut game, "bob", id).unwrap();
         assert_eq!(game.seat(id).unwrap().holder(), Some("bob"));
@@ -381,12 +369,7 @@ mod tests {
     fn a_spent_seat_cannot_be_accepted() {
         let mut game = creators_game();
         let id = named(&mut game, "bob");
-        send(
-            &mut game,
-            Some("alice"),
-            GameMessage::SeatWithdrawn { seat: id },
-        )
-        .unwrap();
+        send(&mut game, "alice", GameMessage::SeatWithdrawn { seat: id }).unwrap();
         let before = snapshot(&game);
         let refusal = accept(&mut game, "bob", id);
         refused(refusal, &game, &before, ApplyError::SeatSpent);
@@ -415,11 +398,11 @@ mod tests {
         let spent = open(&mut game);
         send(
             &mut game,
-            Some("alice"),
+            "alice",
             GameMessage::SeatWithdrawn { seat: spent },
         )
         .unwrap();
-        send(&mut game, Some("alice"), GameMessage::Abort).unwrap();
+        send(&mut game, "alice", GameMessage::Abort).unwrap();
         let before = snapshot(&game);
 
         for seat in [open_seat, named_seat, spent, SeatId(99)] {
@@ -437,7 +420,7 @@ mod tests {
         let mut game = creators_game();
         let id = open(&mut game);
         accept(&mut game, "bob", id).unwrap();
-        send(&mut game, Some("alice"), GameMessage::Start).unwrap();
+        send(&mut game, "alice", GameMessage::Start).unwrap();
         let before = snapshot(&game);
         let why = ApplyError::SeatChangeAfterStart(SeatChange::Invitation);
 
@@ -496,12 +479,6 @@ mod tests {
             &before,
             ApplyError::NotYourInvitation,
         );
-        let no_sender = send(
-            &mut game,
-            None,
-            GameMessage::InvitationDeclined { seat: by_name },
-        );
-        refused(no_sender, &game, &before, ApplyError::NotYourInvitation);
 
         // The player a link was passed to may decline it.
         decline(&mut game, "carol", emailed_seat).unwrap();
@@ -601,7 +578,7 @@ mod tests {
         let spent = emailed(&mut game);
         send(
             &mut game,
-            Some("alice"),
+            "alice",
             GameMessage::SeatWithdrawn { seat: spent },
         )
         .unwrap();
@@ -630,7 +607,7 @@ mod tests {
         let mut game = creators_game();
         let (version, turn) = (game.version(), game.turn());
 
-        let applied = send(&mut game, Some("alice"), GameMessage::KeepRequested).unwrap();
+        let applied = send(&mut game, "alice", GameMessage::KeepRequested).unwrap();
 
         assert_eq!(applied.event, Some(GameEvent::KeepRequested));
         assert_eq!(applied.info, None);
@@ -645,15 +622,15 @@ mod tests {
             accept(&mut game, "bob", id).unwrap();
             match end {
                 None => {
-                    send(&mut game, Some("alice"), GameMessage::Start).unwrap();
+                    send(&mut game, "alice", GameMessage::Start).unwrap();
                 }
                 Some(message) => {
-                    send(&mut game, Some("alice"), message).unwrap();
+                    send(&mut game, "alice", message).unwrap();
                 }
             }
             let before = snapshot(&game);
 
-            let applied = send(&mut game, Some("alice"), GameMessage::KeepRequested).unwrap();
+            let applied = send(&mut game, "alice", GameMessage::KeepRequested).unwrap();
 
             assert_eq!(applied.event, None, "no log row, nothing published");
             assert_eq!(applied.info, Some(InfoReason::GameAlreadyStarted));
@@ -667,12 +644,12 @@ mod tests {
         let mut game = creators_game();
         let id = open(&mut game);
         accept(&mut game, "bob", id).unwrap();
-        send(&mut game, Some("alice"), GameMessage::Start).unwrap();
-        send(&mut game, Some("alice"), GameMessage::Resign { seat: 0 }).unwrap();
+        send(&mut game, "alice", GameMessage::Start).unwrap();
+        send(&mut game, "alice", GameMessage::Resign { seat: 0 }).unwrap();
         assert_eq!(game.status, GameStatus::Finished);
         let before = snapshot(&game);
 
-        let applied = send(&mut game, Some("alice"), GameMessage::KeepRequested).unwrap();
+        let applied = send(&mut game, "alice", GameMessage::KeepRequested).unwrap();
 
         assert_eq!(applied.event, None);
         assert_eq!(applied.info, Some(InfoReason::GameAlreadyStarted));
