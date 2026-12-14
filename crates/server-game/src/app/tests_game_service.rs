@@ -707,8 +707,11 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
 /// is cut whole (by its braces, not those inside a string or character
 /// literal), an out-of-line `#[cfg(test)] mod x;` is its two lines, and any
 /// other `#[cfg(test)]` item is read, so a file's code after its first test
-/// item is still scanned. Comments and spaces are left out.
+/// item is still scanned. `//` comments and `/* */` block comments (nested, and
+/// over several lines) are left out, and spaces. It does not read raw strings
+/// (`r#"..."#`), so a brace or comment mark inside one would mislead it.
 fn code_without_test_modules(source: &str) -> String {
+    let source = without_comments(source);
     let mut code = String::new();
     let mut depth = 0usize;
     let mut opened = false;
@@ -745,11 +748,81 @@ fn code_without_test_modules(source: &str) -> String {
             }
             continue;
         }
-        if !trimmed.starts_with("//") {
-            code.extend(line.chars().filter(|c| !c.is_whitespace()));
-        }
+        code.extend(line.chars().filter(|c| !c.is_whitespace()));
     }
     code
+}
+
+/// The source with its `//` and `/* */` comments removed (the newlines kept, so
+/// lines stay lines), leaving string and character literals as they are.
+fn without_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let next = chars.get(i + 1).copied();
+        match chars[i] {
+            '/' if next == Some('/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '/' if next == Some('*') => {
+                let mut depth = 0;
+                while i < chars.len() {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        if chars[i] == '\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    let step = if chars[i] == '\\' { 2 } else { 1 };
+                    out.extend(chars[i..(i + step).min(chars.len())].iter());
+                    i += step;
+                }
+            }
+            '\'' => {
+                // A character literal is `'x'` or `'\..'`; anything else is a lifetime.
+                let end = if next == Some('\\') {
+                    chars[i + 2..]
+                        .iter()
+                        .position(|&c| c == '\'')
+                        .map(|n| i + 2 + n)
+                } else if chars.get(i + 2) == Some(&'\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                if let Some(end) = end {
+                    out.extend(chars[i..end].iter());
+                    i = end;
+                }
+            }
+            _ => {}
+        }
+        if i < chars.len() {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// The braces of a line that are code: not inside a string or character
@@ -798,9 +871,12 @@ fn test_only_item() { keep_item(); }
 #[cfg(test)]
 mod tests {
     // a comment with a { brace
+    /* a block comment with a { brace
+       over two lines */
     fn t() { let s = "{"; let c = '{'; let q = '\''; cut_me(); }
 }
-fn after() { keep_after(); }
+fn after() { /* a } brace */ keep_after(); /* cut_comment(); */ }
+// cut_line_comment();
 "#;
     let code = code_without_test_modules(source);
     assert!(code.contains("keep_before()"));
@@ -810,6 +886,10 @@ fn after() { keep_after(); }
         "the code after the module is read"
     );
     assert!(!code.contains("cut_me"), "the test module is cut");
+    assert!(
+        !code.contains("cut_comment") && !code.contains("cut_line_comment"),
+        "comments are left out"
+    );
     assert!(!code.contains("modtests"), "the out-of-line module is cut");
 }
 
@@ -821,8 +901,9 @@ fn after() { keep_after(); }
 /// `save_game_logged`, called from there too; the one place a game is locked
 /// for writing or read without the reload D69 owes is the service's. The
 /// game's lock is out of reach by type (the service's `lock_handle`,
-/// `read_handle` and `lock_to_delete` are private to it, and `GameHandle`
-/// keeps the lock itself), so this test reads for the calls the type cannot
+/// `read_handle` and `lock_to_delete` are private to it, `GameHandle` keeps
+/// the lock itself, and `GameGuard` and `GameReadGuard` give only the game, not
+/// the lock under them), so this test reads for the calls the type cannot
 /// refuse. **The files are every one in `src/app`, listed when the test
 /// runs**, so a new handler is scanned without being added here; the
 /// service's own file and the old transport's, which is the one place the

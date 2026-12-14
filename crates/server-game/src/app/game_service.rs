@@ -28,7 +28,7 @@ use super::*;
 
 mod handle;
 
-pub use self::handle::GameHandle;
+pub use self::handle::{GameGuard, GameHandle, GameReadGuard};
 use crate::game_state::{Applied, GameEvent, Viewer};
 use crate::persistence::GameLogRow;
 
@@ -460,13 +460,13 @@ async fn read_handle(handle: GameHandle) -> Option<GameReadGuard> {
 /// A game's write lock for a test, which asks about the game's state and has
 /// no use for the service's other paths. Not compiled outside tests.
 #[cfg(test)]
-pub(crate) async fn lock_handle_for_test(handle: GameHandle) -> Option<GameGuard> {
+pub(in crate::app) async fn lock_handle_for_test(handle: GameHandle) -> Option<GameGuard> {
     lock_handle(handle).await
 }
 
 /// [`lock_handle_for_test`] for reading.
 #[cfg(test)]
-pub(crate) async fn read_handle_for_test(handle: GameHandle) -> Option<GameReadGuard> {
+pub(in crate::app) async fn read_handle_for_test(handle: GameHandle) -> Option<GameReadGuard> {
     read_handle(handle).await
 }
 
@@ -474,6 +474,14 @@ pub(crate) async fn read_handle_for_test(handle: GameHandle) -> Option<GameReadG
 /// meanwhile, since [`delete_game_unless`] answers for a game already gone.
 async fn lock_to_delete(handle: GameHandle) -> GameGuard {
     handle.write().await
+}
+
+/// The deleter's last step, with the game's lock held: marks the game
+/// `deleted` and removes it from the map. Any task already holding its handle
+/// finds the flag when it gets the lock (`lock_handle`) and saves nothing.
+async fn retire_game(state: &AppState, game: &mut GameGuard) {
+    game.deleted = true;
+    state.games.write().await.remove(&game.id);
 }
 
 /// [`delete_game`], which refuses a game in play where `refuse_in_play`: the
@@ -489,7 +497,7 @@ pub(crate) async fn delete_game_unless(
         None => None,
     };
     // A game a failed save left unsaved is reloaded before its status is read,
-    // as `submit` does: the status in memory is ahead of the database.
+    // as `run` does: the status in memory is ahead of the database.
     let mut skip_in_play_check = false;
     if let Some(game) = guard.as_mut()
         && !game.deleted
@@ -567,7 +575,7 @@ pub(crate) async fn read_saved_or_skip(
 }
 
 /// Replaces the game with its stored row, which has no `unsaved` flag.
-pub(crate) async fn reload(state: &AppState, game: &mut GameGuard) -> Result<(), sqlx::Error> {
+async fn reload(state: &AppState, game: &mut GameGuard) -> Result<(), sqlx::Error> {
     match Box::pin(persistence::load_game(&state.db, &game.id)).await? {
         Some(stored) => {
             **game = stored;

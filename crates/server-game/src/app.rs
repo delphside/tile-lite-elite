@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use sqlx::{Pool, Sqlite};
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -115,15 +115,7 @@ pub use self::bot_list::{BOTS_SETTING, BotList, BotListError, ListedBot};
 pub use self::scheduler_jobs::spawn_scheduler;
 pub use self::support_mail::SupportMailConfig;
 
-pub use self::game_service::GameHandle;
-
-/// A game's lock, held for writing: the one guard that may change the game.
-/// It owns its `Arc`, so it can outlive the map lookup that found it.
-pub type GameGuard = OwnedRwLockWriteGuard<GameSession>;
-
-/// A game's lock, held for reading. It shares the game with other readers and
-/// waits for a writer, so a path takes one only where it changes nothing.
-pub type GameReadGuard = OwnedRwLockReadGuard<GameSession>;
+pub use self::game_service::{GameGuard, GameHandle, GameReadGuard};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -132,9 +124,9 @@ pub struct AppState {
     ///
     /// **Lock order is map, then game.** The map's lock is held only to find,
     /// insert or remove an entry (`game_handle`, `insert_game`,
-    /// `retire_game`) and never across an `.await` on a game, so no task can
+    /// `retire_game` in the service) and never across an `.await` on a game, so no task can
     /// wait on a game while holding the map. That is what lets the deleter
-    /// remove an entry while it holds the game's lock (`retire_game`), the one
+    /// remove an entry while it holds the game's lock (`retire_game` in the service), the one
     /// place a game's lock is held when the map's is taken. No task holds two
     /// games' locks at once.
     pub games: Arc<RwLock<HashMap<String, GameHandle>>>,
@@ -398,15 +390,6 @@ impl AppState {
         self.support_mail = config.map(|config| Arc::new(support_mail::SupportMail::new(config)));
         self
     }
-}
-
-/// The deleter's last step, with the game's lock held: marks the game
-/// `deleted` and removes it from the map. Any task already holding its handle
-/// finds the flag when it gets the lock (the service's `lock_handle`) and
-/// saves nothing.
-pub(crate) async fn retire_game(state: &AppState, game: &mut GameGuard) {
-    game.deleted = true;
-    state.games.write().await.remove(&game.id);
 }
 
 /// The one way a game is deleted, shared by the admin route and the sweep.

@@ -37,7 +37,7 @@ const STILL_WAITING: Duration = Duration::from_millis(300);
 /// holds: the map's `Arc` and the guard's account for two owners, and each
 /// task that found the game before the lock was taken holds a third.
 fn waiters(guard: &GameGuard) -> usize {
-    Arc::strong_count(GameGuard::rwlock(guard)) - 2
+    Arc::strong_count(guard.rwlock()) - 2
 }
 
 /// The game's write lock, for a test that stands in for a request mid-way
