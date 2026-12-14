@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // or `bot`) of every account whose name is a bot's or looks like one
     // (`persistence::is_bot_display_name`), tab-separated, and exit. A read
     // only: the database is opened read-only and not migrated (4.4.2's 0009
-    // row; the runbook is step 13's).
+    // row; the release runbook is #268's `## Runbook`).
     if std::env::args().any(|arg| arg == "--list-bot-names") {
         for (id, display_name, has_credentials) in
             server_game::persistence::list_bot_display_names(&database_url).await?

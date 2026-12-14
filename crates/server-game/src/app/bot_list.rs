@@ -77,6 +77,11 @@ pub enum BotListError {
         level: u8,
         max: u8,
     },
+    /// The account the bot would play as has the name but is a person's, by
+    /// its credentials: a name never makes a row a bot's.
+    NotABot {
+        name: String,
+    },
     /// The same account twice: two listings of one account would play one seat
     /// twice.
     Duplicate {
@@ -96,6 +101,10 @@ impl std::fmt::Display for BotListError {
             Self::UnknownAccount { name } => {
                 write!(f, "{BOTS_SETTING}: there is no account named '{name}'")
             }
+            Self::NotABot { name } => write!(
+                f,
+                "{BOTS_SETTING}: the account named '{name}' is a person's, not a bot's"
+            ),
             Self::UnknownEngine { name, engine } => write!(
                 f,
                 "{BOTS_SETTING}: '{name}' names the engine '{engine}', which this build does not carry"
@@ -237,6 +246,11 @@ impl BotList {
             let id = engine.metadata().id.clone();
             let name = persistence::bot_display_name(&id);
             let account = match persistence::get_player_by_name(db, &name).await? {
+                // Found by its name, but by its credentials a person's: the
+                // name is no proof of a bot.
+                Some(account) if !account.is_bot() => {
+                    return Err(BotListError::NotABot { name });
+                }
                 Some(account) => account,
                 None => {
                     persistence::create_bot_player(db, &uuid::Uuid::new_v4().to_string(), &name)

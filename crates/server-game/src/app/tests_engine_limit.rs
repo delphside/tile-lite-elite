@@ -147,6 +147,17 @@ async fn game_with_probe_on_turn(state: &AppState, creator: &str) -> String {
     created.id
 }
 
+/// Writes the game as it now is, so a reload after a failed save finds it in
+/// play with the probe in its seat.
+async fn save_as_it_is(state: &AppState, game_id: &str) {
+    let game = state.lock_game(game_id).await.expect("the game exists");
+    let mut saved = GameSession::clone(&game);
+    saved.set_unsaved(false);
+    persistence::save_game_logged(&state.db, &saved, None)
+        .await
+        .expect("saved");
+}
+
 /// Starts the bot of the game's seat `number`, as the Game service does after
 /// the change that put it on turn.
 async fn start_bot(state: &AppState, game_id: &str, number: u8) {
@@ -471,4 +482,69 @@ async fn a_stale_answer_does_not_stop_the_other_bot() {
         game.moves.iter().any(|record| record.seat_number == 0)
     })
     .await;
+}
+
+/// G6: a bot's move whose save fails is sent once more after `Retry-After`,
+/// and applied if that save succeeds.
+#[tokio::test]
+async fn a_bots_move_whose_save_failed_is_sent_again_and_applied_when_that_save_succeeds() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1, FINISHES).await;
+    let game_id = game_with_probe_on_turn(&state, "Hera").await;
+    save_as_it_is(&state, &game_id).await;
+    start_bot(&state, &game_id, 1).await;
+    probe_is_searching(&probe).await;
+    let before = moves_of(&state, &game_id).await;
+
+    // The bot's save fails, once; the engine then answers.
+    super::tests_game_service::fail_next_saves(&state, [super::tests_game_service::broken()]);
+    probe.held.store(false, Ordering::SeqCst);
+    until("the failed save is used up", async || {
+        state.save_failures.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        moves_of(&state, &game_id).await,
+        before,
+        "the failed save changed nothing"
+    );
+
+    // The second send, after the 2 seconds the 503 asked for, lands.
+    until("the second send is applied", async || {
+        moves_of(&state, &game_id).await == before + 1
+    })
+    .await;
+}
+
+/// G6: a second failure leaves the seat on turn, with no third send.
+#[tokio::test]
+async fn a_bots_move_whose_second_save_fails_too_is_not_sent_a_third_time() {
+    let probe = ProbeEngine::new(Duration::ZERO, true);
+    let _release = ReleaseOnDrop(probe.clone());
+    let state = state_with(&probe, 1, FINISHES).await;
+    let game_id = game_with_probe_on_turn(&state, "Iris").await;
+    save_as_it_is(&state, &game_id).await;
+    start_bot(&state, &game_id, 1).await;
+    probe_is_searching(&probe).await;
+    let before = moves_of(&state, &game_id).await;
+
+    super::tests_game_service::fail_next_saves(
+        &state,
+        [
+            super::tests_game_service::broken(),
+            super::tests_game_service::broken(),
+        ],
+    );
+    probe.held.store(false, Ordering::SeqCst);
+    until("both sends have failed", async || {
+        state.save_failures.lock().unwrap().is_empty()
+    })
+    .await;
+    // Far longer than the retry wait, and nothing more is sent: the seat is
+    // still on turn and no move was made.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let game = state.read_game(&game_id).await.expect("the game exists");
+    assert_eq!(game.moves.len(), before);
+    assert_eq!(game.current_seat, 1, "the seat stays on turn");
 }

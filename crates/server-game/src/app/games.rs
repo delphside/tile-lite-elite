@@ -153,6 +153,28 @@ fn list_relationship(
     (shown > 0).then_some((GameRelationship::Participant, None))
 }
 
+/// **Interim, pending the owner's answer on inviting a bot by name** (design
+/// authority, 2026-12-14): a seat named by name that resolves to a bot's
+/// account, listed or not (by its credentials, `is_bot`), is refused on both
+/// routes that name one (`POST /games` and a `seat_added` message), because a
+/// bot can never answer an invitation and the seat would wait for ever. A seat
+/// by email cannot resolve to a bot, which has no address. If the owner picks
+/// "seat a listed bot", that replaces this refusal for listed bots.
+pub(crate) fn refuse_a_bot_by_name(
+    player: &persistence::PlayerRecord,
+    display_name: &str,
+) -> Result<(), ApiProblem> {
+    if player.is_bot() {
+        return Err(ApiProblem::new(
+            Reason::BotNotInvitable,
+            format!(
+                "'{display_name}' is a bot's account, which cannot answer an invitation: seat the bot as a bot"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn create_game(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -214,6 +236,7 @@ pub(crate) async fn create_game(
                         format!("No player named '{display_name}'"),
                     )
                 })?;
+            refuse_a_bot_by_name(&player, display_name)?;
             named_invitees.insert(seat_number as u8, player);
         }
     }

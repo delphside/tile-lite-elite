@@ -144,6 +144,7 @@ async fn resolve(
                             format!("No player named '{display_name}'"),
                         )
                     })?;
+                super::games::refuse_a_bot_by_name(&player, display_name)?;
                 Resolved {
                     player: Some(PlayerId(player.id)),
                     display_name: player.display_name,
@@ -270,6 +271,8 @@ enum Followup {
         seat: SeatId,
         by_its_player: bool,
     },
+    /// The game was aborted: its pending invitations are cancelled.
+    Aborted,
 }
 
 impl Followup {
@@ -296,6 +299,7 @@ impl Followup {
                     .seat(*seat)
                     .is_some_and(|held| held.holder() == Some(caller.0.as_str())),
             },
+            GameMessage::Abort => Self::Aborted,
             _ => Self::Nothing,
         }
     }
@@ -332,6 +336,7 @@ impl Followup {
                 seat,
                 by_its_player: false,
             } => cancel_pending_invitation_of_saved_withdrawal(state, game_id, seat).await,
+            Self::Aborted => cancel_pending_invitations_of_saved_abort(state, game_id).await,
         }
     }
 }

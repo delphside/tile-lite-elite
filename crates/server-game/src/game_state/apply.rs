@@ -1270,6 +1270,626 @@ mod tests {
         );
     }
 
+    // ---- every score change is a move record ----------------------------------
+
+    /// A seat's score is the sum of its records' `score_delta`, whatever ended
+    /// the game, and the finishing turn's event carries one adjustment for
+    /// each seat the rack adjustment changes (71-05b, *Every score change is a
+    /// move record*).
+    fn assert_scores_are_the_sum_of_the_records(game: &GameSession) {
+        for seat in game.seats() {
+            let sum: i32 = game
+                .moves
+                .iter()
+                .filter(|record| record.seat_number == seat.number)
+                .map(|record| record.score_delta)
+                .sum();
+            assert_eq!(seat.score(), sum, "seat {}", seat.number);
+        }
+    }
+
+    fn adjustment_records(game: &GameSession) -> Vec<(u8, i32)> {
+        game.moves
+            .iter()
+            .filter(|record| record.move_type == "rack_adjustment")
+            .map(|record| (record.seat_number, record.score_delta))
+            .collect()
+    }
+
+    #[test]
+    fn going_out_carries_one_adjustment_for_each_seat_it_changes_and_each_is_a_record() {
+        let mut game = started(3);
+        let out = rack_of(&['A', 'T']);
+        game.seats[0].set_rack(out);
+        // Q and Z are worth ten each: the seat that goes out is given 20.
+        game.seats[1].set_rack(rack_of(&['Q']));
+        game.seats[2].set_rack(rack_of(&['Z']));
+        game.bag.clear();
+        let candidate = opening(&game, &out);
+
+        let applied = send(&mut game, GameMessage::Place { seat: 0, candidate }).unwrap();
+        let Some(GameEvent::Placed {
+            score,
+            ended: Some(ended),
+            ..
+        }) = applied.event
+        else {
+            panic!("the placement ended the game: {:?}", applied.event);
+        };
+        let carried: Vec<(u8, i32)> = ended
+            .adjustments
+            .iter()
+            .map(|adjustment| (adjustment.seat, adjustment.score_delta))
+            .collect();
+        assert_eq!(carried, [(0, 20), (1, -10), (2, -10)]);
+        assert_eq!(adjustment_records(&game), carried, "one record for each");
+        assert_scores_are_the_sum_of_the_records(&game);
+        assert_eq!(game.seats()[0].score(), score + 20);
+        assert_eq!(game.seats()[1].score(), -10);
+    }
+
+    /// A seat the adjustment leaves as it was gets no record: opponents holding
+    /// only a blank (worth nothing) change nobody's score.
+    #[test]
+    fn an_adjustment_that_changes_no_score_carries_and_records_nothing() {
+        let mut game = started(2);
+        let out = rack_of(&['A', 'T']);
+        game.seats[0].set_rack(out);
+        let blank_only = Rack {
+            blanks: 1,
+            ..Rack::default()
+        };
+        game.seats[1].set_rack(blank_only);
+        game.bag.clear();
+        let candidate = opening(&game, &out);
+
+        let applied = send(&mut game, GameMessage::Place { seat: 0, candidate }).unwrap();
+        let Some(GameEvent::Placed {
+            ended: Some(ended), ..
+        }) = applied.event
+        else {
+            panic!("the placement ended the game");
+        };
+        assert!(ended.adjustments.is_empty(), "{:?}", ended.adjustments);
+        assert!(adjustment_records(&game).is_empty());
+        assert_scores_are_the_sum_of_the_records(&game);
+    }
+
+    #[test]
+    fn the_scoreless_limit_carries_a_deduction_for_each_seat_still_holding_tiles() {
+        let mut game = started(3);
+        // Carol leaves; her tiles went back to the bag and her score is frozen.
+        send(&mut game, GameMessage::Resign { seat: 2 }).unwrap();
+        game.seats[0].set_rack(rack_of(&['Q', 'A']));
+        game.seats[1].set_rack(rack_of(&['Z']));
+        // Six scoreless turns in a row end it.
+        let mut ended = None;
+        for turn in 0..6 {
+            let seat = game.current_seat;
+            let applied = send(&mut game, GameMessage::Pass { seat }).unwrap();
+            if let Some(GameEvent::Passed { ended: end, .. }) = applied.event {
+                ended = end;
+            }
+            assert_eq!(ended.is_some(), turn == 5, "only the sixth ends it");
+        }
+        let ended = ended.expect("the sixth scoreless turn ended the game");
+        let carried: Vec<(u8, i32)> = ended
+            .adjustments
+            .iter()
+            .map(|adjustment| (adjustment.seat, adjustment.score_delta))
+            .collect();
+        assert_eq!(
+            carried,
+            [(0, -11), (1, -10)],
+            "nobody went out, and Carol left"
+        );
+        assert_eq!(adjustment_records(&game), carried);
+        assert_scores_are_the_sum_of_the_records(&game);
+    }
+
+    // ---- the table: every arm ----------------------------------------------
+
+    /// One game for each state a row needs, and the commands as rows.
+    fn finished() -> GameSession {
+        let mut game = started(2);
+        send(&mut game, GameMessage::Resign { seat: 1 }).unwrap();
+        assert_eq!(game.status, GameStatus::Finished);
+        game
+    }
+
+    fn lookup_of(name: &str, player: Option<&str>) -> Resolved {
+        Resolved {
+            player: player.map(|player| PlayerId(player.to_string())),
+            display_name: name.to_string(),
+            engine_id: None,
+        }
+    }
+
+    /// A waiting game with Alice (0), Bob (1) and, as seat id 2, a seat of the
+    /// kind asked: `"open"`, `"name"` (addressed to Carol) or `"email"`.
+    fn waiting_with_a_third(kind: &str) -> GameSession {
+        let mut game = waiting(2);
+        let (seat, lookup) = match kind {
+            "name" => (
+                game_wire::NewSeat::ByName {
+                    display_name: "Carol".to_string(),
+                },
+                lookup_of("Carol", Some("carol")),
+            ),
+            "email" => (
+                game_wire::NewSeat::ByEmail {
+                    email: "c@example.com".to_string(),
+                },
+                lookup_of("Invited player", None),
+            ),
+            _ => (game_wire::NewSeat::Open, lookup_of("Open seat", None)),
+        };
+        game.apply(
+            GameCommand::sent_by(
+                PlayerId("alice".to_string()),
+                GameMessage::SeatAdded { seat },
+            )
+            .resolving(lookup),
+            NOW,
+        )
+        .unwrap();
+        game
+    }
+
+    fn by(sender: &str, message: GameMessage) -> GameCommand {
+        GameCommand::sent_by(PlayerId(sender.to_string()), message)
+    }
+
+    /// **71-03's table, one row for every arm of `GameCommand`**, `Player` and
+    /// `System`: an accepted one moves `version` by one, except `Hide` and
+    /// `ReminderSent`, which move it by nothing, and a `KeepRequested` or a second
+    /// `Start` on a game Active or Finished, which succeed saying
+    /// `GameAlreadyStarted` and change nothing. Written from 71-03's list of
+    /// messages, so a new arm that is not a row fails the exhaustive match
+    /// below at compile time.
+    #[test]
+    fn every_command_arm_moves_the_version_by_one_or_by_nothing() {
+        let mut played = started(2);
+        let rack = rack_of(&['A', 'T']);
+        played.seats[0].set_rack(rack);
+        played.bag = vec![Tile::Letter(Letter::from('X')); 20];
+        let candidate = opening(&played, &rack);
+
+        let mut exchange = started(2);
+        exchange.seats[0].set_rack(rack_of(&['A', 'B', 'C', 'D', 'E', 'F', 'G']));
+        let spare_tiles = vec![Tile::Letter(Letter::from('A'))];
+
+        let mut overdue = started(3);
+        overdue.turn_started_at = NOW - 3600;
+
+        // (the arm, its game, the command, the move of `version`)
+        let rows: Vec<(&str, GameSession, GameCommand, i64)> = vec![
+            (
+                "Place",
+                played,
+                by("alice", GameMessage::Place { seat: 0, candidate }),
+                1,
+            ),
+            (
+                "Pass",
+                started(3),
+                by("alice", GameMessage::Pass { seat: 0 }),
+                1,
+            ),
+            (
+                "Exchange",
+                exchange,
+                by(
+                    "alice",
+                    GameMessage::Exchange {
+                        seat: 0,
+                        tiles: spare_tiles,
+                    },
+                ),
+                1,
+            ),
+            (
+                "Resign",
+                started(3),
+                by("carol", GameMessage::Resign { seat: 2 }),
+                1,
+            ),
+            (
+                "ForceResign",
+                started(3),
+                by("alice", GameMessage::ForceResign { seat: 2 }),
+                1,
+            ),
+            ("Abort", waiting(2), by("alice", GameMessage::Abort), 1),
+            ("Start", waiting(2), by("alice", GameMessage::Start), 1),
+            (
+                "ChatPosted",
+                started(2),
+                by("bob", GameMessage::ChatPosted { body: "hi".into() }),
+                1,
+            ),
+            (
+                "SeatAdded, own",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatAdded {
+                        seat: game_wire::NewSeat::Own,
+                    },
+                )
+                .resolving(lookup_of("Alice", None)),
+                1,
+            ),
+            (
+                "SeatAdded, bot",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatAdded {
+                        seat: game_wire::NewSeat::Bot {
+                            player: PlayerId("bot".into()),
+                        },
+                    },
+                )
+                .resolving(Resolved {
+                    player: Some(PlayerId("bot".into())),
+                    display_name: "Greedy".into(),
+                    engine_id: Some("greedy-v1".into()),
+                }),
+                1,
+            ),
+            (
+                "SeatAdded, by name",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatAdded {
+                        seat: game_wire::NewSeat::ByName {
+                            display_name: "Carol".into(),
+                        },
+                    },
+                )
+                .resolving(lookup_of("Carol", Some("carol"))),
+                1,
+            ),
+            (
+                "SeatAdded, by email",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatAdded {
+                        seat: game_wire::NewSeat::ByEmail {
+                            email: "c@example.com".into(),
+                        },
+                    },
+                )
+                .resolving(lookup_of("Invited player", None)),
+                1,
+            ),
+            (
+                "SeatAdded, open",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatAdded {
+                        seat: game_wire::NewSeat::Open,
+                    },
+                )
+                .resolving(lookup_of("Open seat", None)),
+                1,
+            ),
+            (
+                "InvitationAccepted",
+                waiting_with_a_third("open"),
+                by("carol", GameMessage::InvitationAccepted { seat: SeatId(2) })
+                    .resolving(lookup_of("Carol", None)),
+                1,
+            ),
+            (
+                "InvitationDeclined",
+                waiting_with_a_third("name"),
+                by("carol", GameMessage::InvitationDeclined { seat: SeatId(2) }),
+                1,
+            ),
+            (
+                "SeatWithdrawn",
+                waiting_with_a_third("open"),
+                by("alice", GameMessage::SeatWithdrawn { seat: SeatId(2) }),
+                1,
+            ),
+            (
+                "SeatsSwapped",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::SeatsSwapped {
+                        a: SeatId(0),
+                        b: SeatId(1),
+                    },
+                ),
+                1,
+            ),
+            (
+                "KeepRequested, waiting",
+                waiting(2),
+                by("alice", GameMessage::KeepRequested),
+                1,
+            ),
+            (
+                "Hide",
+                finished(),
+                by(
+                    "bob",
+                    GameMessage::Hide {
+                        seat: Some(SeatId(1)),
+                    },
+                ),
+                0,
+            ),
+            (
+                "System InvitationPassed",
+                waiting_with_a_third("email"),
+                GameCommand::System(SystemMessage::InvitationPassed {
+                    seat: SeatId(2),
+                    to: PlayerId("carol".into()),
+                }),
+                1,
+            ),
+            (
+                "System AccountDeleted",
+                waiting(2),
+                GameCommand::System(SystemMessage::AccountDeleted {
+                    player: PlayerId("bob".into()),
+                }),
+                1,
+            ),
+            (
+                "System TimeOut",
+                overdue,
+                GameCommand::System(SystemMessage::TimeOut { seat: 0 }),
+                1,
+            ),
+            (
+                "System AdminForceEnd",
+                started(2),
+                GameCommand::System(SystemMessage::AdminForceEnd),
+                1,
+            ),
+            (
+                "System ReminderSent",
+                started(2),
+                GameCommand::System(SystemMessage::ReminderSent { seat: 0 }),
+                0,
+            ),
+            // A success that says so and changes nothing.
+            (
+                "Start on Active",
+                started(2),
+                by("alice", GameMessage::Start),
+                0,
+            ),
+            (
+                "Start on Finished",
+                finished(),
+                by("alice", GameMessage::Start),
+                0,
+            ),
+            (
+                "KeepRequested on Active",
+                started(2),
+                by("alice", GameMessage::KeepRequested),
+                0,
+            ),
+            (
+                "KeepRequested on Finished",
+                finished(),
+                by("alice", GameMessage::KeepRequested),
+                0,
+            ),
+        ];
+
+        // The match is exhaustive over both enums: an arm added without a row
+        // above does not compile here.
+        fn every_arm_is_named(command: &GameCommand) -> &'static str {
+            match command {
+                GameCommand::Player { message, .. } => match message {
+                    GameMessage::Place { .. } => "Place",
+                    GameMessage::Pass { .. } => "Pass",
+                    GameMessage::Exchange { .. } => "Exchange",
+                    GameMessage::Resign { .. } => "Resign",
+                    GameMessage::ForceResign { .. } => "ForceResign",
+                    GameMessage::Abort => "Abort",
+                    GameMessage::SeatAdded { .. } => "SeatAdded",
+                    GameMessage::InvitationAccepted { .. } => "InvitationAccepted",
+                    GameMessage::InvitationDeclined { .. } => "InvitationDeclined",
+                    GameMessage::SeatWithdrawn { .. } => "SeatWithdrawn",
+                    GameMessage::KeepRequested => "KeepRequested",
+                    GameMessage::Start => "Start",
+                    GameMessage::SeatsSwapped { .. } => "SeatsSwapped",
+                    GameMessage::ChatPosted { .. } => "ChatPosted",
+                    GameMessage::Hide { .. } => "Hide",
+                },
+                GameCommand::System(message) => match message {
+                    SystemMessage::InvitationPassed { .. } => "System InvitationPassed",
+                    SystemMessage::AccountDeleted { .. } => "System AccountDeleted",
+                    SystemMessage::TimeOut { .. } => "System TimeOut",
+                    SystemMessage::AdminForceEnd => "System AdminForceEnd",
+                    SystemMessage::ReminderSent { .. } => "System ReminderSent",
+                },
+            }
+        }
+        let mut arms_seen = std::collections::BTreeSet::new();
+        for (name, mut game, command, moves) in rows {
+            arms_seen.insert(every_arm_is_named(&command).to_string());
+            let before = game.version();
+            let applied = game
+                .apply(command, NOW)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert_eq!(game.version(), before + moves, "{name}");
+            assert_eq!(applied.version, game.version(), "{name}");
+            if moves == 0 && name.contains(" on ") {
+                assert_eq!(applied.info, Some(InfoReason::GameAlreadyStarted), "{name}");
+                assert_eq!(applied.event, None, "{name}: nothing is logged");
+            }
+        }
+        // 15 messages a player sends, 5 the server issues, and every one a row.
+        assert_eq!(arms_seen.len(), 15 + 5, "{arms_seen:?}");
+    }
+
+    /// The other half of the table: a refused message of each arm changes
+    /// nothing, version included.
+    #[test]
+    fn a_refused_message_of_every_arm_changes_nothing() {
+        let aborted = {
+            let mut game = waiting(2);
+            send(&mut game, GameMessage::Abort).unwrap();
+            game
+        };
+        let rack = rack_of(&['A', 'T']);
+        let mut played = started(2);
+        played.seats[0].set_rack(rack);
+        let candidate = opening(&played, &rack);
+
+        let rows: Vec<(&str, GameSession, GameCommand)> = vec![
+            (
+                "Place out of turn",
+                {
+                    let mut game = started(2);
+                    game.seats[1].set_rack(rack);
+                    game
+                },
+                by("bob", GameMessage::Place { seat: 1, candidate }),
+            ),
+            (
+                "Pass off turn",
+                started(2),
+                by("bob", GameMessage::Pass { seat: 1 }),
+            ),
+            (
+                "Exchange of a tile not held",
+                {
+                    let mut game = started(2);
+                    game.seats[0].set_rack(rack_of(&['A', 'B', 'C', 'D', 'E', 'F', 'G']));
+                    game
+                },
+                by(
+                    "alice",
+                    GameMessage::Exchange {
+                        seat: 0,
+                        tiles: vec![Tile::Letter(Letter::from('Z'))],
+                    },
+                ),
+            ),
+            (
+                "Resign of an unknown seat",
+                started(2),
+                by("alice", GameMessage::Resign { seat: 9 }),
+            ),
+            (
+                "ForceResign of the creator's seat",
+                started(3),
+                by("alice", GameMessage::ForceResign { seat: 0 }),
+            ),
+            (
+                "Abort of a finished game",
+                finished(),
+                by("alice", GameMessage::Abort),
+            ),
+            (
+                "Start of an aborted game",
+                aborted.clone(),
+                by("alice", GameMessage::Start),
+            ),
+            (
+                "ChatPosted, blank",
+                started(2),
+                by("alice", GameMessage::ChatPosted { body: "  ".into() }),
+            ),
+            (
+                "SeatAdded after the start",
+                started(2),
+                by(
+                    "alice",
+                    GameMessage::SeatAdded {
+                        seat: game_wire::NewSeat::Open,
+                    },
+                )
+                .resolving(lookup_of("Open seat", None)),
+            ),
+            (
+                "InvitationAccepted after the start",
+                started(2),
+                by("carol", GameMessage::InvitationAccepted { seat: SeatId(1) })
+                    .resolving(lookup_of("Carol", None)),
+            ),
+            (
+                "InvitationDeclined by a stranger",
+                waiting_with_a_third("name"),
+                by("dave", GameMessage::InvitationDeclined { seat: SeatId(2) }),
+            ),
+            (
+                "SeatWithdrawn after the start",
+                started(2),
+                by("alice", GameMessage::SeatWithdrawn { seat: SeatId(1) }),
+            ),
+            (
+                "SeatsSwapped after the start",
+                started(2),
+                by(
+                    "alice",
+                    GameMessage::SeatsSwapped {
+                        a: SeatId(0),
+                        b: SeatId(1),
+                    },
+                ),
+            ),
+            (
+                "KeepRequested on an aborted game",
+                aborted,
+                by("alice", GameMessage::KeepRequested),
+            ),
+            (
+                "Hide of a game in play",
+                started(2),
+                by(
+                    "bob",
+                    GameMessage::Hide {
+                        seat: Some(SeatId(1)),
+                    },
+                ),
+            ),
+            (
+                "System InvitationPassed to an unknown seat",
+                waiting(2),
+                GameCommand::System(SystemMessage::InvitationPassed {
+                    seat: SeatId(9),
+                    to: PlayerId("carol".into()),
+                }),
+            ),
+            (
+                "System TimeOut that is not overdue",
+                started(2),
+                GameCommand::System(SystemMessage::TimeOut { seat: 0 }),
+            ),
+            (
+                "System AdminForceEnd of a finished game",
+                finished(),
+                GameCommand::System(SystemMessage::AdminForceEnd),
+            ),
+            (
+                "System ReminderSent to a waiting game",
+                waiting(2),
+                GameCommand::System(SystemMessage::ReminderSent { seat: 0 }),
+            ),
+        ];
+        for (name, mut game, command) in rows {
+            let before = picture(&game);
+            let result = game.apply(command, NOW);
+            assert!(result.is_err(), "{name} should be refused");
+            assert_eq!(picture(&game), before, "{name}: a refusal changes nothing");
+        }
+    }
+
     // ---- the reasons a refusal keeps ---------------------------------------
 
     #[test]
@@ -1333,7 +1953,49 @@ mod tests {
                 Reason::GameNotWaiting,
             ),
             (ApplyError::Unknown("x".into()), Reason::Internal),
+            // The two a route never answers, because the scheduler sends them
+            // on a turn it has checked: a defect, the one 500.
+            (ApplyError::NotOverdue, Reason::Internal),
+            (
+                ApplyError::ReminderAlreadySent { seat: 0 },
+                Reason::Internal,
+            ),
         ];
+        // Every variant is a row: one added without a row does not compile.
+        fn is_a_row(error: &ApplyError) -> &'static str {
+            match error {
+                ApplyError::NotYourTurn { .. } => "NotYourTurn",
+                ApplyError::SeatNotPlaying { .. } => "SeatNotPlaying",
+                ApplyError::UnknownSeat { .. } => "UnknownSeat",
+                ApplyError::GameNotActive => "GameNotActive",
+                ApplyError::GameNotActiveToResign => "GameNotActiveToResign",
+                ApplyError::GameNotActiveToForceResign => "GameNotActiveToForceResign",
+                ApplyError::GameOver => "GameOver",
+                ApplyError::GameAborted => "GameAborted",
+                ApplyError::NotYourInvitation => "NotYourInvitation",
+                ApplyError::InvitationNotAvailable => "InvitationNotAvailable",
+                ApplyError::SeatChangeAfterStart(_) => "SeatChangeAfterStart",
+                ApplyError::SeatsNotFilled => "SeatsNotFilled",
+                ApplyError::TooFewSeats => "TooFewSeats",
+                ApplyError::SeatSpent => "SeatSpent",
+                ApplyError::UnknownSeatId(_) => "UnknownSeatId",
+                ApplyError::GameNotOver => "GameNotOver",
+                ApplyError::CreatorSeatProtected => "CreatorSeatProtected",
+                ApplyError::NotSeated => "NotSeated",
+                ApplyError::ChatEmpty => "ChatEmpty",
+                ApplyError::ChatTooLong { .. } => "ChatTooLong",
+                ApplyError::IllegalMove(_) => "IllegalMove",
+                ApplyError::RackMismatch => "RackMismatch",
+                ApplyError::BagTooSmall => "BagTooSmall",
+                ApplyError::TilesNotInRack => "TilesNotInRack",
+                ApplyError::NotOverdue => "NotOverdue",
+                ApplyError::ReminderAlreadySent { .. } => "ReminderAlreadySent",
+                ApplyError::Unknown(_) => "Unknown",
+            }
+        }
+        let rows: std::collections::BTreeSet<_> =
+            cases.iter().map(|(error, _)| is_a_row(error)).collect();
+        assert_eq!(rows.len(), 27, "every variant has a row: {rows:?}");
         for (error, reason) in cases {
             assert_eq!(Refusal::from(error.clone()).reason, reason, "{error:?}");
         }

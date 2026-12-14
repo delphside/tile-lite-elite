@@ -307,7 +307,7 @@ fn greedy_choice(request: EngineRequest<'_>) -> EngineResponse {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineAction, EngineRequest, GameEngine, GreedyEngine};
+    use super::{EngineAction, EngineRequest, GameEngine, GreedyEngine, Level, LevelError};
     use std::sync::atomic::AtomicBool;
 
     /// A stop flag that is never set, for requests built in closures.
@@ -613,5 +613,38 @@ mod tests {
         });
         assert!(matches!(response.action, EngineAction::Pass));
         assert_eq!(response.diagnostics.candidate_count, 0);
+    }
+
+    /// An engine's `start` refuses a level of 0 or above its maximum, and one
+    /// with a maximum of 1 starts at level 1 and plays (71-06b, *Levels*).
+    #[test]
+    fn start_refuses_level_zero_and_above_the_maximum_and_a_maximum_of_one_plays_at_one() {
+        let engine = GreedyEngine::new();
+        assert_eq!(engine.max_level(), Level(1), "Greedy has one level");
+        for asked in [Level(0), Level(2), Level(255)] {
+            assert_eq!(
+                engine.start(asked).err(),
+                Some(LevelError::OutOfRange {
+                    asked,
+                    max: Level(1)
+                })
+            );
+        }
+        let mut player = engine.start(Level(1)).expect("level 1 is its top level");
+
+        let rules = VariantRules::official();
+        let state = GameState::new(&rules, &*SOWPODS);
+        let mut rack = Rack::default();
+        rack.add_letter(Letter::from('A'));
+        rack.add_letter(Letter::from('T'));
+        let response = player.choose_action(EngineRequest {
+            state: &state,
+            seat_number: 0,
+            rack: &rack,
+            rules: &rules,
+            time_budget_ms: None,
+            stop: &AtomicBool::new(false),
+        });
+        assert!(matches!(response.action, EngineAction::Place(_)));
     }
 }

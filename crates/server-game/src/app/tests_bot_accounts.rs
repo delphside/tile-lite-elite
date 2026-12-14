@@ -666,6 +666,182 @@ async fn a_bot_seat_naming_no_listed_bot_is_refused_by_both_routes() {
     assert_eq!(error.sentence(), "No bot is run here");
 }
 
+/// **Interim, pending the owner's answer on inviting a bot by name** (design
+/// authority, 2026-12-14): a named seat that resolves to any bot's account,
+/// listed or not, is refused with 400 on both routes, and nothing is made. A
+/// person's name still succeeds, so the refusal is the bot and nothing wider.
+#[tokio::test]
+async fn a_seat_named_for_a_bots_account_is_refused_by_both_routes_listed_or_not() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    persistence::create_bot_player(&state.db, "unlisted", "Fred (bot)")
+        .await
+        .unwrap();
+    let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
+    let token = waiting.alice.session_token.clone();
+    let seats_before = state
+        .read_game(&waiting.game.id)
+        .await
+        .unwrap()
+        .seats()
+        .len();
+    let games_before: i64 = sqlx::query_scalar("select count(*) from games")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+
+    // A listed bot's account, an unlisted one's, and each in another case.
+    for name in [
+        "greedy-v1 (bot)",
+        "Fred (bot)",
+        "FRED (BOT)",
+        "Greedy-V1 (Bot)",
+    ] {
+        let error = super::tests_send::refused(
+            send_add_seat(
+                app.clone(),
+                &token,
+                &waiting.game.id,
+                NewSeatDto::ByName {
+                    display_name: name.to_string(),
+                },
+            )
+            .await,
+            400,
+            Reason::BotNotInvitable,
+        )
+        .await;
+        assert!(error.sentence().contains(name), "{}", error.sentence());
+
+        let created = send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&token),
+            &api::CreateGameRequest {
+                seats: vec![
+                    api::CreateSeatRequest {
+                        kind: api::SeatKind::Human,
+                        display_name: "Alice".to_string(),
+                        engine_id: None,
+                        claim: Some(api::SeatClaim::Creator),
+                    },
+                    api::CreateSeatRequest {
+                        kind: api::SeatKind::Human,
+                        display_name: "Invitee".to_string(),
+                        engine_id: None,
+                        claim: Some(api::SeatClaim::Named {
+                            display_name: name.to_string(),
+                        }),
+                    },
+                ],
+                seed: Some(1),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await;
+        super::tests_send::refused(created, 400, Reason::BotNotInvitable).await;
+    }
+    // Nothing was made or added by any of them.
+    assert_eq!(
+        state
+            .read_game(&waiting.game.id)
+            .await
+            .unwrap()
+            .seats()
+            .len(),
+        seats_before
+    );
+    let games_after: i64 = sqlx::query_scalar("select count(*) from games")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(games_after, games_before);
+
+    // A person by name still succeeds on `seat_added`.
+    accepted(
+        send_add_seat(
+            app.clone(),
+            &token,
+            &waiting.game.id,
+            NewSeatDto::ByName {
+                display_name: "Bob".to_string(),
+            },
+        )
+        .await,
+    )
+    .await;
+}
+
+/// A row is a bot's by its credentials, so a person who bears a bot's name is
+/// no bot's account to the list that is set (G4), to the list that is unset,
+/// or to the rating that is read for an engine.
+#[tokio::test]
+async fn a_person_bearing_a_bots_name_is_no_bots_account_to_the_list_or_the_ratings() {
+    // The list that is set.
+    let state = create_test_state(&test_database_url()).await;
+    sqlx::query(
+        "insert into players (id, display_name, display_name_folded, email, password_hash,
+            created_at, updated_at)
+         values ('dora', 'Dora (bot)', 'dora (bot)', 'd@example.com', 'h', 1, 1)",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let error = BotList::resolve(Some("Dora (bot)=greedy-v1"), &state.db, &state.engines)
+        .await
+        .expect_err("a person is no bot's account");
+    assert!(
+        error.to_string().contains("no account named 'Dora (bot)'"),
+        "{error}"
+    );
+
+    // The list that is unset: Greedy's account is a person's.
+    let greedy = greedy_account(&state);
+    sqlx::query("update players set email = 'g@example.com', password_hash = 'h' where id = ?1")
+        .bind(&greedy)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let error = BotList::resolve(None, &state.db, &state.engines)
+        .await
+        .expect_err("the account is a person's");
+    assert!(matches!(error, BotListError::NotABot { .. }), "{error}");
+    assert!(error.to_string().contains(BOTS_SETTING), "{error}");
+
+    // The rating read for the engine: the person's is not Greedy's.
+    sqlx::query(
+        "insert into player_ratings (player_id, edition, rating, games_rated, updated_at)
+         values (?1, 'official', 1700, 4, 1)",
+    )
+    .bind(&greedy)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let stats = crate::stats::get_subject_stats(&state.db, "engine", "greedy-v1")
+        .await
+        .unwrap();
+    assert_eq!((stats.rating, stats.games_rated), (1500.0, 0));
+    let history = crate::stats::get_rating_history(&state.db, "engine", "greedy-v1")
+        .await
+        .unwrap();
+    assert!(history.is_empty());
+
+    // The same rows, as a bot's: the engine's rating is found.
+    sqlx::query("update players set email = null, password_hash = null where id = ?1")
+        .bind(&greedy)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let stats = crate::stats::get_subject_stats(&state.db, "engine", "greedy-v1")
+        .await
+        .unwrap();
+    assert_eq!((stats.rating, stats.games_rated), (1700.0, 4));
+}
+
 #[test]
 fn a_bots_name_is_matched_in_any_case_and_with_trailing_spaces() {
     for (name, stem) in [

@@ -941,9 +941,20 @@ async fn human_going_out_with_empty_bag_finishes_game_with_rack_penalty() {
 
     assert_eq!(updated.status, api::GameStatus::Finished);
     assert_eq!(updated.winner_seat, Some(0));
+    // The placement, then one record for each seat the rack adjustment changes
+    // (every score change is a move record); no follow-up turn is taken.
+    let kinds: Vec<_> = updated
+        .moves
+        .iter()
+        .map(|record| record.move_type)
+        .collect();
     assert_eq!(
-        updated.moves.len(),
-        1,
+        kinds,
+        [
+            MoveTypeDto::Place,
+            MoveTypeDto::RackAdjustment,
+            MoveTypeDto::RackAdjustment
+        ],
         "game should end before any follow-up turn is taken"
     );
 
@@ -5261,6 +5272,109 @@ async fn admin_can_list_and_delete_games() {
     assert!(!listed_after.iter().any(|game| game.id == created.game.id));
 }
 
+/// Deleting a game deletes its seats, invitations, moves, messages and log rows
+/// and no other game's, and sets `rating_history.game_id` to null, which reads
+/// as no game (#66).
+#[tokio::test]
+async fn deleting_a_game_deletes_its_children_and_only_its_own_and_unlinks_its_rating_points() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    // Both games have seats, invitations and a log; the first also a move and
+    // a chat message.
+    let (doomed, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let (kept, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let claimed = send_accept(app.clone(), &bob.session_token, &doomed.id, 2).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    let withdrawn = send_withdraw(app.clone(), &alice.session_token, &doomed.id, 1).await;
+    assert_eq!(withdrawn.status(), StatusCode::OK);
+    let started = send_start(app.clone(), &alice.session_token, &doomed.id).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    assert_eq!(
+        send_pass(app.clone(), &alice.session_token, &doomed.id, 0)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_chat(app.clone(), &bob.session_token, &doomed.id, "hello")
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for game in [&doomed.id, &kept.id] {
+        sqlx::query(
+            "insert into rating_history (id, player_id, edition, game_id, rating_before, rating_after, created_at)
+             values (?1, ?2, 'official', ?3, 1500, 1510, 1)",
+        )
+        .bind(format!("point-{game}"))
+        .bind(&alice.player_id)
+        .bind(game)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+
+    let count = |table: &'static str, game: String| {
+        let state = state.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&format!(
+                "select count(*) from {table} where game_id = ?1"
+            ))
+            .bind(game)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+        }
+    };
+    let tables = [
+        "game_participants",
+        "game_invitations",
+        "game_moves",
+        "game_messages",
+        "game_events",
+    ];
+    let mut before = Vec::new();
+    for table in tables {
+        let doomed_rows = count(table, doomed.id.clone()).await;
+        assert!(doomed_rows > 0, "the doomed game has {table} rows");
+        before.push((table, count(table, kept.id.clone()).await));
+    }
+
+    let response = send_admin::<()>(
+        app.clone(),
+        Method::DELETE,
+        &format!("/admin/games/{}", doomed.id),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    for (table, kept_before) in before {
+        assert_eq!(count(table, doomed.id.clone()).await, 0, "{table}");
+        assert_eq!(count(table, kept.id.clone()).await, kept_before, "{table}");
+    }
+    let points: Vec<(String, Option<String>)> =
+        sqlx::query_as("select id, game_id from rating_history order by id")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        points,
+        [
+            (format!("point-{}", doomed.id), None),
+            (format!("point-{}", kept.id), Some(kept.id.clone())),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_iter()
+        .collect::<Vec<_>>(),
+        "the point outlives its game with none"
+    );
+}
+
 /// `Aborted` was added to `GameStatus` after the admin listing's status
 /// allowlist was written, so `--status aborted` was rejected outright —
 /// aborted games could be seen only by listing everything.
@@ -7182,6 +7296,83 @@ async fn creator_can_abort_a_waiting_game() {
     assert_eq!(response.status(), StatusCode::OK);
     let aborted = accepted(response).await.game;
     assert_eq!(aborted.status, api::GameStatus::Aborted);
+}
+
+/// 71-functional's *Aborting also cancels every invitation still pending*: the
+/// creator's abort, and an administrator's force-end of a game not started
+/// (GAME-11), leave no pending invitation of the game, and another game's stay
+/// as they were.
+#[tokio::test]
+async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+
+    let pending = |game_id: String| {
+        let state = state.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from game_invitations where game_id = ?1 and status = 'pending'",
+            )
+            .bind(game_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap()
+        }
+    };
+    // An open seat, Bob's seat by name, and a seat by email.
+    let (by_creator, _) =
+        game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let (by_admin, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    let (untouched, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
+    for game in [&by_creator, &by_admin, &untouched] {
+        assert_eq!(pending(game.id.clone()).await, 2, "an open seat and Bob's");
+    }
+
+    let aborted = send_abort(app.clone(), &alice.session_token, &by_creator.id).await;
+    assert_eq!(aborted.status(), StatusCode::OK);
+    let ended = send_admin::<()>(
+        app.clone(),
+        Method::POST,
+        &format!("/admin/games/{}/force-end", by_admin.id),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(ended.status(), StatusCode::OK);
+
+    assert_eq!(
+        pending(by_creator.id.clone()).await,
+        0,
+        "the creator's abort"
+    );
+    assert_eq!(pending(by_admin.id.clone()).await, 0, "the administrator's");
+    assert_eq!(pending(untouched.id.clone()).await, 2, "another game's");
+
+    // Bob's own list says so: a cancelled invitation is not one to answer.
+    let listed: Vec<api::GameInvitationDto> = read_json(
+        send_empty_auth(
+            app,
+            Method::GET,
+            &format!("/players/{}/invitations", bob.player_id),
+            Some(&bob.session_token),
+        )
+        .await,
+    )
+    .await;
+    let status_of = |game: &GameStateDto| {
+        listed
+            .iter()
+            .find(|invitation| invitation.game_id == game.id)
+            .map(|invitation| invitation.status.clone())
+    };
+    assert_eq!(
+        status_of(&by_creator),
+        Some(api::InvitationStatus::Cancelled)
+    );
+    assert_eq!(status_of(&by_admin), Some(api::InvitationStatus::Cancelled));
+    assert_eq!(status_of(&untouched), Some(api::InvitationStatus::Pending));
 }
 
 #[tokio::test]

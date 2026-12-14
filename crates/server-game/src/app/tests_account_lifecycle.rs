@@ -793,6 +793,105 @@ async fn deleting_an_unknown_account_is_not_found() {
     );
 }
 
+/// DEL-2 and DEL-3: a seat its player withdrew and an invitation another
+/// declined each keep their account named by the game, and the start, which
+/// drops both seats, leaves the game's log naming them: neither account can be
+/// deleted until the game is.
+#[tokio::test]
+async fn cannot_delete_a_player_whose_seat_was_withdrawn_or_declined_even_after_the_start_drops_it()
+{
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let dave = register_player(app.clone(), "Dave").await;
+    let named = |name: &str| {
+        human(
+            name,
+            Some(SeatClaim::Named {
+                display_name: name.to_string(),
+            }),
+        )
+    };
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            named("Bob"),
+            named("Carol"),
+            named("Dave"),
+        ],
+    )
+    .await;
+    // Seats 0 to 3 are Alice's, Bob's, Carol's and Dave's.
+    assert_eq!(
+        send_accept(app.clone(), &carol.session_token, &game.id, 2)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_decline(app.clone(), &bob.session_token, &game.id, 1)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_accept(app.clone(), &dave.session_token, &game.id, 3)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_withdraw(app.clone(), &dave.session_token, &game.id, 3)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for gone in [&bob, &dave] {
+        assert_refused(app.clone(), &gone.player_id, &[&game.id]).await;
+    }
+
+    // The start drops both spent seats from the game...
+    let started = send_start(app.clone(), &alice.session_token, &game.id).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    {
+        let held = state.read_game(&game.id).await.expect("the game");
+        assert!(held.seats().iter().all(|seat| {
+            seat.holder() != Some(bob.player_id.as_str())
+                && seat.holder() != Some(dave.player_id.as_str())
+        }));
+    }
+    // ...and the log still names them.
+    for gone in [&bob, &dave] {
+        assert_refused(app.clone(), &gone.player_id, &[&game.id]).await;
+    }
+
+    abort_by_force(app.clone(), &state, &game.id).await;
+    sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
+    assert_deleted(app.clone(), &state, &bob.player_id).await;
+    assert_deleted(app, &state, &dave.player_id).await;
+}
+
+/// Ends a game in play the way an administrator does, so a test can sweep it.
+async fn abort_by_force(app: Router, state: &AppState, game_id: &str) {
+    let response = send_admin::<()>(
+        app,
+        Method::POST,
+        &format!("/admin/games/{game_id}/force-end"),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        state.read_game(game_id).await.expect("the game").status,
+        api::GameStatus::Finished
+    );
+}
+
 /// DEL-3. Declining answers the invitation but does not detach the invitee:
 /// the seat it was for still carries their name, so deleting them would leave
 /// the roster offering a seat to somebody who no longer exists. Found user

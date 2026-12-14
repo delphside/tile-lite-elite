@@ -583,6 +583,402 @@ async fn the_creator_swaps_withdraws_and_starts_and_nobody_else_may() {
     .await;
 }
 
+/// **71-03's table of who may send what**, one row for each sender the table
+/// excludes and each it allows: a refused message answers its status and reason
+/// and changes nothing (the version and the log are as they were), and an
+/// applied one records its sender as the log row's `actor_id`.
+#[tokio::test]
+async fn the_game_service_refuses_every_message_from_a_caller_its_table_does_not_allow() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = || build_router(state.clone());
+    let alice = register_player(app(), "Alice").await;
+    let bob = register_player(app(), "Bob").await;
+    let carol = register_player(app(), "Carol").await;
+    let dave = register_player(app(), "Dave").await;
+    let fay = register_player(app(), "Fay").await;
+    let named = |name: &str| SeatClaim::Named {
+        display_name: name.to_string(),
+    };
+    let game_id = create(
+        &state,
+        &alice.session_token,
+        vec![
+            human("Alice", SeatClaim::Creator),
+            human("Bob", named("Bob")),
+            human("Dave", named("Dave")),
+            human("Fay", named("Fay")),
+            human("Open seat", SeatClaim::Open),
+            human(
+                "Invited player",
+                SeatClaim::Email {
+                    email: "zed@example.com".to_string(),
+                },
+            ),
+        ],
+    )
+    .await;
+    let mut ids = Vec::new();
+    for number in 0..6 {
+        ids.push(seat_id(&state, &game_id, number).await);
+    }
+    let [
+        alice_seat,
+        bob_seat,
+        dave_seat,
+        fay_seat,
+        open_seat,
+        email_seat,
+    ] = ids[..]
+    else {
+        panic!("six seats");
+    };
+    accepted(
+        send(
+            &state,
+            &bob.session_token,
+            &game_id,
+            M::InvitationAccepted { seat: bob_seat },
+        )
+        .await,
+    )
+    .await;
+
+    // Refusals first, each leaving the version and the log as they were.
+    let refusals: Vec<(&str, &PlayerSessionDto, M, u16, Reason)> = vec![
+        (
+            "force-resign, a seat",
+            &bob,
+            M::ForceResign {
+                seat: alice_seat as u8,
+            },
+            403,
+            Reason::NotGameCreator,
+        ),
+        (
+            "abort, a stranger",
+            &carol,
+            M::Abort,
+            403,
+            Reason::NotGameCreator,
+        ),
+        (
+            "add a seat, a player",
+            &bob,
+            M::SeatAdded {
+                seat: NewSeatDto::Open,
+            },
+            403,
+            Reason::NotGameCreator,
+        ),
+        (
+            "swap, a player",
+            &bob,
+            M::SeatsSwapped {
+                a: alice_seat,
+                b: bob_seat,
+            },
+            403,
+            Reason::NotGameCreator,
+        ),
+        (
+            "start, a stranger",
+            &carol,
+            M::Start,
+            403,
+            Reason::NotGameCreator,
+        ),
+        (
+            "keep, a player",
+            &bob,
+            M::KeepRequested,
+            403,
+            Reason::NotGameCreator,
+        ),
+        (
+            "withdraw, a stranger, another's seat",
+            &carol,
+            M::SeatWithdrawn { seat: bob_seat },
+            403,
+            Reason::NotYourSeat,
+        ),
+        (
+            "withdraw, a player, another's seat",
+            &bob,
+            M::SeatWithdrawn { seat: dave_seat },
+            403,
+            Reason::NotYourSeat,
+        ),
+        (
+            "hide, a player still claimed",
+            &bob,
+            M::Hide {
+                seat: Some(bob_seat),
+            },
+            400,
+            Reason::GameNotOver,
+        ),
+        (
+            "hide, another's seat",
+            &carol,
+            M::Hide {
+                seat: Some(bob_seat),
+            },
+            403,
+            Reason::NotYourSeat,
+        ),
+        (
+            "hide, no seat, not the creator",
+            &carol,
+            M::Hide { seat: None },
+            403,
+            Reason::NotGameCreator,
+        ),
+        (
+            "accept, a seat with another addressee",
+            &carol,
+            M::InvitationAccepted { seat: dave_seat },
+            403,
+            Reason::NotYourInvitation,
+        ),
+        (
+            "decline, a seat with another addressee",
+            &carol,
+            M::InvitationDeclined { seat: dave_seat },
+            403,
+            Reason::NotYourInvitation,
+        ),
+        (
+            "accept, an Invited seat with no addressee",
+            &carol,
+            M::InvitationAccepted { seat: email_seat },
+            403,
+            Reason::NotYourInvitation,
+        ),
+        (
+            "decline, an Invited seat with no addressee",
+            &carol,
+            M::InvitationDeclined { seat: email_seat },
+            403,
+            Reason::NotYourInvitation,
+        ),
+        (
+            "decline, an open seat, a stranger",
+            &carol,
+            M::InvitationDeclined { seat: open_seat },
+            403,
+            Reason::NotYourInvitation,
+        ),
+        (
+            "chat, anyone holding no seat",
+            &carol,
+            M::ChatPosted {
+                body: "hi".to_string(),
+            },
+            403,
+            Reason::NotSeated,
+        ),
+    ];
+    for (what, caller, message, status, reason) in refusals {
+        let (version, rows) = (
+            version_of(&state, &game_id).await,
+            log_rows(&state, &game_id).await.len(),
+        );
+        refused(
+            send(&state, &caller.session_token, &game_id, message).await,
+            status,
+            reason,
+        )
+        .await;
+        assert_eq!(version_of(&state, &game_id).await, version, "{what}");
+        assert_eq!(log_rows(&state, &game_id).await.len(), rows, "{what}");
+    }
+
+    // The allowed senders, each recorded as the log row's `actor_id`.
+    let allowed: Vec<(&str, &PlayerSessionDto, M, &str)> = vec![
+        (
+            "the addressee accepts",
+            &dave,
+            M::InvitationAccepted { seat: dave_seat },
+            "invitation_accepted",
+        ),
+        (
+            "the addressee declines",
+            &fay,
+            M::InvitationDeclined { seat: fay_seat },
+            "invitation_declined",
+        ),
+        (
+            "a stranger takes an open seat",
+            &carol,
+            M::InvitationAccepted { seat: open_seat },
+            "invitation_accepted",
+        ),
+        (
+            "the creator withdraws another's seat",
+            &alice,
+            M::SeatWithdrawn { seat: email_seat },
+            "seat_withdrawn",
+        ),
+        (
+            "a player gives up their own seat",
+            &bob,
+            M::SeatWithdrawn { seat: bob_seat },
+            "seat_withdrawn",
+        ),
+        (
+            "a player who withdrew hides the game",
+            &bob,
+            M::Hide {
+                seat: Some(bob_seat),
+            },
+            "seat_hidden",
+        ),
+        (
+            "a player who declined hides it",
+            &fay,
+            M::Hide {
+                seat: Some(fay_seat),
+            },
+            "seat_hidden",
+        ),
+    ];
+    for (what, caller, message, kind) in allowed {
+        accepted(send(&state, &caller.session_token, &game_id, message).await).await;
+        let rows = log_rows(&state, &game_id).await;
+        let last = rows.last().expect("the change is logged");
+        assert_eq!(last.0, kind, "{what}");
+        assert_eq!(last.1.as_deref(), Some(caller.player_id.as_str()), "{what}");
+    }
+
+    // A creator with no seat: a hide is refused until the game is over, and
+    // allowed once it is.
+    let erin = register_player(app(), "Erin").await;
+    let seatless = create(
+        &state,
+        &erin.session_token,
+        vec![human("Bob", named("Bob")), human("Carol", named("Carol"))],
+    )
+    .await;
+    let (version, rows) = (
+        version_of(&state, &seatless).await,
+        log_rows(&state, &seatless).await.len(),
+    );
+    refused(
+        send(
+            &state,
+            &erin.session_token,
+            &seatless,
+            M::Hide { seat: None },
+        )
+        .await,
+        400,
+        Reason::GameNotOver,
+    )
+    .await;
+    assert_eq!(version_of(&state, &seatless).await, version);
+    assert_eq!(log_rows(&state, &seatless).await.len(), rows);
+    accepted(send(&state, &erin.session_token, &seatless, M::Abort).await).await;
+    accepted(
+        send(
+            &state,
+            &erin.session_token,
+            &seatless,
+            M::Hide { seat: None },
+        )
+        .await,
+    )
+    .await;
+    let rows = log_rows(&state, &seatless).await;
+    assert_eq!(rows.last().map(|row| row.0.as_str()), Some("seat_hidden"));
+    assert_eq!(
+        rows.last().and_then(|row| row.1.as_deref()),
+        Some(erin.player_id.as_str())
+    );
+
+    // A player who has resigned from a game still running may hide it; one
+    // still playing may not.
+    let trio = create(
+        &state,
+        &alice.session_token,
+        vec![
+            human("Alice", SeatClaim::Creator),
+            human("Bob", named("Bob")),
+            human("Carol", named("Carol")),
+        ],
+    )
+    .await;
+    let (trio_bob, trio_carol) = (
+        seat_id(&state, &trio, 1).await,
+        seat_id(&state, &trio, 2).await,
+    );
+    accepted(
+        send(
+            &state,
+            &bob.session_token,
+            &trio,
+            M::InvitationAccepted { seat: trio_bob },
+        )
+        .await,
+    )
+    .await;
+    accepted(
+        send(
+            &state,
+            &carol.session_token,
+            &trio,
+            M::InvitationAccepted { seat: trio_carol },
+        )
+        .await,
+    )
+    .await;
+    accepted(send(&state, &alice.session_token, &trio, M::Start).await).await;
+    refused(
+        send(
+            &state,
+            &carol.session_token,
+            &trio,
+            M::Hide {
+                seat: Some(trio_carol),
+            },
+        )
+        .await,
+        400,
+        Reason::GameNotOver,
+    )
+    .await;
+    let bob_number = {
+        let game = state.read_game(&trio).await.unwrap();
+        game.seat(game_wire::SeatId(trio_bob)).unwrap().number
+    };
+    accepted(
+        send(
+            &state,
+            &bob.session_token,
+            &trio,
+            M::Resign { seat: bob_number },
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        state.read_game(&trio).await.unwrap().status,
+        api::GameStatus::Active,
+        "the game is still running"
+    );
+    accepted(
+        send(
+            &state,
+            &bob.session_token,
+            &trio,
+            M::Hide {
+                seat: Some(trio_bob),
+            },
+        )
+        .await,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_second_start_and_a_keep_after_the_start_change_nothing_and_say_so() {
     let state = create_test_state(&test_database_url()).await;

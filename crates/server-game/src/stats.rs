@@ -336,12 +336,15 @@ async fn account_of_subject(
     if subject_kind == "player" {
         return Ok(Some(subject_id.to_string()));
     }
-    sqlx::query_scalar("select id from players where display_name_folded = ?1")
-        .bind(crate::persistence::fold_display_name(
-            &crate::persistence::bot_display_name(subject_id),
-        ))
-        .fetch_optional(pool)
-        .await
+    // Found by its name, and a bot's by its credentials: a person who happens
+    // to bear the name is no engine's account.
+    Ok(crate::persistence::get_player_by_name(
+        pool,
+        &crate::persistence::bot_display_name(subject_id),
+    )
+    .await?
+    .filter(crate::persistence::PlayerRecord::is_bot)
+    .map(|account| account.id))
 }
 
 /// A subject's current rating plus aggregate outcome/bingo counters, never

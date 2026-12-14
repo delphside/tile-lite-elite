@@ -1224,13 +1224,40 @@ impl GameSession {
             self.final_bonus_points = Some(opponents_total);
         }
 
+        // **Every score change is a move record** (71-05b): one for each seat
+        // the adjustment changes, so a seat's score is always the sum of its
+        // records' `score_delta`. They are not turns: the scoreless count is
+        // the session's own counter, and the view marks them `RackAdjustment`.
+        let adjustments: Vec<(u8, i32)> = adjustments
+            .into_iter()
+            .filter(|(_, delta)| *delta != 0)
+            .collect();
+        for (seat, score_delta) in &adjustments {
+            let move_number = self.next_move_number();
+            let display_name = self
+                .seats
+                .iter()
+                .find(|candidate| candidate.number == *seat)
+                .map(|candidate| candidate.display_name.clone())
+                .unwrap_or_default();
+            self.moves.push(MoveRecord {
+                move_number,
+                seat_number: *seat,
+                move_type: "rack_adjustment".to_string(),
+                main_word: None,
+                score_delta: *score_delta,
+                positions: Vec::new(),
+                description: format!("{display_name}'s rack was adjusted by {score_delta}"),
+                elapsed_us: None,
+            });
+        }
+
         self.end_game(GameStatus::Finished, now);
         self.winner_seat = self.compute_winner_seat();
         GameEnd {
             winner: self.winner_seat,
             adjustments: adjustments
                 .into_iter()
-                .filter(|(_, delta)| *delta != 0)
                 .map(|(seat, score_delta)| api::game::RackAdjustmentDto { seat, score_delta })
                 .collect(),
         }

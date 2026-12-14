@@ -262,6 +262,7 @@ fn move_record_for_view(record: &super::MoveRecord) -> Option<MoveRecord> {
         "resign" => MoveKind::Resign,
         "force_resign" => MoveKind::ForceResign,
         "timeout" => MoveKind::Timeout,
+        "rack_adjustment" => MoveKind::RackAdjustment,
         _ => return None,
     };
     Some(MoveRecord {

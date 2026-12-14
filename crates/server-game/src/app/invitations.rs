@@ -139,6 +139,15 @@ pub(crate) async fn cancel_pending_invitation_of_saved_withdrawal(
     }
 }
 
+/// The rows of an aborted game: every invitation still pending is cancelled,
+/// so none is offered to its addressee as one to answer. The abort is saved by
+/// now, so a failure is logged and the change stands.
+pub(crate) async fn cancel_pending_invitations_of_saved_abort(state: &AppState, game_id: &str) {
+    if let Err(error) = persistence::cancel_pending_invitations(&state.db, game_id).await {
+        tracing::error!(game_id, %error, "an invitation's record could not be updated after its change was saved");
+    }
+}
+
 /// The row of a seat its own player gave back: the accepted invitation reads
 /// `rejected`, as a declined seat's does (a deliberate blur between "never said
 /// yes" and "said yes, then withdrew"). Logged and carried on, as

@@ -201,6 +201,114 @@ async fn each_applied_change_appends_one_row_with_its_version_kind_and_sender() 
     assert_eq!(passed["seat"], 0);
 }
 
+/// A pre-start event, a chat included, names its seat by its id, which a swap
+/// and the start never change (71-03, *One version, moved in one place*; 71-04).
+#[tokio::test]
+async fn a_pre_start_event_names_its_seat_by_id_and_still_names_the_right_seat_after_a_swap_and_the_start()
+ {
+    let state = create_test_state(&test_database_url()).await;
+    let id = waiting_game(&state).await;
+    let (alice, bob) = (SeatId(0), SeatId(1));
+
+    submit(
+        &state,
+        &id,
+        from(
+            BOB,
+            GameMessage::ChatPosted {
+                body: "ready".to_string(),
+            },
+        ),
+    )
+    .await
+    .expect("a seated player chats before the start");
+    // A third seat, added and withdrawn: the start will drop it and renumber.
+    submit(
+        &state,
+        &id,
+        Submission::new(
+            GameCommand::sent_by(
+                PlayerId(ALICE.to_string()),
+                GameMessage::SeatAdded {
+                    seat: game_wire::NewSeat::Open,
+                },
+            )
+            .resolving(crate::game_state::Resolved {
+                display_name: "Open seat".to_string(),
+                ..Default::default()
+            }),
+        ),
+    )
+    .await
+    .expect("a seat is added");
+    submit(
+        &state,
+        &id,
+        from(ALICE, GameMessage::SeatWithdrawn { seat: SeatId(2) }),
+    )
+    .await
+    .expect("and withdrawn");
+    submit(
+        &state,
+        &id,
+        from(ALICE, GameMessage::SeatsSwapped { a: alice, b: bob }),
+    )
+    .await
+    .expect("the seats are swapped");
+    let chat = |body: &str| from(BOB, GameMessage::ChatPosted { body: body.into() });
+    submit(&state, &id, chat("after the swap"))
+        .await
+        .expect("a chat after the swap");
+    submit(&state, &id, from(ALICE, GameMessage::Start))
+        .await
+        .expect("the game starts");
+    submit(&state, &id, chat("after the start"))
+        .await
+        .expect("a chat after the start");
+
+    let rows = log(&state, &id).await;
+    assert_eq!(
+        kinds(&rows),
+        [
+            "created",
+            "chat_posted",
+            "seat_added",
+            "seat_withdrawn",
+            "seats_swapped",
+            "chat_posted",
+            "started",
+            "chat_posted"
+        ]
+    );
+    let payload = |index: usize| -> serde_json::Value {
+        serde_json::from_str(&rows[index].payload_json).unwrap()
+    };
+    // The chat names Bob's seat, by its id, and it is still Bob's after the swap
+    // moved him to number 0 and the start renumbered the rest.
+    assert_eq!(payload(1)["seat"], 1);
+    assert_eq!(payload(2)["seat"], 2);
+    assert_eq!(payload(3)["seat"], 2);
+    assert_eq!(
+        (payload(4)["a"].clone(), payload(4)["b"].clone()),
+        (0.into(), 1.into())
+    );
+    assert_eq!(
+        payload(5)["seat"],
+        1,
+        "after the swap, the id and not the number 0"
+    );
+    assert_eq!(payload(7)["seat"], 1, "after the start, the same");
+    let game = state.read_game(&id).await.unwrap();
+    assert_eq!(game.seat(bob).unwrap().holder(), Some(BOB));
+    assert_eq!(game.seat(alice).unwrap().holder(), Some(ALICE));
+    assert_eq!(game.seat(bob).unwrap().number, 0, "the swap put Bob first");
+    assert_eq!(
+        game.seat(SeatId(2)),
+        None,
+        "the start dropped the spent seat"
+    );
+}
+
 #[tokio::test]
 async fn an_administrators_force_end_before_the_start_aborts_and_names_the_administrator() {
     let state = create_test_state(&test_database_url()).await;
