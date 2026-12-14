@@ -918,8 +918,8 @@ pub struct AdminParticipantDto {
     pub seat_number: u8,
     pub kind: SeatKind,
     pub display_name: String,
-    /// The account holding the seat; none for a bot's, an invited seat and a
-    /// spent one.
+    /// The account holding the seat (a bot's account, for an engine seat); none
+    /// for an invited seat and a spent one.
     pub player_id: Option<String>,
     pub score: i32,
     /// Where an unheld human seat's invitation stands; `None` for a seat
