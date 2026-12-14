@@ -15,15 +15,9 @@ denylist, whose words are removed from the dictionaries.
 owns how the mature list is generated, how the denylist is curated and the
 runbooks for changing them.
 
-**Who plays a rude word decides whether it is allowed.** A player who plays a
-rude word is expressing themselves; an engine that does it reads as the game
-insulting the player.
-
-**The owner keeps the denylist narrow.** Widen it towards *rude* and it refuses
-words with ordinary meanings (`BITCH` is a female dog, `ASS` is a donkey), and
-a player blocked from a legitimate high-scoring word blames the game. The
-narrow line is the one the
-[slur removals](#what-rustrict-flags-in-sowpods) drew.
+Who may play a word on each list, and why the denylist is narrow, are rules
+WORD-1 to WORD-3 in
+[4.1.0 *Rude words*](../../../../docs/4.1.0-rules.md#rude-words).
 
 ## Format
 
@@ -38,8 +32,7 @@ narrow line is the one the
 [4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-mature-list)
 gives.
 
-**A word is matched whole, never as a substring.** A substring match of `CUNT`
-and `ASS` removes `SCUNTHORPE` and `ASSASSIN`, silently.
+A word is matched whole, never as a substring (WORD-4);
 `matching_is_whole_word_never_substring`
 (`crates/rules-shared/src/wordlists.rs`) guards it.
 
