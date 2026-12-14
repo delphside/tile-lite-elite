@@ -1,3 +1,7 @@
+// Outside tests no code in server-game may use `unsafe`: it could transmute a
+// game's guard or handle back into the lock under it (app/game_service/handle.rs).
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 pub mod app;
 pub mod email;
 pub mod game_state;

@@ -1,7 +1,3 @@
-// Outside tests no code in `app` may use `unsafe`: it could transmute a game's
-// guard back into the lock under it (game_service/handle.rs).
-#![cfg_attr(not(test), forbid(unsafe_code))]
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,7 +129,7 @@ pub struct AppState {
     /// remove an entry while it holds the game's lock (`retire_game` in the service), the one
     /// place a game's lock is held when the map's is taken. No task holds two
     /// games' locks at once.
-    pub games: Arc<RwLock<HashMap<String, GameHandle>>>,
+    pub(crate) games: Arc<RwLock<HashMap<String, GameHandle>>>,
     /// Each game's `watch` channel (71-06, *How the Event stream uses
     /// watch*), by game ID: made with the game ([`AppState::insert_game`], and
     /// at start-up for the games loaded), closed with a `Removed` value when

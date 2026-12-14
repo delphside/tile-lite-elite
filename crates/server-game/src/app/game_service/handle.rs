@@ -5,11 +5,13 @@
 //! hands out, [`GameGuard`] and [`GameReadGuard`], are newtypes whose only
 //! public face is `Deref` to the game (a `DerefMut` for the writer, which only
 //! the service can be given): neither gives back the tokio guard or the
-//! `Arc<RwLock<..>>` under it, and `app` forbids `unsafe` outside tests, so
-//! no transmute can turn one back. So the compiler refuses any other way into a
-//! game: a route, a sweep, the bot runner or a job holds a handle and passes it
-//! to the service (`submit*`, `read_saved`), and what it gets back is a view of
-//! the game, never its lock. The service's own lock functions (`lock_handle`,
+//! `Arc<RwLock<..>>` under it. Server-game's library and binary forbid
+//! `unsafe` outside tests, so no transmute there can turn one back, and the
+//! map of handles (`AppState::games`) is the crate's own, so no other crate
+//! holds one. So the compiler refuses any other way into a game: a route, a
+//! sweep, the bot runner or a job holds a handle and passes it to the service
+//! (`submit*`, `read_saved`), and what it gets back is a view of the game,
+//! never its lock. The service's own lock functions (`lock_handle`,
 //! `read_handle` and `lock_to_delete`) are private to it, as the handle's
 //! methods are. That is how docs/4.2.4's rule, that a reader never sees an
 //! unsaved change, holds by construction.
