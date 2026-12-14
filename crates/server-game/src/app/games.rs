@@ -375,27 +375,37 @@ pub(crate) async fn create_game(
         move_time_limit_seconds,
     );
 
-    // Saved at version 1 with `Created` as the first row of its log.
-    game_service::create(&state, &game, &creator_player_id).await?;
+    // Saved at version 1 with `Created` as the first row of its log, and held
+    // from that moment: a rename sent while the emails below go out reaches it.
+    // Were the view or an email to fail from here, the game stays held, as it
+    // stays stored: a stored game is never without a handle.
+    let game_id = game.id.clone();
+    let seats = game.seats().to_vec();
+    game_service::create(&state, game, &creator_player_id).await?;
 
     // Every invited seat's invitation goes out with the game (71-04, *Adding
     // an invited seat sends its invitation*): a row under the ID the seat was
     // added with, and an email where there is somebody to tell. The game is
     // saved, so a failure to send is logged and the game is still answered.
-    for seat in game.seats().iter().filter(|seat| seat.is_pending()) {
-        send_invitation_of_saved_seat(&state, &game.id, seat, &creator_player_id).await;
+    for seat in seats.iter().filter(|seat| seat.is_pending()) {
+        send_invitation_of_saved_seat(&state, &game_id, seat, &creator_player_id).await;
     }
 
     tracing::info!(
-        game_id = %game.id,
+        game_id = %game_id,
         creator_player_id = %creator_player_id,
-        seats = game.seats().len(),
+        seats = seats.len(),
         move_time_limit_seconds,
         "game created"
     );
 
+    // The game as it stands now, which is the saved game or a later version of
+    // it if a change (a rename) came in meanwhile.
+    let game = state
+        .read_saved_game(&game_id)
+        .await?
+        .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
     let dto = state_dto_for(&state, &game, &Viewer::Account(PlayerId(creator_player_id))).await?;
-    state.insert_game(game).await;
     Ok(Json(dto))
 }
 

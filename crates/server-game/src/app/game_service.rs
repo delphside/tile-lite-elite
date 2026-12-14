@@ -231,6 +231,12 @@ pub(crate) async fn submit_if_handle(
 /// refuses a deletion for (`persistence::game_ids_mentioning_player`), which
 /// is wider and is not narrowed to this.
 ///
+/// Every stored game is reached because every stored game is held: `create`
+/// puts a new game in the map as soon as it is saved, and only a game being
+/// deleted leaves it. **Eviction of idle games from memory (#408) must change
+/// this**, to read the stored candidates (as DEL-2's query does) and load each
+/// one it evicted, or a rename would miss them.
+///
 /// The rename is already stored, so a game that cannot be saved is logged and
 /// the rest still told; its watchers read the new name with the next change.
 pub(crate) async fn tell_games_of_rename(state: &AppState, player_id: &str) {
@@ -477,15 +483,16 @@ pub(crate) async fn reload(state: &AppState, game: &mut GameGuard) -> Result<(),
     }
 }
 
-/// Saves a new game and logs `Created` as its first row, at version 1. The game
-/// is not yet in the map, which the caller puts it in once it has sent the
-/// seats' invitations; no channel exists to publish to, and nobody is
-/// subscribed to a game that was not there.
+/// Saves a new game, logs `Created` as its first row at version 1, and puts the
+/// game in the map in the same step, before the caller awaits anything else:
+/// every stored game is held, so a pass that visits the held games (a rename's
+/// fan-out) reaches it. Nothing is subscribed to a game that was not there, so
+/// nothing is published. The handle is returned for the caller's own reads.
 pub(crate) async fn create(
     state: &AppState,
-    game: &GameSession,
+    game: GameSession,
     creator_player_id: &str,
-) -> Result<(), ApiProblem> {
+) -> Result<GameHandle, ApiProblem> {
     let row = GameLogRow {
         version: game.version(),
         kind: "created".to_string(),
@@ -495,10 +502,11 @@ pub(crate) async fn create(
         // The insert gives a new game its `last_activity_at`.
         activity: false,
     };
-    save_with_retries(state, game, Some(&row))
+    save_with_retries(state, &game, Some(&row))
         .await
         .map_err(|error| {
             tracing::error!(game_id = %game.id, %error, "a new game could not be saved");
             unavailable()
-        })
+        })?;
+    Ok(state.insert_game(game).await)
 }

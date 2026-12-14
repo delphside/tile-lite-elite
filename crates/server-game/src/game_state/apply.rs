@@ -664,11 +664,8 @@ impl GameSession {
                     if seat != self.current_seat {
                         return Err(ApplyError::NotYourTurn { seat });
                     }
-                    // TIME-3: a seat that *exceeds* the limit, so one at
-                    // exactly the limit is still within it.
-                    if now.saturating_sub(self.turn_started_at)
-                        <= self.move_time_limit_seconds as i64
-                    {
+                    // TIME-3, decided once in `is_turn_overdue_at`.
+                    if !self.is_turn_overdue_at(now) {
                         return Err(ApplyError::NotOverdue);
                     }
                     self.time_out(seat, now)?;
@@ -2239,6 +2236,19 @@ mod tests {
             assert_eq!(game.turn(), count);
         }
         assert_eq!(game.status, GameStatus::Finished);
+
+        // A word that empties the rack with the bag empty goes out and ends the
+        // game, and is a turn taken as well.
+        let mut game = started(2);
+        let out = rack_of(&['A', 'T']);
+        game.seats[0].set_rack(out);
+        game.seats[1].set_rack(rack_of(&['Q']));
+        game.bag.clear();
+        let candidate = opening(&game, &out);
+        let before = game.turn();
+        send(&mut game, GameMessage::Place { seat: 0, candidate }).unwrap();
+        assert_eq!(game.status, GameStatus::Finished);
+        assert_eq!(game.turn(), before + 1, "going out is a turn taken");
     }
 
     /// GAME-2: a seat leaving, by resigning, being force-resigned or timing

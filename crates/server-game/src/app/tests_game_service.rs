@@ -65,11 +65,10 @@ pub(super) async fn waiting_game(state: &AppState) -> String {
         VariantRules::official(),
         3600,
     );
-    game_service::create(state, &game, ALICE)
+    let id = game.id.clone();
+    game_service::create(state, game, ALICE)
         .await
         .expect("a new game is saved");
-    let id = game.id.clone();
-    state.insert_game(game).await;
     id
 }
 
@@ -1110,4 +1109,25 @@ async fn the_service_reloads_the_game_itself_after_a_save_that_fails_for_good() 
     assert!(!game.is_unsaved(), "the flag is cleared by the reload");
     assert_eq!(game.version(), version, "and the game is the stored one");
     assert_eq!(game.current_seat, 0, "without the failed pass");
+}
+
+/// A game a failed save left unsaved is reloaded before the administrator's
+/// deletion reads its status, as every other path does: memory is ahead of the
+/// database, and the stored game is in play.
+#[tokio::test]
+async fn deleting_reads_the_stored_status_of_a_game_left_unsaved() {
+    let state = create_test_state(&test_database_url()).await;
+    let id = started_game(&state).await;
+    {
+        let mut game = state.lock_game(&id).await.expect("the game is held");
+        game.status = api::GameStatus::Finished;
+        game.set_unsaved(true);
+    }
+
+    let deletion = delete_game_unless(&state, &id, true)
+        .await
+        .expect("the deletion is answered");
+
+    assert_eq!(deletion, Deletion::InPlay);
+    assert!(state.read_game(&id).await.is_some(), "the game is kept");
 }

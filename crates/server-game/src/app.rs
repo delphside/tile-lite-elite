@@ -371,14 +371,13 @@ impl AppState {
         self.read_saved_game(game_id).await.ok().flatten()
     }
 
-    /// Puts a new game in the map.
-    pub(crate) async fn insert_game(&self, game: GameSession) {
+    /// Puts a new game in the map, and returns its handle.
+    pub(crate) async fn insert_game(&self, game: GameSession) -> GameHandle {
         let id = game.id.clone();
         events::open_feed(&self.feeds, &id);
-        self.games
-            .write()
-            .await
-            .insert(id, Arc::new(RwLock::new(game)));
+        let handle = Arc::new(RwLock::new(game));
+        self.games.write().await.insert(id, handle.clone());
+        handle
     }
 
     /// Tells every open WebSocket the server is stopping: each closes with
@@ -460,6 +459,19 @@ pub(crate) async fn delete_game_unless(
         Some(handle) => Some(handle.write_owned().await),
         None => None,
     };
+    // A game a failed save left unsaved is reloaded before its status is read,
+    // as `run` does: the status in memory is ahead of the database.
+    if let Some(game) = guard.as_mut()
+        && !game.deleted
+        && game.is_unsaved()
+    {
+        match game_service::reload(state, game).await {
+            // No stored row: nothing to read the status of, and the deletion
+            // below answers "no such game".
+            Ok(()) | Err(sqlx::Error::RowNotFound) => {}
+            Err(error) => return Err(error),
+        }
+    }
     if refuse_in_play
         && guard
             .as_ref()

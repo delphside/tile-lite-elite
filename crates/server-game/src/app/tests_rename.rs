@@ -172,7 +172,16 @@ async fn game_with(app: &Router, cast: &Cast, role: Role, state: State) -> Optio
                 }
             }
         }
-        State::Aborted => ok(send_abort(app.clone(), creator, &id).await).await,
+        State::Aborted => {
+            // A chat author's withdrawn seat stays in a game aborted while it
+            // waits, which would name Zed as a seat as well as in the chat: the
+            // game is started first, which drops the seat, so only the chat
+            // entry names him.
+            if role == Role::ChatAuthor {
+                ok(send_start(app.clone(), creator, &id).await).await;
+            }
+            ok(send_abort(app.clone(), creator, &id).await).await
+        }
     }
     Some(id)
 }
@@ -239,7 +248,7 @@ async fn a_rename_reaches_every_game_that_names_the_player_in_every_state() {
     // Every role in every state it can be in: a seat or the creator in all
     // four; a pending, declined or withdrawn seat before the start and in an
     // aborted game, which freezes its seats; a chat alone once the start has
-    // dropped the seat.
+    // dropped the seat, in an aborted game too (see `game_with`).
     assert_eq!(reached.len(), 4 + 4 + 2 + 2 + 2 + 3);
 
     // Games that must not be touched: Alice and Bob alone, and the one in which
@@ -430,5 +439,50 @@ async fn a_client_watching_the_game_is_told_the_new_name() {
             .find(|player| player.id.0 == cast.zed.player_id)
             .map(|player| player.display_name.as_str()),
         Some("Zed Renamed")
+    );
+}
+
+/// Every stored game is held: a game is in the server's map from the moment it
+/// is saved, before the invitation emails and the creator's view, so a rename
+/// sent in that window reaches it. (Were the handle put in after them, the
+/// fan-out, which visits the held games, would miss it.)
+#[tokio::test]
+async fn a_game_is_held_from_the_moment_it_is_saved_so_a_rename_reaches_it() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let cast = cast(&app).await;
+    let seats = [&cast.alice, &cast.zed]
+        .iter()
+        .map(|who| {
+            Seat::claimed(
+                Some(PlayerId(who.player_id.clone())),
+                "Player".to_string(),
+                api::SeatKind::Human,
+                None,
+            )
+        })
+        .collect();
+    let game = GameSession::new(
+        Uuid::new_v4().to_string(),
+        seats,
+        Some(cast.alice.player_id.clone()),
+        7,
+        rules_shared::VariantRules::official(),
+        3600,
+    );
+    let id = game.id.clone();
+
+    // Nothing else has been awaited: the emails and the view come after this.
+    game_service::create(&state, game, &cast.alice.player_id)
+        .await
+        .expect("a new game is saved");
+    assert!(state.game_handle(&id).await.is_some(), "the game is held");
+
+    game_service::tell_games_of_rename(&state, &cast.zed.player_id).await;
+
+    assert_eq!(version_of(&state, &id).await, 2);
+    assert_eq!(
+        kinds(&log(&state, &id).await),
+        ["created", "user_details_updated"]
     );
 }
