@@ -58,7 +58,8 @@
   lists them all.
 - Rehearsal is closed: `scripts/deliver/rehearsal-access.sh` grants access by
   QR code.
-- The next structural release takes the major slot: `1.0.0`
+- The release carrying #71's core, WP A and WP B, takes the major slot:
+  `1.0.0`
   ([4.3.7 §4.2](docs/4.3.7-how-testing-and-release-work.md#42-decide-whether-the-app-version-moves)).
 - The scripted production checks are Claude's to run, as reads:
   [4.3.3 §1.7](docs/4.3.3-testing-ci-and-release.md#17-verify-what-is-live)
