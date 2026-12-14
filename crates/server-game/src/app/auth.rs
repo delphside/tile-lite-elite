@@ -373,6 +373,12 @@ pub(crate) async fn update_player_details(
         ));
     }
 
+    // The name before the change: a rename to the same name tells no game.
+    let renamed_from = persistence::get_player_by_id(&state.db, &player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?
+        .map(|player| player.display_name);
+
     // Same race as registration — #380 R5.
     persistence::update_player_details(&state.db, &player_id, display_name, email)
         .await
@@ -392,6 +398,11 @@ pub(crate) async fn update_player_details(
         })?;
 
     tracing::info!(player_id, "player details updated");
+
+    // Every game that names the player tells its watchers the new name.
+    if display_name.is_some() && renamed_from.as_deref() != Some(player.display_name.as_str()) {
+        game_service::tell_games_of_rename(&state, &player_id).await;
+    }
 
     let email = player.email().unwrap_or_default().to_string();
     Ok(Json(api::PlayerDto {

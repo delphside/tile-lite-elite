@@ -148,7 +148,8 @@ enum GamesAction {
         older_than_days: Option<i64>,
     },
     /// Delete a game and all its moves, chat, participants, invitations and
-    /// rating history.
+    /// rating history. Refused for a game in play (ADM-2): force-end it first,
+    /// or wait for it to end or time out.
     Delete { game_id: String },
     /// Mark a stuck or abandoned game Finished without going through
     /// per-seat resignation. Doesn't touch scores. Refused for a game that
@@ -1070,5 +1071,21 @@ mod tests {
         assert_eq!(exit_for(429, &problem(Reason::TooManyRequests)), 75);
         assert_eq!(exit_for(503, &problem(Reason::ServiceBusy)), 75);
         assert_eq!(exit_for(500, &problem(Reason::Internal)), 70);
+    }
+
+    /// ADM-2: the refusal of a game in play is a business answer, exit 1, and
+    /// the operator reads the server's sentence, which says what to do.
+    #[test]
+    fn deleting_a_game_in_play_is_refused_in_words_the_operator_can_act_on() {
+        let failure = Failure::from_problem(
+            400,
+            api::ApiError {
+                reason: Some(Reason::GameInPlay),
+                detail: "The game is in play: force-end it before deleting it".to_string(),
+                ..api::ApiError::default()
+            },
+        );
+        assert_eq!(failure.exit, 1);
+        assert!(failure.detail.contains("force-end it before deleting it"));
     }
 }

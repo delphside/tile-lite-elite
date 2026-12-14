@@ -197,7 +197,9 @@ pub(super) struct LegacyParticipant {
 pub(super) struct LegacyGame<'a> {
     pub game_id: &'a str,
     pub status: GameStatus,
-    /// `turn_number`: 1 or more once the game has started, and never put back.
+    /// `turn_number` as the old code wrote it: 1 or more once the game had
+    /// started, its start having made it 1. The code today leaves it at 0 until
+    /// the first turn, but it writes no snapshot of this shape.
     pub turn: i64,
     pub moves: &'a [MoveRecord],
     /// The game's `game_invitations` rows, which say what the old snapshot
@@ -507,6 +509,12 @@ mod tests {
         object.remove("schema_version");
         object.remove("seats");
         object.insert("participants".to_string(), participants);
+        // The old code's start made `turn_number` 1, which is how the loader
+        // reads a game as started; the code today leaves a started game's
+        // `turn` at 0 until the first turn is taken.
+        if game.started_at.is_some() {
+            object.insert("turn_number".to_string(), json!(game.turn() + 1));
+        }
         value.to_string()
     }
 

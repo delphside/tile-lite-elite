@@ -394,11 +394,22 @@ pub(crate) async fn admin_delete_game(
     State(state): State<AppState>,
     Path(game_id): Path<String>,
 ) -> Result<StatusCode, ApiProblem> {
-    let deleted = delete_game(&state, &game_id)
+    // ADM-2: a game in play is not deleted; the administrator ends it first
+    // (`force-end`), then deletes it.
+    match delete_game_unless(&state, &game_id, true)
         .await
-        .map_err(ApiProblem::from_sqlx)?;
-    if !deleted {
-        return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
+        .map_err(ApiProblem::from_sqlx)?
+    {
+        Deletion::Deleted => {}
+        Deletion::NoSuchGame => {
+            return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
+        }
+        Deletion::InPlay => {
+            return Err(ApiProblem::new(
+                Reason::GameInPlay,
+                "The game is in play: force-end it before deleting it",
+            ));
+        }
     }
     tracing::warn!(game_id, "admin: game deleted");
     Ok(StatusCode::NO_CONTENT)
@@ -423,7 +434,8 @@ pub(crate) async fn admin_force_end_game(
     // The operator reads the whole roster: the admin shape, not a viewer's.
     let game = accepted.snapshot.ok_or_else(ApiProblem::internal)?;
     // A game not started was aborted, as a creator's abort does: its pending
-    // invitations are cancelled (GAME-11).
+    // invitations are cancelled (GAME-1; 71-functional, *Aborting also cancels
+    // every invitation still pending*).
     if game.status == api::GameStatus::Aborted {
         super::invitations::cancel_pending_invitations_of_saved_abort(&state, &game_id).await;
     }

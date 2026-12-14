@@ -98,7 +98,12 @@ pub struct Seat {
     /// This seat's player has hidden the game from their own list. A flag on
     /// the seat, not the game: nobody else's view changes.
     pub hidden_by_player: bool,
-    /// The `turn` a "your time is running low" email was last sent for.
+    /// The `turn` a "your time is running low" email was last sent for on this
+    /// seat. A seat is on turn at one value of `turn` only: its turn ends with
+    /// its own move, which moves `turn`, or its departure, after which it is
+    /// never on turn. So equality with the game's `turn` means *a reminder was
+    /// sent for this seat's current turn*, though a departure may hand the turn
+    /// to another seat without moving `turn`.
     pub reminder_sent_turn: Option<i64>,
     /// Transitional (see the module comment).
     pub kind: SeatKind,

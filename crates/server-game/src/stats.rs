@@ -10,9 +10,10 @@ use sqlx::{Pool, Row, Sqlite, Transaction};
 use crate::game_state::GameSession;
 
 /// The move type of the very last move recorded, if any — for a `Finished`
-/// game this is always whichever action actually finished it: `"place"`/
+/// game this is whichever action actually finished it: `"place"`/
 /// `"pass"`/`"exchange"` for someone going out or hitting the scoreless-
-/// turn limit, `"resign"`/`"force_resign"`/`"timeout"` if the very last
+/// turn limit, **or `"rack_adjustment"`**, where that finish changed scores
+/// (each change is a record of its own, after the move), `"resign"`/`"force_resign"`/`"timeout"` if the very last
 /// active seat exited (the game only continues past an individual exit
 /// while 2+ active seats remain — see `GameSession::handle_seat_exit`), or
 /// `"admin_force_end"` for the admin cleanup tool. `None` only for a game

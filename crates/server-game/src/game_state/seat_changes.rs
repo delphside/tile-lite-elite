@@ -876,7 +876,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(applied.event, Some(GameEvent::Started));
-        assert_eq!((game.version(), game.turn()), (version + 1, turn + 1));
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
         let order: Vec<_> = game.seats().iter().map(|s| (s.id, s.number)).collect();
         assert_eq!(order, vec![(SeatId(0), 0), (SeatId(2), 1), (SeatId(3), 2)]);
         assert!(game.seat(SeatId(1)).is_none(), "the spent seat is gone");

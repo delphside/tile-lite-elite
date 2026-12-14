@@ -370,7 +370,7 @@ pub async fn save_game_logged(
     .await?;
 
     // RET-3's activity, and nothing else: a chat, a hide or a reminder saves
-    // the game and leaves this alone (a rename reaches no game yet). A new
+    // the game and leaves this alone, as does a rename. A new
     // game's row has it from the insert above, as `created_at`.
     if log.is_some_and(|row| row.activity) {
         sqlx::query("update games set last_activity_at = ?2 where id = ?1")

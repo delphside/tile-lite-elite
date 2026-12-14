@@ -9,25 +9,22 @@
 
 use super::tests::{
     create_test_state, create_two_human_game, loopback_peer, read_json, register_player,
-    send_admin, send_empty_auth, send_json_auth, test_database_url,
+    send_admin, send_empty_auth, send_json_auth, start_capturing_log_on_this_thread,
+    test_database_url,
 };
 use super::tests_game_service::{
     ALICE, BOB, from, log, started_game, subscribed, version_of, waiting_game,
 };
+use super::tests_messages::{
+    alices_open_game, claim, create, human, invitation_of, log_rows, rack_of, seat, seat_id, send,
+};
 use super::tests_send::*;
 use super::*;
-use api::game::GameEventDto;
+use api::game::{GameEventDto, GameMessageDto as M, NewSeatDto, SeatStateDto};
+use api::{CreateGameRequest, CreateSeatRequest, SeatClaim};
 use axum::http::Method;
 use game_wire::GameUpdate;
-use rules_shared::{Letter, MoveGenerator, Rack, RulesEngine, Tile};
-
-fn rack_of(letters: &[char]) -> Rack {
-    let mut rack = Rack::default();
-    for letter in letters {
-        rack.add_letter(Letter::from(*letter));
-    }
-    rack
-}
+use rules_shared::{Letter, MoveGenerator, RulesEngine, Tile};
 
 /// Seat `seat` holds exactly these tiles, and the bag these.
 async fn deal(state: &AppState, game_id: &str, seat: usize, letters: &[char], bag: usize) {
@@ -377,13 +374,6 @@ async fn a_force_end_and_a_sweeps_deletion_reach_the_subscribers_as_a_request_do
 
 // ---- creating a game, and the seats of one --------------------------------------
 
-use super::tests::start_capturing_log_on_this_thread;
-use super::tests_messages::{
-    alices_open_game, claim, create, human, invitation_of, log_rows, seat, seat_id, send,
-};
-use api::game::{GameMessageDto as M, NewSeatDto, SeatStateDto};
-use api::{CreateGameRequest, CreateSeatRequest, SeatClaim};
-
 async fn create_request(state: &AppState, token: &str, seats: Vec<CreateSeatRequest>) -> Answer {
     send_json_auth(
         build_router(state.clone()),
@@ -513,7 +503,7 @@ async fn a_seat_naming_an_account_that_does_not_exist_is_refused_and_leaves_noth
     // were.
     let game_id = alices_open_game(&state, token).await;
     let (version, rows, seats) = (
-        super::tests_messages::version_of(&state, &game_id).await,
+        version_of(&state, &game_id).await,
         log_rows(&state, &game_id).await.len(),
         state.read_game(&game_id).await.unwrap().seats().len(),
     );
@@ -537,10 +527,7 @@ async fn a_seat_naming_an_account_that_does_not_exist_is_refused_and_leaves_noth
         Reason::PlayerNotFound,
     )
     .await;
-    assert_eq!(
-        super::tests_messages::version_of(&state, &game_id).await,
-        version
-    );
+    assert_eq!(version_of(&state, &game_id).await, version);
     assert_eq!(log_rows(&state, &game_id).await.len(), rows);
     assert_eq!(
         state.read_game(&game_id).await.unwrap().seats().len(),
@@ -853,7 +840,7 @@ async fn a_start_and_a_keep_on_a_game_active_or_finished_answer_the_game_and_cha
             assert_eq!(published(&mut told).await.len(), 1, "the resignation");
         }
         let (version, rows, activity) = (
-            super::tests_messages::version_of(&state, id).await,
+            version_of(&state, id).await,
             log_rows(&state, id).await.len(),
             last_activity(&state, id).await,
         );
@@ -865,7 +852,7 @@ async fn a_start_and_a_keep_on_a_game_active_or_finished_answer_the_game_and_cha
             );
             assert_eq!(answer.game.version, version, "{stage}");
         }
-        assert_eq!(super::tests_messages::version_of(&state, id).await, version);
+        assert_eq!(version_of(&state, id).await, version);
         assert_eq!(log_rows(&state, id).await.len(), rows, "{stage}: no row");
         assert_eq!(last_activity(&state, id).await, activity, "{stage}");
         assert!(
@@ -993,7 +980,7 @@ async fn two_players_taking_one_seat_or_one_link_at_once_exactly_one_gets_it() {
     // An open seat, taken by Bob and Cat at the same moment.
     let game_id = alices_open_game(&state, &alice.session_token).await;
     let open = seat_id(&state, &game_id, 1).await;
-    let before = super::tests_messages::version_of(&state, &game_id).await;
+    let before = version_of(&state, &game_id).await;
     let rows = log_rows(&state, &game_id).await.len();
     let (one, two) = tokio::join!(
         tokio::spawn({
@@ -1063,7 +1050,7 @@ async fn two_players_taking_one_seat_or_one_link_at_once_exactly_one_gets_it() {
         let link = invitation_of(&state, &game_id, seat).await;
         (game_id, seat, link)
     };
-    let before = super::tests_messages::version_of(&state, &linked).await;
+    let before = version_of(&state, &linked).await;
     let (one, two) = tokio::join!(
         tokio::spawn({
             let (state, token, link) = (state.clone(), bob.session_token.clone(), link.clone());
@@ -1692,11 +1679,192 @@ async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
     assert_eq!(actor(&by_admin).await.as_deref(), Some("administrator"));
 }
 
-/// Box 65, ADM-2, the half that is built: `admin_delete_game` deletes a game not
-/// started and a game over. (Refusing a game in play is not built: 4.1.0 says so
-/// and the sweep record, box 65, lists it.)
+/// Box 66, the rest of its words: across a whole game, a seatless creator's
+/// start, force-resign and chat, a rename, and an administrator's force-end both
+/// before the start (an abort) and after it (a finish), no event names an
+/// account but a chat's author (`ChatPosted`) and the renamed player
+/// (`UserDetailsUpdated`), `ForceResigned` names no creator, and neither an
+/// event nor a state names the administrator; the log's `actor_id` says who
+/// acted. (A state names the creator, the seats' players, the invitations'
+/// addressees and the chat's authors as facts about the game, not as the actor.)
 #[tokio::test]
-async fn the_admin_deletes_a_game_not_started_and_a_game_over() {
+async fn only_a_chats_author_and_a_renamed_player_are_named_by_an_event_and_nobody_names_the_administrator()
+ {
+    let state = create_test_state(&test_database_url()).await;
+    let app = || build_router(state.clone());
+    let cat = register_player(app(), "Cat").await;
+    let alice = register_player(app(), "Alice").await;
+    let bob = register_player(app(), "Bob").await;
+    let dan = register_player(app(), "Dan").await;
+    let (c, a, b) = (&cat.session_token, &alice.session_token, &bob.session_token);
+
+    // A game its creator holds no seat in, played to its end by a resignation.
+    let played = create(
+        &state,
+        c,
+        vec![
+            human("Alice", named("Alice")),
+            human("Bob", named("Bob")),
+            human("Dan", named("Dan")),
+        ],
+    )
+    .await;
+    accepted(send_accept(app(), a, &played, 0).await).await;
+    accepted(send_accept(app(), b, &played, 1).await).await;
+    accepted(send_accept(app(), &dan.session_token, &played, 2).await).await;
+    accepted(send_start(app(), c, &played).await).await;
+    accepted(send_force_resign(app(), c, &played, 2).await).await;
+    accepted(send_chat(app(), c, &played, "carry on").await).await;
+    let renamed = send_json_auth(
+        app(),
+        Method::POST,
+        "/auth/update-details",
+        Some(a),
+        &api::UpdatePlayerDetailsRequest {
+            display_name: Some("Alice Two".to_string()),
+            email: None,
+        },
+    )
+    .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+    accepted(send_pass(app(), a, &played, 0).await).await;
+    accepted(send_resign(app(), b, &played, 1).await).await;
+    assert_eq!(
+        state.read_game(&played).await.unwrap().status,
+        api::GameStatus::Finished
+    );
+
+    // An abort by the creator, one by the administrator, and a force-end by the
+    // administrator of a game in play.
+    let by_creator = alices_open_game(&state, a).await;
+    accepted(send_abort(app(), a, &by_creator).await).await;
+    let admin_end = |game: String| {
+        let router = app();
+        async move {
+            let response = send_admin::<()>(
+                router,
+                Method::POST,
+                &format!("/admin/games/{game}/force-end"),
+                loopback_peer(),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    };
+    let by_admin_before_the_start = alices_open_game(&state, a).await;
+    admin_end(by_admin_before_the_start.clone()).await;
+    let (by_admin_in_play, players) = started_game_of(&state, &["P1", "P2"]).await;
+    admin_end(by_admin_in_play.clone()).await;
+
+    let mut accounts: Vec<&str> = [&cat, &alice, &bob, &dan]
+        .iter()
+        .map(|account| account.player_id.as_str())
+        .collect();
+    accounts.extend(players.iter().map(|player| player.player_id.as_str()));
+
+    let mut states = Vec::new();
+    for (game, token) in [
+        (&played, c),
+        (&by_creator, a),
+        (&by_admin_before_the_start, a),
+        (&by_admin_in_play, &players[0].session_token),
+    ] {
+        let rows = log_rows(&state, game).await;
+        for (kind, _, payload) in &rows {
+            assert!(
+                !payload.contains("administrator"),
+                "{kind}: an event names the administrator: {payload}"
+            );
+            if kind == "chat_posted" || kind == "user_details_updated" {
+                continue;
+            }
+            for account in &accounts {
+                assert!(
+                    !payload.contains(account),
+                    "{kind}: an event names an account: {payload}"
+                );
+            }
+        }
+        let shown = json_of(&read_game_old(app(), token, game).await);
+        assert!(
+            !shown.contains("administrator"),
+            "a state names the administrator"
+        );
+        states.push((game, rows));
+    }
+
+    let rows = &states[0].1;
+    let one = |kind: &str| rows.iter().find(|row| row.0 == kind).expect(kind);
+    assert_eq!(one("started").2, r#"{"kind":"started"}"#);
+    assert_eq!(
+        one("force_resigned").2,
+        r#"{"kind":"force_resigned","seat":2}"#,
+        "it names the seat, and not the creator whose hand it was"
+    );
+    assert!(
+        one("chat_posted").2.contains(&cat.player_id),
+        "a chat names its author"
+    );
+    assert_eq!(
+        one("user_details_updated").2,
+        format!(
+            r#"{{"kind":"user_details_updated","player":"{}"}}"#,
+            alice.player_id
+        ),
+        "a rename names its player"
+    );
+
+    // The log says who acted.
+    let actor = |rows: &Vec<(String, Option<String>, String)>, kind: &str| {
+        rows.iter()
+            .find(|row| row.0 == kind)
+            .unwrap_or_else(|| panic!("{kind}"))
+            .1
+            .clone()
+    };
+    for (kind, who) in [
+        ("started", &cat),
+        ("force_resigned", &cat),
+        ("chat_posted", &cat),
+        ("user_details_updated", &alice),
+        ("passed", &alice),
+        ("resigned", &bob),
+    ] {
+        assert_eq!(
+            actor(rows, kind).as_deref(),
+            Some(who.player_id.as_str()),
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        actor(&states[1].1, "aborted").as_deref(),
+        Some(alice.player_id.as_str())
+    );
+    assert_eq!(
+        actor(&states[2].1, "aborted").as_deref(),
+        Some("administrator")
+    );
+    assert_eq!(
+        actor(&states[3].1, "finished").as_deref(),
+        Some("administrator")
+    );
+    assert!(
+        actor(&states[3].1, "finished").is_some()
+            && states[3]
+                .1
+                .iter()
+                .any(|row| row.0 == "finished"
+                    && row.2.starts_with(r#"{"kind":"finished","winner":"#)),
+        "the force-end's event is a finish that names no one"
+    );
+}
+
+/// Box 65, ADM-2: `admin_delete_game` deletes a game not started and a game
+/// over, and refuses a game in play with `GAME_IN_PLAY` (400), leaving the game
+/// and every row of it as they were; once the administrator ends it, it deletes.
+#[tokio::test]
+async fn the_admin_deletes_a_game_not_started_and_a_game_over_and_refuses_one_in_play() {
     let state = create_test_state(&test_database_url()).await;
     let app = || build_router(state.clone());
     let alice = register_player(app(), "Alice").await;
@@ -1706,19 +1874,94 @@ async fn the_admin_deletes_a_game_not_started_and_a_game_over() {
     accepted(send_abort(app(), a, &aborted).await).await;
     let (finished, players) = started_game_of(&state, &["X1", "X2"]).await;
     accepted(send_resign(app(), &players[1].session_token, &finished, 1).await).await;
+    let (in_play, players) = started_game_of(&state, &["Y1", "Y2"]).await;
+    accepted(send_chat(app(), &players[1].session_token, &in_play, "hello").await).await;
+    accepted(send_pass(app(), &players[0].session_token, &in_play, 0).await).await;
+
+    let delete = |game: String| {
+        let router = app();
+        async move {
+            send_admin::<()>(
+                router,
+                Method::DELETE,
+                &format!("/admin/games/{game}"),
+                loopback_peer(),
+                None,
+            )
+            .await
+        }
+    };
+    // Every row the game has, and what memory holds of it.
+    let picture = |game: String| {
+        let state = state.clone();
+        async move {
+            let mut rows = Vec::new();
+            for table in [
+                "games",
+                "game_participants",
+                "game_moves",
+                "game_messages",
+                "game_invitations",
+                "game_events",
+            ] {
+                let key = if table == "games" { "id" } else { "game_id" };
+                let rows_of = sqlx::query(&format!("select * from {table} where {key} = ?1"))
+                    .bind(&game)
+                    .fetch_all(&state.db)
+                    .await
+                    .unwrap();
+                rows.push((table, rows_of.len()));
+            }
+            let stored: String =
+                sqlx::query_scalar("select snapshot_json from games where id = ?1")
+                    .bind(&game)
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap();
+            let held = state
+                .read_game(&game)
+                .await
+                .map(|g| (g.version(), g.status));
+            (rows, stored, held)
+        }
+    };
+
+    let before = picture(in_play.clone()).await;
+    assert!(
+        before.0.iter().all(|(_, count)| *count > 0),
+        "the game has rows in every table: {:?}",
+        before.0
+    );
+    let refusal = delete(in_play.clone()).await;
+    refused(refusal, 400, Reason::GameInPlay).await;
+    assert_eq!(
+        picture(in_play.clone()).await,
+        before,
+        "a refused deletion changes nothing"
+    );
+    assert!(state.read_game(&in_play).await.is_some());
 
     for game in [&waiting, &aborted, &finished] {
-        let response = send_admin::<()>(
-            app(),
-            Method::DELETE,
-            &format!("/admin/games/{game}"),
-            loopback_peer(),
-            None,
-        )
-        .await;
+        let response = delete(game.clone()).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT, "{game}");
         assert!(state.read_game(game).await.is_none());
     }
+    assert_eq!(games_in_the_database(&state).await, vec![in_play.clone()]);
+
+    // The administrator ends it, and then it is not in play.
+    let ended = send_admin::<()>(
+        app(),
+        Method::POST,
+        &format!("/admin/games/{in_play}/force-end"),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(ended.status(), StatusCode::OK);
+    assert_eq!(
+        delete(in_play.clone()).await.status(),
+        StatusCode::NO_CONTENT
+    );
     assert!(games_in_the_database(&state).await.is_empty());
 }
 

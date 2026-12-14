@@ -5248,6 +5248,17 @@ async fn admin_can_list_and_delete_games() {
         .expect("created game should be listed");
     assert!(listed_game.created_at > 0);
 
+    // The game is in play, which the administrator ends before deleting it
+    // (ADM-2).
+    let ended = send_admin::<()>(
+        app.clone(),
+        Method::POST,
+        &format!("/admin/games/{}/force-end", created.game.id),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(ended.status(), StatusCode::OK);
     let delete_response = send_admin::<()>(
         app.clone(),
         Method::DELETE,
@@ -5288,6 +5299,8 @@ async fn deleting_a_game_deletes_its_children_and_only_its_own_and_unlinks_its_r
     let claimed = send_accept(app.clone(), &bob.session_token, &doomed.id, 2).await;
     assert_eq!(claimed.status(), StatusCode::OK);
     let withdrawn = send_withdraw(app.clone(), &alice.session_token, &doomed.id, 1).await;
+    assert_eq!(withdrawn.status(), StatusCode::OK);
+    let withdrawn = send_withdraw(app.clone(), &alice.session_token, &doomed.id, 3).await;
     assert_eq!(withdrawn.status(), StatusCode::OK);
     let started = send_start(app.clone(), &alice.session_token, &doomed.id).await;
     assert_eq!(started.status(), StatusCode::OK);
@@ -5335,6 +5348,17 @@ async fn deleting_a_game_deletes_its_children_and_only_its_own_and_unlinks_its_r
         "game_messages",
         "game_events",
     ];
+    // The game is in play, which the administrator ends before deleting it
+    // (ADM-2).
+    let ended = send_admin::<()>(
+        app.clone(),
+        Method::POST,
+        &format!("/admin/games/{}/force-end", doomed.id),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(ended.status(), StatusCode::OK);
     let mut before = Vec::new();
     for table in tables {
         let doomed_rows = count(table, doomed.id.clone()).await;
@@ -5661,6 +5685,16 @@ async fn admin_deleting_a_game_keeps_its_rating_history() {
         .expect("history insert should succeed");
     }
 
+    // In play, so ended first (ADM-2).
+    let ended = send_admin::<()>(
+        app.clone(),
+        Method::POST,
+        &format!("/admin/games/{}/force-end", doomed.id),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(ended.status(), StatusCode::OK);
     let deleted = send_admin::<()>(
         app,
         Method::DELETE,
@@ -7300,8 +7334,9 @@ async fn creator_can_abort_a_waiting_game() {
 
 /// 71-functional's *Aborting also cancels every invitation still pending*: the
 /// creator's abort, and an administrator's force-end of a game not started
-/// (GAME-11), leave no pending invitation of the game, and another game's stay
-/// as they were.
+/// (GAME-11), leave no pending invitation of the game (an open seat's, a named
+/// player's and an email's), and another game's stay as they were. An answer to
+/// one of them afterwards is refused and leaves it as it was.
 #[tokio::test]
 async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
     let state = create_test_state(&test_database_url()).await;
@@ -7322,12 +7357,16 @@ async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
         }
     };
     // An open seat, Bob's seat by name, and a seat by email.
-    let (by_creator, _) =
+    let (by_creator, bobs_seat) =
         game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
     let (by_admin, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
     let (untouched, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
     for game in [&by_creator, &by_admin, &untouched] {
-        assert_eq!(pending(game.id.clone()).await, 2, "an open seat and Bob's");
+        assert_eq!(
+            pending(game.id.clone()).await,
+            3,
+            "an open seat, Bob's and an email's"
+        );
     }
 
     let aborted = send_abort(app.clone(), &alice.session_token, &by_creator.id).await;
@@ -7348,7 +7387,35 @@ async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
         "the creator's abort"
     );
     assert_eq!(pending(by_admin.id.clone()).await, 0, "the administrator's");
-    assert_eq!(pending(untouched.id.clone()).await, 2, "another game's");
+    assert_eq!(pending(untouched.id.clone()).await, 3, "another game's");
+    let cancelled_emails = sqlx::query_scalar::<_, i64>(
+        "select count(*) from game_invitations
+         where game_id = ?1 and status = 'cancelled' and invited_email is not null",
+    )
+    .bind(&by_creator.id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        cancelled_emails, 1,
+        "the email seat's invitation is cancelled"
+    );
+
+    // An answer to a cancelled invitation is refused, and it keeps its status.
+    for answered in [
+        send_accept(app.clone(), &bob.session_token, &by_creator.id, bobs_seat).await,
+        send_decline(app.clone(), &bob.session_token, &by_creator.id, bobs_seat).await,
+    ] {
+        assert_eq!(answered.status(), StatusCode::BAD_REQUEST);
+    }
+    let statuses = sqlx::query_scalar::<_, String>(
+        "select distinct status from game_invitations where game_id = ?1",
+    )
+    .bind(&by_creator.id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(statuses, vec!["cancelled".to_string()], "none was answered");
 
     // Bob's own list says so: a cancelled invitation is not one to answer.
     let listed: Vec<api::GameInvitationDto> = read_json(
@@ -8132,7 +8199,8 @@ async fn adding_a_seat_keeps_the_engine_id_on_an_engine_seat() {
 
 // --- Invitations through `apply` (#268) -----------------------------
 
-/// Alice with an open seat (1) and a seat for Bob (2), and Bob's invitation.
+/// Alice with an open seat (1), a seat for Bob (2) and a seat by email (3), and
+/// Bob's invitation.
 async fn game_with_an_open_seat_and_a_seat_for_bob(
     app: Router,
     alice: &PlayerSessionDto,
@@ -8158,6 +8226,12 @@ async fn game_with_an_open_seat_and_a_seat_for_bob(
                         "Bob",
                         SeatClaim::Named {
                             display_name: "Bob".to_string(),
+                        },
+                    ),
+                    seat(
+                        "Guest",
+                        SeatClaim::Email {
+                            email: "guest@example.test".to_string(),
                         },
                     ),
                 ],
@@ -8309,9 +8383,9 @@ async fn accepting_records_the_answer_on_the_invitations_row() {
         .unwrap();
     let open = rows
         .iter()
-        .find(|row| row.invited_player_id.is_none())
+        .find(|row| row.invited_player_id.is_none() && row.invited_email.is_none())
         .unwrap();
-    assert_eq!(rows.len(), 2, "one row for each invited seat");
+    assert_eq!(rows.len(), 3, "one row for each invited seat");
     assert!(rows.iter().all(|row| row.status == "pending"));
 
     let taken = send_accept(app.clone(), &carol.session_token, &created.id, 1).await;

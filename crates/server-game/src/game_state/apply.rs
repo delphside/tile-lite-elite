@@ -78,8 +78,6 @@ pub struct Resolved {
 }
 
 /// What only the server issues, in `server-game` so no client can build one.
-/// The rename message (`UpdateUserDetails`) is not built: a rename reaches no
-/// game yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemMessage {
     /// A followed link or a verified address names the account an invitation
@@ -98,6 +96,12 @@ pub enum SystemMessage {
     AdminForceEnd,
     /// A move-time reminder went out for the seat, so it is not sent twice.
     ReminderSent { seat: u8 },
+    /// The account was renamed (71-03, *Which changes move which counter*): the
+    /// game keeps no name, so nothing in it changes, but every client watching
+    /// it is told, and the version moves by one. The Game service sends it only
+    /// to a game that still names the account
+    /// ([`GameSession::mentioned_players`]), which `apply` has no way to check.
+    UpdateUserDetails { player: PlayerId },
 }
 
 /// What a change was, structured, for the log and for the client
@@ -171,6 +175,11 @@ pub enum GameEvent {
     KeepRequested,
     /// A deleted account was taken off the game's seats or its creator.
     PlayerReleased,
+    /// A player in the game was renamed. The name is not in the event: a view
+    /// resolves it from the players it is built with.
+    UserDetailsUpdated {
+        player: PlayerId,
+    },
 }
 
 impl GameEvent {
@@ -218,6 +227,7 @@ impl GameEvent {
             Self::InvitationDeclined { .. } => "invitation_declined",
             Self::KeepRequested => "keep_requested",
             Self::PlayerReleased => "player_released",
+            Self::UserDetailsUpdated { .. } => "user_details_updated",
         }
     }
 
@@ -275,6 +285,9 @@ impl GameEvent {
             Self::InvitationAccepted { seat } => Dto::InvitationAccepted { seat: seat.0 },
             Self::InvitationDeclined { seat } => Dto::InvitationDeclined { seat: seat.0 },
             Self::KeepRequested => Dto::KeepRequested,
+            Self::UserDetailsUpdated { player } => Dto::UserDetailsUpdated {
+                player: player.0.clone(),
+            },
             Self::PlayerReleased => return None,
         })
     }
@@ -638,6 +651,12 @@ impl GameSession {
                     }
                     GameEvent::PlayerReleased
                 }
+                // Nothing in the game changes: it names the account by its ID.
+                // The version moves, and the event tells each client to read
+                // the name again.
+                SystemMessage::UpdateUserDetails { player } => {
+                    GameEvent::UserDetailsUpdated { player }
+                }
                 SystemMessage::TimeOut { seat } => {
                     if self.status != GameStatus::Active {
                         return Err(ApplyError::GameNotActive);
@@ -697,11 +716,10 @@ impl GameSession {
 mod tests {
     //! The one handler's rules (71-03): every accepted command moves the
     //! version by one and no refused one moves it; `turn` moves only for a
-    //! word, a pass, an exchange, or the turn a resignation or time-out
-    //! hands on; a refusal changes nothing at all.
+    //! word, a pass or an exchange; a refusal changes nothing at all.
 
     use super::*;
-    use crate::game_state::Seat;
+    use crate::game_state::{Seat, SeatState};
     use api::SeatKind;
     use game_wire::SeatId;
     use rules_shared::MoveGenerator as _;
@@ -790,14 +808,14 @@ mod tests {
     // ---- start, and the counters ------------------------------------------
 
     #[test]
-    fn start_deals_the_racks_and_moves_the_version_and_the_turn_to_one() {
+    fn start_deals_the_racks_and_moves_the_version_and_leaves_the_turn_at_zero() {
         let mut game = waiting(2);
         let version = game.version();
         let applied = send(&mut game, GameMessage::Start).unwrap();
         assert_eq!(applied.event, Some(GameEvent::Started));
         assert_eq!(applied.version, version + 1);
         assert_eq!(game.version(), version + 1);
-        assert_eq!(game.turn(), 1);
+        assert_eq!(game.turn(), 0, "the start takes no turn");
         assert_eq!(game.status, GameStatus::Active);
         assert_eq!(applied.finished, None);
         assert!(game.seats().iter().all(|p| p.rack().count() > 0));
@@ -974,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sixth_scoreless_turn_ends_the_game_and_the_turn_stays_where_it_was() {
+    fn the_sixth_scoreless_turn_ends_the_game_and_is_a_turn_taken() {
         let mut game = started(2);
         for n in 0..5 {
             let seat = n % 2;
@@ -989,7 +1007,7 @@ mod tests {
             Some(GameEvent::Passed { ended: Some(_), .. })
         ));
         assert_eq!(game.status, GameStatus::Finished);
-        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+        assert_eq!((game.version(), game.turn()), (version + 1, turn + 1));
     }
 
     #[test]
@@ -1080,11 +1098,11 @@ mod tests {
     }
 
     #[test]
-    fn a_resignation_by_the_seat_on_turn_hands_the_turn_on() {
+    fn a_resignation_by_the_seat_on_turn_hands_the_turn_on_and_takes_none() {
         let mut game = started(3);
         let turn = game.turn();
         send(&mut game, GameMessage::Resign { seat: 0 }).unwrap();
-        assert_eq!((game.turn(), game.current_seat), (turn + 1, 1));
+        assert_eq!((game.turn(), game.current_seat), (turn, 1));
     }
 
     #[test]
@@ -1204,7 +1222,7 @@ mod tests {
     // ---- the server's own messages -----------------------------------------
 
     #[test]
-    fn a_time_out_retires_the_seat_on_turn_and_hands_the_turn_on() {
+    fn a_time_out_retires_the_seat_on_turn_and_hands_the_turn_on_taking_none() {
         let mut game = started(3);
         game.turn_started_at = NOW - 3601;
         let (version, turn) = (game.version(), game.turn());
@@ -1212,7 +1230,8 @@ mod tests {
             .apply(GameCommand::System(SystemMessage::TimeOut { seat: 0 }), NOW)
             .unwrap();
         assert_eq!(applied.event, Some(GameEvent::TimedOut { seat: 0 }));
-        assert_eq!((game.version(), game.turn()), (version + 1, turn + 1));
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+        assert_eq!(game.current_seat, 1);
         assert!(game.seats()[0].has_left());
     }
 
@@ -1270,6 +1289,94 @@ mod tests {
             again.unwrap_err(),
             ApplyError::ReminderAlreadySent { seat: 0 }
         );
+    }
+
+    /// `reminder_sent_turn` still says *a reminder was sent for this seat's
+    /// current turn* when a resignation hands the turn on without moving `turn`:
+    /// each seat has its own mark, and one seat is on turn at one value of
+    /// `turn` only.
+    #[test]
+    fn a_reminder_is_still_once_for_each_seats_turn_when_a_resignation_hands_the_turn_on() {
+        let mut game = started(3);
+        let remind = |game: &mut GameSession, seat: u8| {
+            game.apply(
+                GameCommand::System(SystemMessage::ReminderSent { seat }),
+                NOW,
+            )
+        };
+        remind(&mut game, 0).unwrap();
+        send_as(&mut game, "alice", GameMessage::Resign { seat: 0 });
+        assert_eq!((game.turn(), game.current_seat), (0, 1), "turn handed on");
+        // The seat now on turn has had no reminder for its turn, though `turn`
+        // is the value the first seat's mark holds.
+        assert_eq!(game.seats()[1].reminder_sent_turn, None);
+        remind(&mut game, 1).unwrap();
+        assert_eq!(
+            remind(&mut game, 1).unwrap_err(),
+            ApplyError::ReminderAlreadySent { seat: 1 }
+        );
+        // It passes, and the next seat has its own.
+        send_as(&mut game, "bob", GameMessage::Pass { seat: 1 });
+        assert_eq!((game.turn(), game.current_seat), (1, 2));
+        remind(&mut game, 2).unwrap();
+    }
+
+    /// 71-03: a rename changes nothing in the game but its version, which moves
+    /// by one, in every state; the event names the player and not the name.
+    #[test]
+    fn a_rename_changes_nothing_in_the_game_but_its_version() {
+        let renamed = || {
+            GameCommand::System(SystemMessage::UpdateUserDetails {
+                player: PlayerId("bob".into()),
+            })
+        };
+        for (name, mut game) in [
+            ("waiting", waiting(2)),
+            ("active", started(2)),
+            ("finished", finished()),
+            ("aborted", {
+                let mut game = waiting(2);
+                send(&mut game, GameMessage::Abort).unwrap();
+                game
+            }),
+        ] {
+            let before = picture(&game);
+            let applied = game.apply(renamed(), NOW).unwrap();
+            let after = picture(&game);
+            assert_eq!(after.0, before.0 + 1, "{name}: the version moves by one");
+            let rest = |p: &(i64, i64, GameStatus, u8, Vec<Rack>, usize, usize, usize)| {
+                (p.1, p.2, p.3, p.4.clone(), p.5, p.6, p.7)
+            };
+            assert_eq!(rest(&after), rest(&before), "{name}: nothing else changes");
+            let event = applied.event.expect("a rename is a change");
+            assert_eq!(event.kind(), "user_details_updated");
+            assert_eq!(
+                event.to_dto(&game),
+                Some(GameEventDto::UserDetailsUpdated {
+                    player: "bob".into()
+                })
+            );
+            assert_eq!(applied.finished, None, "{name}");
+        }
+    }
+
+    /// TIME-3: the pre-check the one-game expiry makes agrees with `apply`: a
+    /// turn is overdue only once it *exceeds* the limit, so the check sends no
+    /// `TimeOut` that `apply` would refuse.
+    #[test]
+    fn a_turn_is_overdue_only_when_it_exceeds_the_limit() {
+        let mut game = started(2);
+        game.turn_started_at = NOW - 3600;
+        assert!(!game.is_turn_overdue_at(NOW), "at exactly the limit");
+        game.turn_started_at = NOW - 3601;
+        assert!(game.is_turn_overdue_at(NOW));
+        assert!(
+            game.apply(GameCommand::System(SystemMessage::TimeOut { seat: 0 }), NOW)
+                .is_ok()
+        );
+        let mut waiting = waiting(2);
+        waiting.turn_started_at = NOW - 9999;
+        assert!(!waiting.is_turn_overdue_at(NOW), "only a game in play");
     }
 
     // ---- every score change is a move record ----------------------------------
@@ -1646,6 +1753,14 @@ mod tests {
                 1,
             ),
             (
+                "System UpdateUserDetails",
+                started(2),
+                GameCommand::System(SystemMessage::UpdateUserDetails {
+                    player: PlayerId("bob".into()),
+                }),
+                1,
+            ),
+            (
                 "System TimeOut",
                 overdue,
                 GameCommand::System(SystemMessage::TimeOut { seat: 0 }),
@@ -1717,6 +1832,7 @@ mod tests {
                     SystemMessage::TimeOut { .. } => "System TimeOut",
                     SystemMessage::AdminForceEnd => "System AdminForceEnd",
                     SystemMessage::ReminderSent { .. } => "System ReminderSent",
+                    SystemMessage::UpdateUserDetails { .. } => "System UpdateUserDetails",
                 },
             }
         }
@@ -1734,8 +1850,8 @@ mod tests {
                 assert_eq!(applied.event, None, "{name}: nothing is logged");
             }
         }
-        // 15 messages a player sends, 5 the server issues, and every one a row.
-        assert_eq!(arms_seen.len(), 15 + 5, "{arms_seen:?}");
+        // 15 messages a player sends, 6 the server issues, and every one a row.
+        assert_eq!(arms_seen.len(), 15 + 6, "{arms_seen:?}");
     }
 
     /// The other half of the table: a refused message of each arm changes
@@ -1892,11 +2008,11 @@ mod tests {
         }
     }
 
-    /// 71-03's *Which changes move which counter*: `turn` moves for a word, a
-    /// pass and an exchange that leave the game going, and for no other change
-    /// of a game that has not come on turn by another seat's leaving. The
-    /// departure of the seat on turn, and the start, which deals the first turn,
-    /// are asked of the design authority (the sweep record, box 39).
+    /// 71-03's *Which changes move which counter*, row by row: `turn` counts the
+    /// turns taken, a word, a pass or an exchange, and no other change moves
+    /// it: not the start, which leaves it at 0, and not a resignation,
+    /// force-resign or timeout, even one that hands the turn on (undo and redo,
+    /// the table's other row, are not built). Who is on turn is `current_seat`.
     #[test]
     fn turn_moves_on_a_place_a_pass_and_an_exchange_and_on_no_other_change() {
         let rack = rack_of(&['A', 'T']);
@@ -1909,8 +2025,42 @@ mod tests {
         let hidden = finished();
         let hidden_seat = hidden.seats()[1].id;
 
+        let mut overdue = started(3);
+        overdue.turn_started_at = NOW - 3601;
+
         // (the change, its game, the command, the move of `turn`)
         let rows: Vec<(&str, GameSession, GameCommand, i64)> = vec![
+            ("the start", waiting(2), by("alice", GameMessage::Start), 0),
+            (
+                "a resignation by the seat on turn, which hands the turn on",
+                started(3),
+                by("alice", GameMessage::Resign { seat: 0 }),
+                0,
+            ),
+            (
+                "a force-resign of the seat on turn, which hands the turn on",
+                {
+                    let mut game = started(3);
+                    game.current_seat = 1;
+                    game
+                },
+                by("alice", GameMessage::ForceResign { seat: 1 }),
+                0,
+            ),
+            (
+                "a timeout of the seat on turn, which hands the turn on",
+                overdue,
+                GameCommand::System(SystemMessage::TimeOut { seat: 0 }),
+                0,
+            ),
+            (
+                "a rename",
+                started(2),
+                GameCommand::System(SystemMessage::UpdateUserDetails {
+                    player: PlayerId("bob".into()),
+                }),
+                0,
+            ),
             (
                 "a word placed",
                 played,
@@ -2050,12 +2200,52 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{name}: {error:?}"));
             assert_eq!(game.turn(), before + moves, "{name}");
         }
+
+        // The start leaves the counter at 0 and a departure leaves it where it
+        // was, while the seat on turn is its own state and does move.
+        assert_eq!(started(2).turn(), 0);
+        for (name, leave) in [
+            (
+                "a resignation",
+                by("alice", GameMessage::Resign { seat: 0 }),
+            ),
+            (
+                "a force-resign",
+                by("alice", GameMessage::ForceResign { seat: 1 }),
+            ),
+        ] {
+            let mut game = started(3);
+            game.current_seat = if name == "a resignation" { 0 } else { 1 };
+            game.apply(leave, NOW).unwrap();
+            assert_eq!(game.turn(), 0, "{name}");
+            assert_eq!(
+                game.current_seat,
+                if name == "a resignation" { 1 } else { 2 },
+                "{name} hands the turn to the next seat that plays"
+            );
+        }
+    }
+
+    /// A turn that ends the game is a turn taken: a word that goes out and the
+    /// sixth scoreless turn move `turn` like any other.
+    #[test]
+    fn a_turn_that_ends_the_game_is_a_turn_taken() {
+        let mut game = started(2);
+        for count in 1..=6i64 {
+            let seat = game.current_seat;
+            let sender = ["alice", "bob"][seat as usize];
+            game.apply(by(sender, GameMessage::Pass { seat }), NOW)
+                .unwrap();
+            assert_eq!(game.turn(), count);
+        }
+        assert_eq!(game.status, GameStatus::Finished);
     }
 
     /// GAME-2: a seat leaving, by resigning, being force-resigned or timing
     /// out, finishes the game as `Played` when one seat is left `Playing` and
-    /// lets it go on while two are; going out and the scoreless limit finish it
-    /// as `Played` too.
+    /// lets it go on while two are. (Going out is `going_out_carries_one_adjustment_…`'s,
+    /// and the scoreless limit's `Played` finish is
+    /// `the_sixth_scoreless_turn_ends_the_game_and_is_a_turn_taken`'s.)
     #[test]
     fn a_departure_finishes_the_game_as_played_only_when_one_seat_is_left_playing() {
         type Leave = (&'static str, fn(&mut GameSession, u8) -> Applied);
@@ -2152,7 +2342,17 @@ mod tests {
             game.turn_started_at = NOW - elapsed;
             let before = picture(&game);
             match (time_out(&mut game), times_out) {
-                (Ok(_), true) => assert!(game.seats()[0].has_left(), "{elapsed}"),
+                (Ok(_), true) => assert!(
+                    matches!(
+                        game.seats()[0].state,
+                        SeatState::Departed {
+                            how: game_wire::Departure::TimedOut,
+                            ..
+                        }
+                    ),
+                    "{elapsed}: recorded as a timeout, got {:?}",
+                    game.seats()[0].state
+                ),
                 (Err(error), false) => {
                     assert_eq!(error, ApplyError::NotOverdue, "{elapsed} s of 3600");
                     assert_eq!(picture(&game), before, "{elapsed} s of 3600");
@@ -2162,33 +2362,59 @@ mod tests {
         }
 
         // Each way out returns the whole rack, and the seat then holds none.
-        let departures: [(&str, GameCommand, u8); 3] = [
+        use game_wire::Departure;
+        let departures: [(&str, GameCommand, u8, Departure); 3] = [
             (
                 "a resignation",
                 by("carol", GameMessage::Resign { seat: 2 }),
                 2,
+                Departure::Resigned,
             ),
             (
                 "a force-resign",
                 by("alice", GameMessage::ForceResign { seat: 2 }),
                 2,
+                Departure::ForceResigned,
             ),
             (
                 "a timeout",
                 GameCommand::System(SystemMessage::TimeOut { seat: 0 }),
                 0,
+                Departure::TimedOut,
             ),
         ];
-        for (name, command, seat) in departures {
+        for (name, command, seat, departure) in departures {
             let mut game = started(3);
             game.turn_started_at = NOW - 3601;
-            let held = game.seats()[seat as usize].rack().count() as usize;
+            // A blank among the departing rack goes back to the bag as a blank.
+            let mut rack = rack_of(&['A', 'T']);
+            rack.blanks = 1;
+            game.seats[seat as usize].set_rack(rack);
+            let held = rack.count() as usize;
             assert!(held > 0, "{name}: the seat was dealt tiles");
-            let bag = game.bag().len();
+            let (bag, blanks) = (game.bag().len(), blanks_in(game.bag()));
             game.apply(command, NOW).unwrap();
             assert_eq!(game.seats()[seat as usize].rack().count(), 0, "{name}");
             assert_eq!(game.bag().len(), bag + held, "{name}");
+            assert!(
+                blanks_in(game.bag()) > blanks,
+                "{name}: the blank goes back to the bag"
+            );
+            assert!(
+                matches!(
+                    game.seats()[seat as usize].state,
+                    SeatState::Departed { how, .. } if how == departure
+                ),
+                "{name}: recorded as {departure:?}, got {:?}",
+                game.seats()[seat as usize].state
+            );
         }
+    }
+
+    fn blanks_in(bag: &[Tile]) -> usize {
+        bag.iter()
+            .filter(|tile| matches!(tile, Tile::Blank { .. }))
+            .count()
     }
 
     /// GAME-1: an abort from `Waiting` freezes the `Invited` and `Claimed`

@@ -178,6 +178,24 @@ impl Client {
         &self.display_name
     }
 
+    /// Changes this account's display name (`POST /auth/update-details`), and
+    /// every game that names the account tells its watchers.
+    pub async fn rename(&mut self, display_name: &str) -> Result<(), SubmitError> {
+        let _: api::PlayerDto = self
+            .link
+            .session()
+            .post(
+                "/auth/update-details",
+                &api::UpdatePlayerDetailsRequest {
+                    display_name: Some(display_name.to_string()),
+                    email: None,
+                },
+            )
+            .await?;
+        self.display_name = display_name.to_string();
+        Ok(())
+    }
+
     pub fn player_id(&self) -> &str {
         self.link.session().player_id()
     }

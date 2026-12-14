@@ -477,7 +477,8 @@ impl GameSession {
         self.removed_by_creator
     }
 
-    /// The turn counter: turns taken since the start.
+    /// The turn counter: the turns taken since the start (a placement, a pass or
+    /// an exchange), 0 until the first. A departure or the start is none.
     pub fn turn(&self) -> i64 {
         self.turn
     }
@@ -544,7 +545,6 @@ impl GameSession {
             }
         }
         self.status = GameStatus::Active;
-        self.turn = 1;
     }
 
     #[cfg(test)]
@@ -588,8 +588,8 @@ impl GameSession {
             seat.state = SeatState::Playing { rack, score: 0 };
         }
 
+        // The start deals the first turn and takes none: `turn` stays at 0.
         self.status = GameStatus::Active;
-        self.turn = 1;
         self.current_seat = 0;
         self.turn_started_at = now;
         self.started_at = Some(now);
@@ -678,6 +678,18 @@ impl GameSession {
         let started = self.turn_started_at;
         let elapsed = now_unix_seconds().saturating_sub(started).max(0) as u64;
         Some(self.move_time_limit_seconds.saturating_sub(elapsed))
+    }
+
+    /// Whether the seat on turn has *exceeded* its time limit now (TIME-3): at
+    /// exactly the limit it has not, as `apply` of a `TimeOut` decides too.
+    pub fn is_turn_overdue(&self) -> bool {
+        self.is_turn_overdue_at(now_unix_seconds())
+    }
+
+    /// [`GameSession::is_turn_overdue`] at a given clock.
+    pub(crate) fn is_turn_overdue_at(&self, now: i64) -> bool {
+        self.status == GameStatus::Active
+            && now.saturating_sub(self.turn_started_at) > self.move_time_limit_seconds as i64
     }
 
     /// Every seat as the admin tools show it (`GET /admin/games`, and the
@@ -851,6 +863,7 @@ impl GameSession {
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns = 0;
+        self.turn += 1;
         let ended = if went_out {
             Some(self.finish_game(Some(seat_number), now))
         } else {
@@ -888,6 +901,7 @@ impl GameSession {
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns += 1;
+        self.turn += 1;
         let ended = self.end_scoreless_turn(now);
         Ok(GameEvent::Passed {
             seat: seat_number,
@@ -950,6 +964,7 @@ impl GameSession {
             elapsed_us: Some(move_elapsed_us),
         });
         self.consecutive_scoreless_turns += 1;
+        self.turn += 1;
         let ended = self.end_scoreless_turn(now);
         Ok(GameEvent::Exchanged {
             seat: seat_number,
@@ -1315,6 +1330,10 @@ impl GameSession {
 
     /// Moves play to the next active seat, or ends the game where at most one
     /// is left. Returns the end it caused, if any.
+    ///
+    /// It never moves `turn`: that counts the turns taken (a placement, a pass
+    /// or an exchange, counted where it is made), and a departure that hands
+    /// the turn on is none. The seat on turn is `current_seat`, its own state.
     fn advance_turn(&mut self, now: i64) -> Option<GameEnd> {
         if self.status == GameStatus::Finished {
             return None;
@@ -1329,7 +1348,6 @@ impl GameSession {
             next_seat = (next_seat + 1) % seat_count;
         }
         self.current_seat = next_seat as u8;
-        self.turn += 1;
         self.turn_started_at = now;
         None
     }

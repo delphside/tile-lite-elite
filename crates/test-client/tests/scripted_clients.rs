@@ -251,3 +251,49 @@ async fn an_event_for_one_game_reaches_no_socket_of_another_game() {
         .await
         .expect("nothing of game one on game two's socket");
 }
+
+/// A rename reaches every game the player is in, and a second client watching
+/// one is told within one update, naming the new name (71-test-wp-a, box 33).
+#[tokio::test]
+async fn a_second_client_sees_a_players_new_name_within_one_update() {
+    let server = TestServer::start().await;
+    let (mut alice, mut bob) = (server.client("alice").await, server.client("bob").await);
+    let created = alice
+        .create_game(&NewGame::new().own("A").named(bob.display_name()).seed(3))
+        .await
+        .expect("the game is created");
+    let id = created.game_id.clone();
+    alice.watch(&id).await.unwrap();
+    bob.watch(&id).await.unwrap();
+    let before = opening(&mut alice).await;
+    opening(&mut bob).await;
+    let alices_id = alice.player_id().to_string();
+    let old_name = alice.display_name().to_string();
+    assert!(
+        before
+            .players
+            .iter()
+            .any(|p| p.id.0 == alices_id && p.display_name == old_name)
+    );
+
+    let new_name = format!("{old_name}-renamed");
+    alice.rename(&new_name).await.expect("the rename is made");
+
+    let version = created.version + 1;
+    let view = sees(&mut bob, version, |event| {
+        matches!(event, GameEventDto::UserDetailsUpdated { player } if *player == alices_id)
+    })
+    .await;
+    assert_eq!(
+        view.players
+            .iter()
+            .find(|p| p.id.0 == alices_id)
+            .map(|p| p.display_name.as_str()),
+        Some(new_name.as_str()),
+        "the watcher sees the new name"
+    );
+    sees(&mut alice, version, |event| {
+        event.category() == ChangeCategory::Game
+    })
+    .await;
+}

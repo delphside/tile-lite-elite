@@ -11,7 +11,7 @@ use super::tests::{
     create_test_state, create_two_human_game, read_json, register_player, send_empty_auth,
     send_json_auth, test_database_url,
 };
-use super::tests_game_service::{broken, fail_next_saves};
+use super::tests_game_service::{broken, fail_next_saves, version_of};
 use super::tests_send::*;
 use super::*;
 use api::game::{
@@ -97,14 +97,6 @@ pub(super) async fn seat_id(state: &AppState, game_id: &str, number: u8) -> u32 
         .0
 }
 
-pub(super) async fn version_of(state: &AppState, game_id: &str) -> i64 {
-    state
-        .read_game(game_id)
-        .await
-        .expect("the game exists")
-        .version()
-}
-
 /// The invitation row a seat was sent under: its ID is the link's.
 pub(super) async fn invitation_of(state: &AppState, game_id: &str, seat: u32) -> String {
     persistence::get_invitations_for_game(&state.db, game_id)
@@ -126,7 +118,7 @@ pub(super) async fn claim(state: &AppState, token: Option<&str>, invitation: &st
     .await
 }
 
-pub(super) async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
+async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::GET,
@@ -136,7 +128,7 @@ pub(super) async fn preview(state: &AppState, token: Option<&str>, invitation: &
     .await
 }
 
-pub(super) async fn open_seats(state: &AppState, token: Option<&str>) -> Answer {
+async fn open_seats(state: &AppState, token: Option<&str>) -> Answer {
     send_empty_auth(
         build_router(state.clone()),
         Method::GET,
@@ -164,7 +156,7 @@ pub(super) async fn log_rows(
 
 /// Alice and Bob in a game under way, with racks the test knows: seat 0 holds
 /// A and T, seat 1 a Q, and the bag has tiles to spare.
-pub(super) async fn game_under_way(state: &AppState) -> (String, String, String) {
+async fn game_under_way(state: &AppState) -> (String, String, String) {
     let game = create_two_human_game(build_router(state.clone())).await;
     {
         let mut held = state.lock_game(&game.game.id).await.expect("the game");

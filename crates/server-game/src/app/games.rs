@@ -168,7 +168,7 @@ pub(crate) fn refuse_a_bot_by_name(
         return Err(ApiProblem::new(
             Reason::BotNotInvitable,
             format!(
-                "'{display_name}' is a bot's account, which cannot answer an invitation: seat the bot as a bot"
+                "'{display_name}' is a bot's account, which cannot answer an invitation: add a bot seat instead, where the bot is run here"
             ),
         ));
     }

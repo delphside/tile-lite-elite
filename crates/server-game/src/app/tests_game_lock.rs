@@ -223,7 +223,8 @@ async fn a_seat_swap_after_the_game_is_deleted_saves_nothing() {
 async fn the_deleter_takes_the_games_lock_and_sets_deleted_before_it_removes_the_game() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
-    let started = create_two_human_game(app.clone()).await;
+    // Not in play: the administrator's delete refuses a game that is (ADM-2).
+    let started = super::tests::create_two_human_game_waiting(app.clone()).await;
     let game_id = started.game.id.clone();
     let handle = state.game_handle(&game_id).await.expect("in the map");
 

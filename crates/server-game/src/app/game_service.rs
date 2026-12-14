@@ -218,6 +218,38 @@ pub(crate) async fn submit_if_handle(
     }
 }
 
+/// Tells every game that names the account that its player was renamed (71-03,
+/// *Which changes move which counter*; 71-09's rename argument): one
+/// `UpdateUserDetails` to each game, in every state, through the Game service,
+/// which saves, logs and publishes it as any change.
+///
+/// Whether a game still names the account is read under the game's own lock,
+/// in `prepare`, because `apply` of the message has nothing to check and would
+/// move the version of any game it reached. The set is
+/// [`GameSession::mentioned_players`]: a seat's player, an invited seat's
+/// addressee, the creator and a chat entry's author. It is not the set DEL-2
+/// refuses a deletion for (`persistence::game_ids_mentioning_player`), which
+/// is wider and is not narrowed to this.
+///
+/// The rename is already stored, so a game that cannot be saved is logged and
+/// the rest still told; its watchers read the new name with the next change.
+pub(crate) async fn tell_games_of_rename(state: &AppState, player_id: &str) {
+    let player = PlayerId(player_id.to_string());
+    for handle in state.game_handles().await {
+        let result = submit_if_handle(state, handle, |game| {
+            Ok(game.mentioned_players().contains(&player).then(|| {
+                Submission::new(GameCommand::System(SystemMessage::UpdateUserDetails {
+                    player: player.clone(),
+                }))
+            }))
+        })
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(player_id, ?error, "a game was not told of a rename");
+        }
+    }
+}
+
 async fn run(
     state: &AppState,
     handle: GameHandle,
@@ -306,12 +338,14 @@ fn log_lifecycle(game: &GameSession, applied: &Applied, was_over: bool) {
 }
 
 /// Who made the change, for the log's `actor_id`: the account that sent the
-/// message, the administrator for an administrator's, nobody for the server's
-/// own.
+/// message, the administrator for an administrator's, the renamed player for a
+/// rename, nobody for the server's own.
 fn actor_of(command: &GameCommand) -> Option<String> {
     match command {
         GameCommand::Player { sender, .. } => Some(sender.0.clone()),
         GameCommand::System(SystemMessage::AdminForceEnd) => Some(ADMINISTRATOR.to_string()),
+        // The renamed player made the change, though no message of theirs did.
+        GameCommand::System(SystemMessage::UpdateUserDetails { player }) => Some(player.0.clone()),
         GameCommand::System(_) => None,
     }
 }

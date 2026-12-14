@@ -90,6 +90,8 @@ mod tests_metrics;
 #[cfg(test)]
 mod tests_rating_editions;
 #[cfg(test)]
+mod tests_rename;
+#[cfg(test)]
 mod tests_routes;
 #[cfg(test)]
 mod tests_send;
@@ -432,10 +434,39 @@ pub(crate) async fn retire_game(state: &AppState, game: &mut GameGuard) {
 /// database has no such game, which leaves the map as it was and sends
 /// nothing. A failed delete leaves the game live.
 pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool, sqlx::Error> {
+    Ok(delete_game_unless(state, game_id, false).await? == Deletion::Deleted)
+}
+
+/// What deleting a game came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Deletion {
+    Deleted,
+    /// The database has no such game.
+    NoSuchGame,
+    /// The game is `Active` and the caller refuses to delete one in play
+    /// (ADM-2): nothing was changed.
+    InPlay,
+}
+
+/// [`delete_game`], which refuses a game in play where `refuse_in_play`: the
+/// status is read under the game's write lock, so a game cannot start between
+/// the check and the deletion.
+pub(crate) async fn delete_game_unless(
+    state: &AppState,
+    game_id: &str,
+    refuse_in_play: bool,
+) -> Result<Deletion, sqlx::Error> {
     let mut guard = match state.game_handle(game_id).await {
         Some(handle) => Some(handle.write_owned().await),
         None => None,
     };
+    if refuse_in_play
+        && guard
+            .as_ref()
+            .is_some_and(|game| !game.deleted && game.status == api::GameStatus::Active)
+    {
+        return Ok(Deletion::InPlay);
+    }
     let deleted = persistence::delete_game(&state.db, game_id).await?;
     if deleted && let Some(guard) = guard.as_mut() {
         retire_game(state, guard).await;
@@ -443,7 +474,11 @@ pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool,
     if deleted {
         events::close_feed(&state.feeds, game_id);
     }
-    Ok(deleted)
+    Ok(if deleted {
+        Deletion::Deleted
+    } else {
+        Deletion::NoSuchGame
+    })
 }
 
 pub fn build_router(state: AppState) -> Router {

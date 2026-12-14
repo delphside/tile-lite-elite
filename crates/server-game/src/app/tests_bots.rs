@@ -414,11 +414,16 @@ async fn no_bot_is_made_at_start_up_for_a_game_already_over() {
     assert_eq!(second.bots.count(), 0);
 }
 
-/// 71-06: a bot's reply is never answered 429. It goes through the Game
-/// service, not the router, so a limiter that has refused every person for the
-/// rest of the hour does not touch it.
+/// 71-06: a bot's reply is never answered 429, **by construction**: the
+/// in-process link submits through `game_service::submit_with`
+/// (`InProcessLink::submit`) and never through a `Router`, so no limiter is in
+/// its path. The real limiters are off under `cfg(test)` (`throttle::apply`),
+/// so this test does not run them against the bot; it shows what it can: that
+/// a router refusing every person's next request, wrapped here as the
+/// production layer would be, leaves a bot that has been sent a move free to
+/// answer it, because the bot never goes through that router.
 #[tokio::test]
-async fn a_bots_reply_lands_though_the_router_refuses_every_request() {
+async fn a_bots_reply_lands_though_a_router_wrapped_to_refuse_every_request() {
     use tower_governor::GovernorLayer;
     use tower_governor::governor::GovernorConfigBuilder;
 
