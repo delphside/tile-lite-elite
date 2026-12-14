@@ -38,21 +38,25 @@ async fn run(pool: &Pool<Sqlite>, sql: &str) {
 async fn insert_player(pool: &Pool<Sqlite>, id: &str, name: &str) {
     sqlx::query(
         "insert into players (id, display_name, display_name_folded, email, password_hash,
-            created_at, updated_at, last_seen_at, email_verified_at, preferences_json)
-         values (?1, ?2, ?3, ?4, 'hash', 100, 200, 300, 400, '{\"a\":1}')",
+            created_at, updated_at, last_seen_at, email_verified_at, preferences_json,
+            email_verification_code_hash, email_verification_sent_at)
+         values (?1, ?2, ?3, ?4, ?5, 100, 200, 300, 400, '{\"a\":1}', ?6, 500)",
     )
     .bind(id)
     .bind(name)
     .bind(name.to_lowercase())
     .bind(format!("{id}@example.com"))
+    .bind(format!("hash-of-{id}"))
+    .bind(format!("code-of-{id}"))
     .execute(pool)
     .await
     .expect("a player is inserted");
 }
 
 /// A database at 0008 holding what a running server does: players, ratings of a
-/// player and of an engine, rating history, sessions and a reset token, and two
-/// games each with its seats, moves, chat, invitation and log.
+/// player and of two engines, rating history (also of a third engine that has
+/// history and no rating row), sessions and a reset token, and two games each
+/// with its seats, moves, chat, invitation and log.
 async fn populated() -> (Pool<Sqlite>, TempDatabase) {
     let (pool, file) = pool_at(8).await;
     insert_player(&pool, "alice", "Alice").await;
@@ -107,7 +111,7 @@ async fn populated() -> (Pool<Sqlite>, TempDatabase) {
     run(
         &pool,
         "insert into sessions (id, player_id, token_hash, created_at, last_seen_at, expires_at, stay_logged_in)
-         values ('s1', 'alice', 'th1', 1, 2, 3, 1), ('s2', 'bob', 'th2', 1, 2, null, 0)",
+         values ('s1', 'alice', 'th1', 11, 22, 33, 1), ('s2', 'bob', 'th2', 12, 23, null, 0)",
     )
     .await;
     run(
@@ -120,7 +124,8 @@ async fn populated() -> (Pool<Sqlite>, TempDatabase) {
         &pool,
         "insert into player_ratings (subject_kind, subject_id, rating, games_rated, updated_at)
          values ('player', 'alice', 1520.5, 3, 50), ('player', 'bob', 1480, 2, 60),
-                ('engine', 'greedy-v1', 1612.25, 7, 70)",
+                ('engine', 'greedy-v1', 1612.25, 7, 70),
+                ('engine', 'second-v1', 1555, 4, 80)",
     )
     .await;
     run(
@@ -128,7 +133,10 @@ async fn populated() -> (Pool<Sqlite>, TempDatabase) {
         "insert into rating_history (id, subject_kind, subject_id, game_id, rating_before, rating_after, created_at)
          values ('h1', 'player', 'alice', 'g1', 1500, 1510, 10),
                 ('h2', 'player', 'alice', 'g2', 1510, 1520.5, 20),
-                ('h3', 'engine', 'greedy-v1', 'g1', 1600, 1612.25, 10)",
+                ('h3', 'engine', 'greedy-v1', 'g1', 1600, 1612.25, 10),
+                ('h4', 'engine', 'second-v1', 'g2', 1540, 1555, 20),
+                ('h5', 'engine', 'history-only-v1', 'g1', 1500, 1490, 10),
+                ('h6', 'engine', 'history-only-v1', 'g2', 1490, 1495.5, 20)",
     )
     .await;
     (pool, file)
@@ -199,11 +207,64 @@ async fn the_tables_declare_the_foreign_keys_71_08_lists() {
         );
     }
     assert_eq!(declared.len(), expected.len(), "no other key: {declared:?}");
-    let pragma: i64 = sqlx::query_scalar("pragma foreign_keys")
-        .fetch_one(&pool)
+    // Deleting a game nulls its points' `game_id`, which the index serves.
+    let indexes: Vec<String> =
+        sqlx::query_scalar("select name from pragma_index_list('rating_history')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(
+        indexes.contains(&"idx_rating_history_game_id".to_string()),
+        "{indexes:?}"
+    );
+}
+
+/// The cascades are the database's, so every connection the server opens has
+/// foreign keys on: the pool is the one `persistence::connect` makes, not one
+/// built here, and each of its connections is checked, with a cascade that only
+/// works if they are on.
+#[tokio::test]
+async fn every_connection_of_the_servers_pool_enforces_foreign_keys() {
+    let path = std::env::temp_dir().join(format!(
+        "tile-lite-elite-pragma-{}.sqlite3",
+        uuid::Uuid::new_v4()
+    ));
+    let pool = connect(&format!("sqlite://{}", path.display()))
         .await
-        .unwrap();
-    assert_eq!(pragma, 1, "a connection has them on");
+        .expect("the server's pool opens");
+
+    // Two connections held at once are two connections, not one reused.
+    let mut first = pool.acquire().await.unwrap();
+    let mut second = pool.acquire().await.unwrap();
+    for connection in [&mut first, &mut second] {
+        let on: i64 = sqlx::query_scalar("pragma foreign_keys")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        assert_eq!(on, 1, "a connection has foreign keys on");
+    }
+    drop((first, second));
+
+    insert_player(&pool, "alice", "Alice").await;
+    run(
+        &pool,
+        "insert into sessions (id, player_id, token_hash, created_at, last_seen_at)
+         values ('s', 'alice', 'th', 1, 2)",
+    )
+    .await;
+    sqlx::query(
+        "insert into sessions (id, player_id, token_hash, created_at, last_seen_at)
+                 values ('orphan', 'nobody', 'th', 1, 2)",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("a session for no account is refused");
+    run(&pool, "delete from players where id = 'alice'").await;
+    assert_eq!(count(&pool, "sessions").await, 0, "the cascade ran");
+    pool.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
 }
 
 #[tokio::test]
@@ -225,28 +286,64 @@ async fn a_populated_database_keeps_its_players_and_ratings_and_loses_its_games(
         assert_eq!(count(&pool, table).await, 0, "{table}");
     }
 
-    // Players are kept, every column, and the engine's account is added.
-    let alice = get_player_by_id(&pool, "alice").await.unwrap().unwrap();
-    assert_eq!(alice.display_name, "Alice");
-    assert_eq!(alice.email(), Some("alice@example.com"));
-    assert_eq!(alice.password_hash(), Some("hash"));
-    assert_eq!(
-        (alice.created_at, alice.updated_at, alice.last_seen_at),
-        (100, 200, Some(300))
+    // Players are kept, every column; an account is added for each engine that
+    // had a rating or a history.
+    type Player = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        String,
     );
-    let kept: (i64, Option<String>) = sqlx::query_as(
-        "select email_verified_at, preferences_json from players where id = 'alice'",
+    let players: Vec<Player> = sqlx::query_as(
+        "select id, display_name, display_name_folded, email, password_hash,
+            email_verification_code_hash, email_verification_sent_at, email_verified_at,
+            created_at, updated_at, last_seen_at, preferences_json
+         from players where email is not null order by id",
     )
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(kept, (400, Some("{\"a\":1}".to_string())));
-    assert_eq!(count(&pool, "players").await, 3);
+    let expected_player = |id: &str, name: &str| -> Player {
+        (
+            id.to_string(),
+            name.to_string(),
+            name.to_lowercase(),
+            format!("{id}@example.com"),
+            format!("hash-of-{id}"),
+            format!("code-of-{id}"),
+            500,
+            400,
+            100,
+            200,
+            300,
+            "{\"a\":1}".to_string(),
+        )
+    };
+    assert_eq!(
+        players,
+        [
+            expected_player("alice", "Alice"),
+            expected_player("bob", "Bob")
+        ]
+    );
+    let alice = get_player_by_id(&pool, "alice").await.unwrap().unwrap();
+    assert_eq!(alice.last_seen_at, Some(300));
+    assert_eq!(count(&pool, "players").await, 5);
     assert!(get_player_by_name(&pool, "ALICE").await.unwrap().is_some());
 
-    // Sessions are kept.
-    let sessions: Vec<(String, String, Option<i64>, bool)> = sqlx::query_as(
-        "select id, player_id, expires_at, stay_logged_in from sessions order by id",
+    // Sessions are kept, every column.
+    type Session = (String, String, String, i64, i64, Option<i64>, bool);
+    let sessions: Vec<Session> = sqlx::query_as(
+        "select id, player_id, token_hash, created_at, last_seen_at, expires_at, stay_logged_in
+         from sessions order by id",
     )
     .fetch_all(&pool)
     .await
@@ -254,19 +351,48 @@ async fn a_populated_database_keeps_its_players_and_ratings_and_loses_its_games(
     assert_eq!(
         sessions,
         [
-            ("s1".to_string(), "alice".to_string(), Some(3), true),
-            ("s2".to_string(), "bob".to_string(), None, false)
+            (
+                "s1".to_string(),
+                "alice".to_string(),
+                "th1".to_string(),
+                11,
+                22,
+                Some(33),
+                true
+            ),
+            (
+                "s2".to_string(),
+                "bob".to_string(),
+                "th2".to_string(),
+                12,
+                23,
+                None,
+                false
+            )
         ]
     );
 
-    // The engine's account has no address and no password, and the rating rows
-    // moved to it; every existing rating is the `official` edition's.
-    let bot = get_player_by_name(&pool, "Greedy-V1 (BOT)")
-        .await
-        .unwrap()
-        .expect("the engine's account is made");
-    assert!(bot.is_bot());
-    assert_eq!((bot.email(), bot.password_hash()), (None, None));
+    // An engine's account has no address and no password, a random identifier
+    // of its own (not the engine's id), and the rating rows moved to it; every
+    // existing rating is the `official` edition's.
+    let mut bots = Vec::new();
+    for engine in ["greedy-v1", "second-v1", "history-only-v1"] {
+        let bot = get_player_by_name(&pool, &format!("{} (BOT)", engine.to_uppercase()))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{engine} has an account"));
+        assert_eq!(bot.display_name, format!("{engine} (bot)"));
+        assert!(bot.is_bot());
+        assert_eq!((bot.email(), bot.password_hash()), (None, None));
+        let id = uuid::Uuid::parse_str(&bot.id).expect("the identifier is a UUID");
+        assert_eq!(id.get_version_num(), 4, "{engine}: random, as a person's");
+        assert_ne!(bot.id, engine, "not the engine's id");
+        bots.push(bot);
+    }
+    let ids: std::collections::BTreeSet<&str> = bots.iter().map(|bot| bot.id.as_str()).collect();
+    assert_eq!(ids.len(), 3, "one account each");
+    let (greedy, second, history_only) = (&bots[0], &bots[1], &bots[2]);
+
     let ratings: Vec<(String, String, f64, i64, i64)> = sqlx::query_as(
         "select player_id, edition, rating, games_rated, updated_at from player_ratings
          order by player_id",
@@ -277,12 +403,17 @@ async fn a_populated_database_keeps_its_players_and_ratings_and_loses_its_games(
     let mut expected = vec![
         ("alice".to_string(), "official".to_string(), 1520.5, 3, 50),
         ("bob".to_string(), "official".to_string(), 1480.0, 2, 60),
-        (bot.id.clone(), "official".to_string(), 1612.25, 7, 70),
+        (greedy.id.clone(), "official".to_string(), 1612.25, 7, 70),
+        (second.id.clone(), "official".to_string(), 1555.0, 4, 80),
     ];
     expected.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(ratings, expected);
+    assert_eq!(
+        ratings, expected,
+        "the history-only engine has an account and no rating row"
+    );
 
-    // Rating history is kept, with no game, and the engine's moved too.
+    // Rating history is kept, with no game, and each engine's moved to its
+    // account, the history-only engine's too.
     let history: Vec<(String, String, Option<String>, f64, f64)> = sqlx::query_as(
         "select id, player_id, game_id, rating_before, rating_after from rating_history order by id",
     )
@@ -294,7 +425,22 @@ async fn a_populated_database_keeps_its_players_and_ratings_and_loses_its_games(
         [
             ("h1".to_string(), "alice".to_string(), None, 1500.0, 1510.0),
             ("h2".to_string(), "alice".to_string(), None, 1510.0, 1520.5),
-            ("h3".to_string(), bot.id.clone(), None, 1600.0, 1612.25),
+            ("h3".to_string(), greedy.id.clone(), None, 1600.0, 1612.25),
+            ("h4".to_string(), second.id.clone(), None, 1540.0, 1555.0),
+            (
+                "h5".to_string(),
+                history_only.id.clone(),
+                None,
+                1500.0,
+                1490.0
+            ),
+            (
+                "h6".to_string(),
+                history_only.id.clone(),
+                None,
+                1490.0,
+                1495.5
+            ),
         ]
     );
 

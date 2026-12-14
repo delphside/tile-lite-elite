@@ -12,6 +12,7 @@ use super::tests_send::*;
 use super::*;
 use crate::persistence::game_log_tests::{TempDatabase, pool_at};
 use crate::persistence::{self, Credentials};
+use api::game::NewSeatDto;
 use axum::http::Method;
 
 fn email() -> crate::email::EmailConfig {
@@ -120,6 +121,10 @@ async fn a_password_sign_in_to_a_bot_always_fails() {
         "",
         "correct horse battery staple",
         "$argon2id$v=19$m=1,t=1,p=1$x$y",
+        // The passphrase the decoy hash was made from: where a bot has no hash
+        // of its own the login verifies against the decoy, so only the refusal
+        // of a bot's account stops this one.
+        "decoy — nobody holds this passphrase",
     ] {
         let response = send_json(
             app.clone(),
@@ -462,4 +467,257 @@ async fn deleting_a_game_keeps_its_rating_points_with_no_game() {
     assert_eq!(after[0].game_id, None);
     let json = serde_json::to_value(&after[0]).unwrap();
     assert!(json["game_id"].is_null(), "{json}");
+}
+
+// --- naming a bot for a seat ---------------------------------------------------
+
+/// A seat names its bot as the client sends it (`NewSeatDto::Bot` carrying the
+/// engine's id) as well as by the account's id, and `POST /games` names it the
+/// same way: one function resolves both (`BotList::find_for_seat`).
+#[tokio::test]
+async fn a_bot_seat_added_by_the_engines_id_is_held_by_the_bots_account() {
+    // The names a client may use for one seat.
+    for name in ["greedy-v1", "Greedy-V1", "by account"] {
+        let state = create_test_state(&test_database_url()).await;
+        let app = build_router(state.clone());
+        let account = greedy_account(&state);
+        let name = if name == "by account" {
+            account.clone()
+        } else {
+            name.to_string()
+        };
+        let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
+        accepted(
+            send_add_seat(
+                app.clone(),
+                &waiting.alice.session_token,
+                &waiting.game.id,
+                NewSeatDto::Bot {
+                    player_id: name.clone(),
+                },
+            )
+            .await,
+        )
+        .await;
+        let game = state.read_game(&waiting.game.id).await.unwrap();
+        let seat = &game.seats()[2];
+        assert_eq!(seat.kind, api::SeatKind::Engine, "{name}");
+        assert_eq!(seat.engine_id.as_deref(), Some("greedy-v1"), "{name}");
+        assert_eq!(seat.holder(), Some(account.as_str()), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_bot_seat_naming_no_listed_bot_is_refused_by_both_routes() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
+    let error = super::tests_send::refused(
+        send_add_seat(
+            app.clone(),
+            &waiting.alice.session_token,
+            &waiting.game.id,
+            NewSeatDto::Bot {
+                player_id: "nobody-v9".to_string(),
+            },
+        )
+        .await,
+        404,
+        Reason::PlayerNotFound,
+    )
+    .await;
+    assert_eq!(error.sentence(), "No bot named 'nobody-v9' is run here");
+
+    let create = |app: Router, token: String, engine_id: Option<String>| async move {
+        send_json_auth(
+            app,
+            Method::POST,
+            "/games",
+            Some(&token),
+            &api::CreateGameRequest {
+                seats: vec![
+                    api::CreateSeatRequest {
+                        kind: api::SeatKind::Human,
+                        display_name: "Alice".to_string(),
+                        engine_id: None,
+                        claim: Some(api::SeatClaim::Creator),
+                    },
+                    api::CreateSeatRequest {
+                        kind: api::SeatKind::Engine,
+                        display_name: "Bot".to_string(),
+                        engine_id,
+                        claim: None,
+                    },
+                ],
+                seed: Some(1),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await
+    };
+    let token = waiting.alice.session_token.clone();
+    let error = super::tests_send::refused(
+        create(app.clone(), token.clone(), Some("nobody-v9".to_string())).await,
+        404,
+        Reason::PlayerNotFound,
+    )
+    .await;
+    assert_eq!(error.sentence(), "No bot named 'nobody-v9' is run here");
+
+    // A bot's account id names it here too, as it does for `seat_added`.
+    let by_account = create(app.clone(), token.clone(), Some(greedy_account(&state))).await;
+    assert_eq!(by_account.status(), StatusCode::OK);
+
+    // With no bot run here, a seat that names none has none to get.
+    let mut none = state.clone();
+    none.bot_list = Arc::new(BotList::default());
+    let error = super::tests_send::refused(
+        create(build_router(none), token, None).await,
+        404,
+        Reason::PlayerNotFound,
+    )
+    .await;
+    assert_eq!(error.sentence(), "No bot is run here");
+}
+
+#[test]
+fn a_bots_name_is_matched_in_any_case_and_with_trailing_spaces() {
+    for (name, stem) in [
+        ("greedy-v1 (bot)", Some("greedy-v1")),
+        ("greedy-v1 (Bot)", Some("greedy-v1")),
+        ("Fred (BOT)   ", Some("Fred")),
+        ("Fred  (bot)", Some("Fred")),
+        ("Fred(bot)", None),
+        ("(bot)", None),
+        ("Fred (bots)", None),
+        ("Fred", None),
+        ("é (bot)", Some("é")),
+        ("日本語(bot)", None),
+    ] {
+        assert_eq!(persistence::bot_name_stem(name), stem, "{name:?}");
+        assert_eq!(
+            persistence::is_bot_display_name(name),
+            stem.is_some(),
+            "is_bot_display_name and the stem agree on {name:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_listed_bot_whose_account_ends_in_bot_in_another_case_is_found_by_its_name() {
+    let (pool, file) = pool_at(9).await;
+    persistence::create_bot_player(&pool, "fred-id", "Fred (Bot)")
+        .await
+        .unwrap();
+    pool.close().await;
+    // The entry's case and trailing spaces differ from the account's own.
+    let state = start_with(&file.url(), Some("fred (BOT)  =greedy-v1"))
+        .await
+        .expect("the entry is well formed");
+    let bot = state.bot_list.named("Fred").expect("found by its key");
+    assert_eq!(bot.display_name, "Fred (Bot)");
+    assert_eq!(bot.key(), "fred");
+    // Both routes find it by the account's id as well.
+    assert!(state.bot_list.find_for_seat("fred-id").is_some());
+    assert!(state.bot_list.find_for_seat("greedy-v1").is_some());
+    assert!(state.bot_list.find_for_seat("nobody").is_none());
+}
+
+/// An entry with no engine names it by the account's name without ` (bot)`, in
+/// any case and with trailing spaces, as the account is named.
+#[tokio::test]
+async fn an_entry_with_no_engine_takes_it_from_the_name_in_any_case() {
+    for setting in ["greedy-v1 (Bot)", "greedy-v1 (BOT)   "] {
+        let (pool, file) = old_database().await;
+        pool.close().await;
+        let state = start_with(&file.url(), Some(setting))
+            .await
+            .unwrap_or_else(|error| panic!("{setting:?}: {error}"));
+        let bot = state.bot_list.named("greedy-v1").expect("greedy is listed");
+        assert_eq!(bot.engine_id, "greedy-v1", "{setting:?}");
+        assert_eq!(bot.display_name, "greedy-v1 (bot)", "{setting:?}");
+    }
+}
+
+// --- no password on a bot ------------------------------------------------------
+
+#[tokio::test]
+async fn an_admin_cannot_set_a_password_on_a_bots_account() {
+    let url = test_database_url();
+    let state = create_test_state(&url).await;
+    let app = build_router(state.clone());
+    let bot = greedy_account(&state);
+    let response = send_admin(
+        app,
+        Method::POST,
+        &format!("/admin/users/{bot}/reset-password"),
+        loopback_peer(),
+        Some(&api::AdminResetPasswordRequest {
+            new_password: "brand-new-password".to_string(),
+        }),
+    )
+    .await;
+    let error = super::tests_send::refused(response, 400, Reason::BotHasNoPassword).await;
+    assert_eq!(
+        error.sentence(),
+        "That account is a bot's and has no password"
+    );
+
+    // The row still reads as a bot's, with no password.
+    let row = persistence::get_player_by_id(&state.db, &bot)
+        .await
+        .expect("the row still reads")
+        .expect("and is there");
+    assert!(row.is_bot());
+    let hash: Option<String> =
+        sqlx::query_scalar("select password_hash from players where id = ?1")
+            .bind(&bot)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(hash, None);
+
+    // The server still starts with the bot listed.
+    start_with(&url, Some("greedy-v1 (bot)"))
+        .await
+        .expect("the server starts");
+}
+
+/// The call under the route writes no hash on a row with no email either, so no
+/// caller can put one there.
+#[tokio::test]
+async fn the_persistence_call_writes_no_password_hash_on_a_row_with_no_email() {
+    let state = create_test_state(&test_database_url()).await;
+    let bot = greedy_account(&state);
+    assert!(
+        !persistence::update_player_password(&state.db, &bot, "$argon2id$x")
+            .await
+            .unwrap(),
+        "no row was changed"
+    );
+    let hash: Option<String> =
+        sqlx::query_scalar("select password_hash from players where id = ?1")
+            .bind(&bot)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(hash, None);
+    assert!(
+        persistence::get_player_by_id(&state.db, &bot)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_bot()
+    );
+
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    assert!(
+        persistence::update_player_password(&state.db, &alice.player_id, "$argon2id$y")
+            .await
+            .unwrap(),
+        "a person's password is set"
+    );
 }

@@ -767,19 +767,23 @@ pub async fn list_player_summaries(
         .collect())
 }
 
+/// Sets a person's password hash. A row with no email is a bot's account, which
+/// has no password: it is left as it is, and `false` is returned as for no row.
 pub async fn update_player_password(
     pool: &Pool<Sqlite>,
     player_id: &str,
     password_hash: &str,
 ) -> Result<bool, sqlx::Error> {
     let now = now_unix_seconds();
-    let result =
-        sqlx::query("update players set password_hash = ?1, updated_at = ?2 where id = ?3")
-            .bind(password_hash)
-            .bind(now)
-            .bind(player_id)
-            .execute(pool)
-            .await?;
+    let result = sqlx::query(
+        "update players set password_hash = ?1, updated_at = ?2
+             where id = ?3 and email is not null",
+    )
+    .bind(password_hash)
+    .bind(now)
+    .bind(player_id)
+    .execute(pool)
+    .await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -974,6 +978,20 @@ pub fn is_bot_display_name(name: &str) -> bool {
     fold_display_name(name)
         .trim_end_matches(' ')
         .ends_with(BOT_NAME_SUFFIX)
+}
+
+/// What precedes a bot's ` (bot)` in its display name (the engine's id for the
+/// account the migration makes): the suffix is matched in any case and with
+/// trailing spaces, as [`is_bot_display_name`] does, and the spaces before it
+/// are dropped. `None` for a name that is not a bot's.
+pub fn bot_name_stem(name: &str) -> Option<&str> {
+    let trimmed = name.trim_end_matches(' ');
+    let cut = trimmed.len().checked_sub("(bot)".len())?;
+    if !trimmed.is_char_boundary(cut) || !trimmed[cut..].eq_ignore_ascii_case("(bot)") {
+        return None;
+    }
+    let stem = &trimmed[..cut];
+    stem.ends_with(' ').then(|| stem.trim_end_matches(' '))
 }
 
 /// The display name of the account a listed engine's bot plays under:

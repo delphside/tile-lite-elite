@@ -46,7 +46,12 @@ in number order. The tables they create are in
   transaction: it renames each table it changes to `*_old` before it creates
   any new one, drops the old indexes first (an index keeps its name through a
   rename), creates the tables with their foreign keys, copies what is kept and
-  drops the `*_old` tables. It **deletes every game** and what is keyed to one,
+  drops the `*_old` tables. It renames `game_invitations.seat_number` to
+  `seat_id` (the column holds a seat's id, which it never was a number of),
+  drops `game_participants.kind`, `.display_name` and `.engine_id` and
+  `game_messages.display_name`, and adds `idx_rating_history_game_id`, so
+  deleting a game does not scan `rating_history`: it is in 0009 itself, as 0009
+  is not deployed anywhere yet. It **deletes every game** and what is keyed to one,
   makes an account (no address, no password) for each engine that has ratings,
   and keys ratings by account and edition. It stops, leaving the database at
   0008, naming the account, for a player already holding a bot's name

@@ -220,7 +220,7 @@ pub(crate) async fn create_game(
 
     // Every engine seat is held by the account of a bot the server runs
     // (71-06b), found before anything is created so that a seat asking for a bot
-    // nobody runs fails cleanly too. The seat names the bot by its key or its
+    // nobody runs fails cleanly too. The seat names the bot by its account's id, its key or its
     // engine's id; a seat that names none gets the first bot listed.
     let mut listed_bots: HashMap<u8, ListedBot> = HashMap::new();
     for (seat_number, seat) in request.seats.iter().enumerate() {
@@ -228,7 +228,7 @@ pub(crate) async fn create_game(
             continue;
         }
         let bot = match seat.engine_id.as_deref() {
-            Some(name) => state.bot_list.named(name),
+            Some(name) => state.bot_list.find_for_seat(name),
             None => state.bot_list.bots().first(),
         }
         .ok_or_else(|| {

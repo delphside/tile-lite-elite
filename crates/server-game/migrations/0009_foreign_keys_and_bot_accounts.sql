@@ -27,11 +27,13 @@
 -- they are, with their rows.
 --
 -- **What it does not build.** 71-08's *Database* table lists columns and tables
--- no code reads or writes yet (`games.version` and its siblings, the seat's
--- `state`, `invitation_id` and `hidden_by_player`, `players.stats_private`,
--- `push_subscriptions`, `notification_preferences`); each arrives with the code
--- that uses it, in the migration after this one. It keeps `game_events` as 0008
--- made it, with `kind` and `payload_json`.
+-- no code reads or writes yet. `games.version` and its siblings, and the seat's
+-- `state`, `invitation_id` and `hidden_by_player`, are not columns at all: they
+-- stay in `snapshot_json`. What still comes in a migration after this one, with
+-- the code that uses it, is `players.stats_private`, `push_subscriptions`,
+-- `notification_preferences`, the invited-address index and
+-- `games.last_activity_at`. It keeps `game_events` as 0008 made it, with `kind`
+-- and `payload_json`.
 --
 -- **A string a migration cannot raise.** SQLite's `raise()` takes only a
 -- literal, so a refusal that must name the account or the object uses
@@ -199,6 +201,9 @@ create table rating_history (
 );
 create index idx_rating_history_player_edition_created_at
     on rating_history (player_id, edition, created_at);
+-- Deleting a game sets `game_id` to null on its points: without this index that
+-- is a scan of the whole table for each game.
+create index idx_rating_history_game_id on rating_history (game_id);
 
 insert into rating_history (
     id, player_id, edition, game_id, rating_before, rating_after, created_at

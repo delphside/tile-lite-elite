@@ -114,12 +114,16 @@ async fn resolve(
     Ok(match message {
         GameMessageDto::SeatAdded { seat } => Some(match seat {
             NewSeatDto::Own => named(callers_name(state, caller).await?),
-            // A bot's seat names the account of a bot the server runs
-            // (71-06b): its engine is the one it plays, and the seat shows the
-            // engine's name.
+            // A bot's seat names a bot the server runs (71-06b), as one made at
+            // creation does: by its account's id, its key or its engine's id.
+            // Its engine is the one it plays, and the seat shows the engine's
+            // name.
             NewSeatDto::Bot { player_id } => {
-                let bot = state.bot_list.by_account(player_id).ok_or_else(|| {
-                    ApiProblem::new(Reason::PlayerNotFound, "That account is not a bot run here")
+                let bot = state.bot_list.find_for_seat(player_id).ok_or_else(|| {
+                    ApiProblem::new(
+                        Reason::PlayerNotFound,
+                        format!("No bot named '{player_id}' is run here"),
+                    )
                 })?;
                 Resolved {
                     player: Some(bot.account.clone()),

@@ -49,11 +49,7 @@ impl ListedBot {
     /// makes.
     pub fn key(&self) -> String {
         persistence::fold_display_name(
-            self.display_name
-                .trim_end_matches(' ')
-                .strip_suffix("(bot)")
-                .unwrap_or(&self.display_name)
-                .trim_end_matches(' '),
+            persistence::bot_name_stem(&self.display_name).unwrap_or(&self.display_name),
         )
     }
 }
@@ -159,9 +155,8 @@ fn parse_entry(raw: &str) -> Result<Entry, BotListError> {
     }
     let (engine, level) = match tail {
         None => (
-            name.trim_end_matches(' ')
-                .strip_suffix("(bot)")
-                .map(|engine| engine.trim_end_matches(' ').to_string())
+            persistence::bot_name_stem(name)
+                .map(str::to_string)
                 .ok_or_else(malformed)?,
             None,
         ),
@@ -266,6 +261,13 @@ impl BotList {
     /// The listed bot an account is, if it is one.
     pub fn by_account(&self, account: &str) -> Option<&ListedBot> {
         self.bots.iter().find(|bot| bot.account.0 == account)
+    }
+
+    /// **The one resolution of a bot seat's name, for both routes that seat a
+    /// bot** (`POST /games` and a game's `SeatAdded` message): by account id
+    /// first, else by [`Self::named`].
+    pub fn find_for_seat(&self, name: &str) -> Option<&ListedBot> {
+        self.by_account(name).or_else(|| self.named(name))
     }
 
     /// The listed bot a seat's request names: by its key first (the account's

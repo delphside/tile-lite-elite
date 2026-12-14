@@ -190,3 +190,79 @@ async fn a_bot_may_move_for_its_own_seat_alone_and_only_by_playing() {
     assert_eq!(game.status, api::GameStatus::Active);
     assert!(game.moves.is_empty(), "nothing was applied");
 }
+
+/// A bot holding two seats plays each through its own link: the link of one
+/// seat is refused a message for the other, though the account holds both
+/// (`require_own_engine_seat` checks the seat, not only the account).
+#[tokio::test]
+async fn a_bots_link_for_one_seat_cannot_move_its_accounts_other_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let creator = super::tests::register_player(app.clone(), "Gwen").await;
+    let engine = |name: &str| api::CreateSeatRequest {
+        kind: api::SeatKind::Engine,
+        display_name: name.to_string(),
+        engine_id: Some("greedy-v1".to_string()),
+        claim: None,
+    };
+    let created: api::game::GameStateDto = super::tests::read_json(
+        super::tests::send_json_auth(
+            app.clone(),
+            axum::http::Method::POST,
+            "/games",
+            Some(&creator.session_token),
+            &api::CreateGameRequest {
+                seats: vec![
+                    api::CreateSeatRequest {
+                        kind: api::SeatKind::Human,
+                        display_name: "Gwen".to_string(),
+                        engine_id: None,
+                        claim: Some(api::SeatClaim::Creator),
+                    },
+                    engine("Greedy A"),
+                    engine("Greedy B"),
+                ],
+                seed: Some(7),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    start(&state, &created.id, &creator.session_token).await;
+    let (first, second_number) = {
+        let game = state.read_game(&created.id).await.expect("the game exists");
+        let engines: Vec<_> = game
+            .seats()
+            .iter()
+            .filter(|seat| seat.kind == api::SeatKind::Engine)
+            .collect();
+        assert_eq!(engines[0].holder(), engines[1].holder(), "one account");
+        (engines[0].id, engines[1].number)
+    };
+    let link = bots::InProcessLink::open(&state, &created.id, first)
+        .await
+        .expect("an engine seat may watch its game");
+    match link
+        .submit(
+            game_wire::GameId(created.id.clone()),
+            GameMessage::Resign {
+                seat: second_number,
+            },
+        )
+        .await
+    {
+        Err(SubmitError::Refused(error)) => {
+            assert_eq!(error.reason, Some(Reason::NotYourSeat));
+        }
+        other => panic!("the other seat's resignation should be refused, got {other:?}"),
+    }
+    let game = state.read_game(&created.id).await.expect("the game exists");
+    assert!(
+        game.seats().iter().all(|seat| !seat.has_left()),
+        "no seat resigned"
+    );
+}

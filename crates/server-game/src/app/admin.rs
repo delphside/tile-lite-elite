@@ -297,6 +297,18 @@ pub(crate) async fn admin_reset_password(
             "A new password is required",
         ));
     }
+    // A bot's account has no password and signs in to nothing (71-09): there is
+    // none to reset.
+    let account = persistence::get_player_by_id(&state.db, &player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?
+        .ok_or_else(|| ApiProblem::new(Reason::PlayerNotFound, "Player not found"))?;
+    if account.is_bot() {
+        return Err(ApiProblem::new(
+            Reason::BotHasNoPassword,
+            "That account is a bot's and has no password",
+        ));
+    }
     // Bounded like every other hash, though this endpoint is loopback-only
     // with a single client: the work costs the same 19 MiB either way, and an
     // admin reset landing during a login flurry should queue with them rather

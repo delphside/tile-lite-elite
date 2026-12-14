@@ -86,6 +86,8 @@ mod tests_messages;
 #[cfg(test)]
 mod tests_metrics;
 #[cfg(test)]
+mod tests_rating_editions;
+#[cfg(test)]
 mod tests_routes;
 #[cfg(test)]
 mod tests_send;
