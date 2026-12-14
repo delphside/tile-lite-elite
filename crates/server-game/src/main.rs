@@ -105,9 +105,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // running and the deploy can simply stop.
     //
     // Safe to run against a database an older server is still using: SQLite
-    // wraps each migration in a transaction, so this either completes or
-    // leaves nothing behind. `scripts/deploy.sh` stops the server first
-    // anyway, so the old code never sees a half-changed schema.
+    // wraps each migration in a transaction, so a failed one leaves nothing
+    // behind, though those before it, or before a fold collision, stay
+    // applied. `scripts/deliver/deploy.sh` and Turpin stop the server first and
+    // restore the snapshot on failure.
     if std::env::args().any(|arg| arg == "--migrate-only") {
         let pool = server_game::persistence::connect(&database_url).await?;
         let version = server_game::persistence::applied_schema_version(&pool).await?;

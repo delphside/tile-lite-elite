@@ -1332,8 +1332,7 @@ pub async fn get_player_by_name(
 }
 
 /// Exact match on the stored email, unlike `get_player_by_name`, which compares
-/// folds — email normalization (trimming, lowercasing) is the caller's job, matching how
-/// `register_player`/`login_player` already treat `display_name`.
+/// folds — email normalization (trimming, lowercasing) is the caller's job.
 ///
 /// `players.email` deliberately has no `unique` constraint (unlike
 /// `display_name`) — one person legitimately running several identities
