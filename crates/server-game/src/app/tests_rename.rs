@@ -196,12 +196,22 @@ async fn game_with(
                 assert!(
                     game.seats()
                         .iter()
-                        .all(|seat| seat.player.as_ref().map(|p| &p.0) != zed.as_ref())
+                        .all(|seat| seat.player.as_ref().map(|p| &p.0) != zed.as_ref()),
+                    "the aborted chat-author game names no seat for Zed"
+                );
+                assert!(
+                    !game.seats().iter().any(|seat| matches!(
+                        &seat.state,
+                        crate::game_state::SeatState::Invited { addressee: Some(a), .. }
+                            if Some(&a.0) == zed.as_ref()
+                    )),
+                    "no seat is invited by name to Zed"
                 );
                 assert!(
                     game.messages
                         .iter()
-                        .any(|m| Some(&m.player_id) == zed.as_ref())
+                        .any(|m| Some(&m.player_id) == zed.as_ref()),
+                    "the chat names Zed"
                 );
             }
         }

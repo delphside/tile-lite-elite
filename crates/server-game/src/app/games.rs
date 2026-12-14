@@ -400,11 +400,17 @@ pub(crate) async fn create_game(
     );
 
     // The game as it stands now, which is the saved game or a later version of
-    // it if a change (a rename) came in meanwhile. It is read from the handle
-    // `create` returned, never looked up again, so the answer cannot be a 404 or
-    // a 503 for a game that was made; the copy is taken and the guard dropped
+    // it if a change (a rename) came in meanwhile. Like every reader it is read
+    // through the saved-read path (docs/4.2.4), on the handle `create` returned:
+    // a game deleted in the meantime answers 404, and one left unsaved that
+    // cannot be reloaded answers 503. The copy is taken and the guard dropped
     // before the names and ratings are read.
-    let game = GameSession::clone(&*handle.read().await);
+    let game = {
+        let guard = game_service::read_saved(&state, handle)
+            .await?
+            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
+        GameSession::clone(&guard)
+    };
     let dto = state_dto_for(&state, &game, &Viewer::Account(PlayerId(creator_player_id))).await?;
     Ok(Json(dto))
 }

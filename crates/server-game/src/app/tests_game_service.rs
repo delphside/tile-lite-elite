@@ -10,8 +10,8 @@
 //! administrator's force-end names the administrator).
 
 use super::tests::{
-    create_test_state, create_two_human_game_waiting, loopback_peer, read_json, send_admin,
-    send_empty_auth, send_json_auth, test_database_url,
+    create_test_state, create_two_human_game_waiting, loopback_peer, read_json, register_player,
+    send_admin, send_empty_auth, send_json_auth, test_database_url,
 };
 use super::tests_send::*;
 use super::*;
@@ -710,7 +710,7 @@ async fn a_game_that_cannot_be_reloaded_stays_unsaved_and_answers_503_until_a_re
 /// `apply_measured`, called from `game_service` alone; a save is
 /// `save_game_logged`, called from there too; the one place a game is locked
 /// for writing or read without the reload D69 owes is the service's
-/// (`lock_handle`, `read_handle`). **The files are every one in `src/app`,
+/// (`lock_handle`, `read_handle`), and a raw `.read().await` or `.write().await` on anything but the map of games is refused. **The files are every one in `src/app`,
 /// listed when the test runs**, so a new handler is scanned without being added
 /// here; the service's own file and the old transport's, which is the one place
 /// the broadcast is sent from, are the exceptions.
@@ -757,9 +757,68 @@ fn no_handler_applies_saves_or_broadcasts_a_game_but_through_the_game_service() 
                 "{name} calls `{forbidden}`: a change to a game goes through `game_service::submit`, and a read through `read_saved_game`"
             );
         }
+        // A raw lock on a game handle: the only locks taken on anything but the
+        // map of games (`games`) are the service's own.
+        for lock in [".read().await", ".write().await"] {
+            for (at, _) in code.match_indices(lock) {
+                assert!(
+                    code[..at].ends_with("games"),
+                    "{name} takes `{lock}` on something other than the map of games: a game is read through `read_saved_game` or `game_service::read_saved`"
+                );
+            }
+        }
         scanned += 1;
     }
     assert!(scanned >= 15, "the handlers' files were found ({scanned})");
+}
+
+/// `POST /games` answers the saved game (docs/4.2.4's saved-read rule): the
+/// version in the answer is the version in the database.
+#[tokio::test]
+async fn the_answer_to_creating_a_game_is_the_saved_game() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let created: api::game::GameStateDto = read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&alice.session_token),
+            &api::CreateGameRequest {
+                seats: vec![
+                    api::CreateSeatRequest {
+                        kind: api::SeatKind::Human,
+                        display_name: "Alice".to_string(),
+                        engine_id: None,
+                        claim: Some(api::SeatClaim::Creator),
+                    },
+                    api::CreateSeatRequest {
+                        kind: api::SeatKind::Human,
+                        display_name: "Open seat".to_string(),
+                        engine_id: None,
+                        claim: Some(api::SeatClaim::Open),
+                    },
+                ],
+                seed: Some(7),
+                variant: None,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    let stored = persistence::load_game(&state.db, &created.id)
+        .await
+        .expect("the game loads")
+        .expect("the game is stored");
+    assert_eq!(
+        created.version,
+        stored.version(),
+        "the answer carries the stored version"
+    );
 }
 
 /// Each message that changes a game, sent over HTTP, leaves its row in the log
