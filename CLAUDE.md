@@ -58,9 +58,8 @@
   lists them all.
 - Rehearsal is closed: `scripts/deliver/rehearsal-access.sh` grants access by
   QR code.
-- The release carrying #71's core, WP A and WP B, takes the major slot:
-  `1.0.0`
-  ([4.3.7 §4.2](docs/4.3.7-how-testing-and-release-work.md#42-decide-whether-the-app-version-moves)).
+- #71's core ships as the major slot, `1.0.0`
+  ([71-delivery *Core ships as one release*](https://github.com/delphside/programme/blob/main/applications/tile-lite-elite/3.1.7-changes/workstreams/application-game-architecture/71-one-game-model/71-delivery.md#core-ships-as-one-release)).
 - The scripted production checks are Claude's to run, as reads:
   [4.3.3 §1.7](docs/4.3.3-testing-ci-and-release.md#17-verify-what-is-live)
   lists them.
