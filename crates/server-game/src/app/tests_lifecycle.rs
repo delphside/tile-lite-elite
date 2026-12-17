@@ -2144,3 +2144,128 @@ async fn one_game_of_every_kind_of_seat_goes_through_resignation_timeout_abort_a
     let gone = send_empty_auth(app(), Method::GET, &format!("/games/{id}"), Some(a)).await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }
+
+/// DEL-5 and 71-04: before the start a game is listed to its creator, its
+/// seated players and its unanswered invitees. A creator's withdrawal of
+/// another player's seat, and a decline, take the game off that player's list
+/// at once; the creator's withdrawal of their own seat keeps it on theirs.
+#[tokio::test]
+async fn a_spent_seat_takes_the_game_off_its_players_list_and_the_creators_own_does_not() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
+    let alice = &waiting.alice.session_token;
+    let bob = &super::tests::register_player(app.clone(), "Carol")
+        .await
+        .session_token;
+    let id = &waiting.game.id;
+    let listed = |token: String| {
+        let app = app.clone();
+        let id = id.clone();
+        async move {
+            let games: Vec<api::game::GameSummaryDto> = super::tests::read_json(
+                super::tests::send_empty_auth(app, Method::GET, "/games", Some(&token)).await,
+            )
+            .await;
+            games.iter().any(|game| game.id == id)
+        }
+    };
+    accepted(
+        send_add_seat(
+            app.clone(),
+            alice,
+            id,
+            api::game::NewSeatDto::ByName {
+                display_name: "Carol".to_string(),
+            },
+        )
+        .await,
+    )
+    .await;
+    assert!(listed(bob.clone()).await, "an unanswered invitee has it");
+
+    accepted(send_withdraw(app.clone(), alice, id, 2).await).await;
+    assert!(!listed(bob.clone()).await, "the creator spent his seat");
+    assert_eq!(
+        super::tests::send_empty_auth(app.clone(), Method::GET, &format!("/games/{id}"), Some(bob))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    accepted(send_withdraw(app.clone(), alice, id, 0).await).await;
+    assert!(listed(alice.clone()).await, "the creator keeps the game");
+}
+
+/// After a decline, or a withdrawal by the player or the creator, opening the
+/// game answers 403, unless the caller is the creator or holds another seat.
+#[tokio::test]
+async fn a_spent_seat_shuts_its_player_out_of_the_game_unless_creator_or_seated_again() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
+    let alice = &waiting.alice.session_token;
+    let held = &waiting.bob.session_token;
+    let bob = &super::tests::register_player(app.clone(), "Carol")
+        .await
+        .session_token;
+    let id = &waiting.game.id;
+    let open = |token: String| {
+        let app = app.clone();
+        let id = id.clone();
+        async move {
+            super::tests::send_empty_auth(app, Method::GET, &format!("/games/{id}"), Some(&token))
+                .await
+                .status()
+        }
+    };
+    let by_name = |app: Router, token: String, id: String| async move {
+        accepted(
+            send_add_seat(
+                app,
+                &token,
+                &id,
+                api::game::NewSeatDto::ByName {
+                    display_name: "Carol".to_string(),
+                },
+            )
+            .await,
+        )
+        .await;
+    };
+
+    // Declined.
+    by_name(app.clone(), alice.clone(), id.clone()).await;
+    assert_eq!(open(bob.clone()).await, StatusCode::OK, "invited");
+    accepted(send_decline(app.clone(), bob, id, 2).await).await;
+    assert_eq!(open(bob.clone()).await, StatusCode::FORBIDDEN, "declined");
+
+    // Withdrawn by the player, and by the creator.
+    by_name(app.clone(), alice.clone(), id.clone()).await;
+    accepted(send_accept(app.clone(), bob, id, 3).await).await;
+    accepted(send_withdraw(app.clone(), bob, id, 3).await).await;
+    assert_eq!(open(bob.clone()).await, StatusCode::FORBIDDEN, "withdrew");
+    by_name(app.clone(), alice.clone(), id.clone()).await;
+    accepted(send_withdraw(app.clone(), alice, id, 4).await).await;
+    assert_eq!(open(bob.clone()).await, StatusCode::FORBIDDEN, "withdrawn");
+
+    // Another seat held: Bob holds one and declines a second.
+    accepted(
+        send_add_seat(
+            app.clone(),
+            alice,
+            id,
+            api::game::NewSeatDto::ByName {
+                display_name: "Bob".to_string(),
+            },
+        )
+        .await,
+    )
+    .await;
+    accepted(send_decline(app.clone(), held, id, 5).await).await;
+    assert_eq!(open(held.clone()).await, StatusCode::OK, "still seated");
+
+    // The creator, with their own seat withdrawn.
+    accepted(send_withdraw(app.clone(), alice, id, 0).await).await;
+    assert_eq!(open(alice.clone()).await, StatusCode::OK, "the creator");
+}

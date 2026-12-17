@@ -118,7 +118,7 @@ impl Three {
 use GameRelationship::{Creator, Invited, Participant, YourTurn};
 
 #[tokio::test]
-async fn a_seat_the_creator_withdraws_keeps_its_game_in_its_players_list_until_they_hide_it() {
+async fn a_seat_the_creator_withdraws_takes_its_game_off_its_players_list_at_once() {
     let game = invited_game().await.accepted().await;
     assert_eq!(
         game.relationships().await,
@@ -136,33 +136,8 @@ async fn a_seat_the_creator_withdraws_keeps_its_game_in_its_players_list_until_t
     )
     .await;
 
-    // Bob did not withdraw: the game is still his to see, with his seat spent.
-    let bobs = game.entry(&game.bob).await.expect("still in Bob's list");
-    assert_eq!(bobs.relationship, Participant);
-    assert!(
-        bobs.seats
-            .iter()
-            .any(|seat| seat.id == BOB_SEAT && seat.state == api::game::SeatStateDto::Withdrawn),
-        "the list shows the seat as withdrawn"
-    );
-    // Nobody else's list moved.
-    assert_eq!(
-        game.relationships().await,
-        [Some(Participant), Some(Participant), Some(Participant)]
-    );
-
-    accepted(
-        send_hide(
-            game.app.clone(),
-            &game.bob.session_token,
-            &game.game_id,
-            Some(BOB_SEAT),
-        )
-        .await,
-    )
-    .await;
-
-    // Hidden by its player: it leaves Bob's list and nobody else's.
+    // In the same change, with no hide sent, and nobody else's list moved
+    // (DEL-5).
     assert_eq!(
         game.relationships().await,
         [Some(Participant), None, Some(Participant)]
@@ -192,7 +167,7 @@ async fn a_player_withdrawing_from_their_own_seat_has_the_game_leave_their_list_
 }
 
 #[tokio::test]
-async fn a_seat_declined_keeps_its_game_in_its_players_list_until_they_hide_it() {
+async fn a_seat_declined_takes_its_game_off_its_players_list_at_once() {
     let game = invited_game().await;
     assert_eq!(
         game.relationships().await,
@@ -205,25 +180,6 @@ async fn a_seat_declined_keeps_its_game_in_its_players_list_until_they_hide_it()
             &game.bob.session_token,
             &game.game_id,
             BOB_SEAT,
-        )
-        .await,
-    )
-    .await;
-
-    let bobs = game.entry(&game.bob).await.expect("still in Bob's list");
-    assert_eq!(bobs.relationship, Participant);
-    assert_eq!(bobs.invitation_seat, None, "nothing is left to answer");
-    assert_eq!(
-        game.relationships().await,
-        [Some(Participant), Some(Participant), Some(Invited)]
-    );
-
-    accepted(
-        send_hide(
-            game.app.clone(),
-            &game.bob.session_token,
-            &game.game_id,
-            Some(BOB_SEAT),
         )
         .await,
     )
@@ -485,10 +441,10 @@ async fn a_creator_who_withdrew_and_hid_their_seat_still_has_the_game_after_the_
     assert_eq!(game.relationships().await[0], Some(Creator));
 }
 
-/// A seat declined keeps its game listed (GAME-9), and the start, which drops
-/// the spent seats, takes it off the decliner's list.
+/// A decliner's game is off their list from the decline, and stays off at the
+/// start, which drops the spent seats.
 #[tokio::test]
-async fn a_decliners_game_leaves_their_list_at_the_start() {
+async fn a_decliners_game_stays_off_their_list_at_the_start() {
     let game = invited_game().await;
     accepted(
         send_decline(
@@ -510,7 +466,7 @@ async fn a_decliners_game_leaves_their_list_at_the_start() {
         .await,
     )
     .await;
-    assert_eq!(game.relationships().await[1], Some(Participant));
+    assert_eq!(game.relationships().await[1], None);
 
     accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
     assert_eq!(game.relationships().await[1], None);
@@ -553,8 +509,10 @@ async fn a_decliner_is_told_of_no_message_in_a_game_they_may_not_chat_in() {
 
     let carol = game.entry(&game.carol).await.expect("listed");
     assert!(carol.last_message_received_at.is_some(), "the control");
-    let bob = game.entry(&game.bob).await.expect("listed");
-    assert_eq!(bob.last_message_received_at, None);
+    assert!(
+        game.entry(&game.bob).await.is_none(),
+        "the decliner's list has no such game"
+    );
 }
 
 /// A player who declined and is then invited again has the game listed as an

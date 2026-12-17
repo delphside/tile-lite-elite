@@ -673,12 +673,185 @@ async fn a_bot_seat_naming_no_listed_bot_is_refused_by_both_routes() {
     assert_eq!(error.sentence(), "No bot is run here");
 }
 
-/// **Interim, pending the owner's answer on inviting a bot by name** (design
-/// authority, 2026-12-14): a named seat that resolves to any bot's account,
-/// listed or not, is refused with 400 on both routes, and nothing is made. A
-/// person's name still succeeds, so the refusal is the bot and nothing wider.
+fn create_naming(name: &str) -> api::CreateGameRequest {
+    api::CreateGameRequest {
+        seats: vec![
+            api::CreateSeatRequest {
+                kind: api::SeatKind::Human,
+                display_name: "Alice".to_string(),
+                engine_id: None,
+                claim: Some(api::SeatClaim::Creator),
+            },
+            api::CreateSeatRequest {
+                kind: api::SeatKind::Human,
+                display_name: "Invitee".to_string(),
+                engine_id: None,
+                claim: Some(api::SeatClaim::Named {
+                    display_name: name.to_string(),
+                }),
+            },
+        ],
+        seed: Some(1),
+        variant: None,
+        language: None,
+        board_layout: None,
+        move_time_limit_seconds: None,
+    }
+}
+
+async fn invitation_rows(state: &AppState) -> i64 {
+    sqlx::query_scalar("select count(*) from game_invitations")
+        .fetch_one(&state.db)
+        .await
+        .unwrap()
+}
+
+/// 71-04, *How a seat is filled*: a seat by name that names a bot the server
+/// runs is that bot's seat, claimed, with no invitation sent, as a bot seat
+/// added by the bot's name is: the same player, display name and engine. Both
+/// routes, whatever the case of the name.
 #[tokio::test]
-async fn a_seat_named_for_a_bots_account_is_refused_by_both_routes_listed_or_not() {
+async fn a_seat_named_for_a_listed_bot_is_its_bot_seat_claimed_with_no_invitation() {
+    for name in ["greedy-v1 (bot)", "Greedy-V1 (Bot)", " greedy-v1 (bot) "] {
+        let state = create_test_state(&test_database_url()).await;
+        let app = build_router(state.clone());
+        let account = greedy_account(&state);
+
+        // What a bot seat added by the bot's name gives, to compare with.
+        let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
+        let token = waiting.alice.session_token.clone();
+        accepted(
+            send_add_seat(
+                app.clone(),
+                &token,
+                &waiting.game.id,
+                NewSeatDto::Bot {
+                    player_id: "greedy-v1".to_string(),
+                },
+            )
+            .await,
+        )
+        .await;
+        accepted(
+            send_add_seat(
+                app.clone(),
+                &token,
+                &waiting.game.id,
+                NewSeatDto::ByName {
+                    display_name: name.trim().to_string(),
+                },
+            )
+            .await,
+        )
+        .await;
+        let game = state.read_game(&waiting.game.id).await.unwrap();
+        let (as_bot, by_name) = (&game.seats()[2], &game.seats()[3]);
+        assert_eq!(by_name.state, SeatState::Claimed, "{name}");
+        assert_eq!(by_name.kind, api::SeatKind::Engine, "{name}");
+        assert_eq!(by_name.engine_id.as_deref(), Some("greedy-v1"), "{name}");
+        assert_eq!(by_name.holder(), Some(account.as_str()), "{name}");
+        assert_eq!(by_name.display_name, as_bot.display_name, "{name}");
+        assert!(by_name.invitation.is_none(), "{name}");
+        assert!(by_name.invited_email().is_none(), "{name}");
+
+        // And at creation.
+        let rows = invitation_rows(&state).await;
+        let created: api::game::GameStateDto = super::tests::read_json(
+            send_json_auth(
+                app.clone(),
+                Method::POST,
+                "/games",
+                Some(&token),
+                &create_naming(name.trim()),
+            )
+            .await,
+        )
+        .await;
+        let made = state.read_game(&created.id).await.unwrap();
+        let seat = &made.seats()[1];
+        assert_eq!(seat.state, SeatState::Claimed, "{name}");
+        assert_eq!(seat.kind, api::SeatKind::Engine, "{name}");
+        assert_eq!(seat.engine_id.as_deref(), Some("greedy-v1"), "{name}");
+        assert_eq!(seat.holder(), Some(account.as_str()), "{name}");
+        assert_eq!(seat.display_name, as_bot.display_name, "{name}");
+        assert!(seat.invitation.is_none(), "{name}");
+        assert_eq!(invitation_rows(&state).await, rows, "no invitation row");
+    }
+}
+
+/// The game with a bot named by name starts, and the bot plays its turn as a
+/// bot seat does, on both routes.
+#[tokio::test]
+async fn a_bot_seated_by_name_plays_its_turn() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = super::tests::register_player(app.clone(), "Alice").await;
+    let token = alice.session_token.clone();
+
+    // At creation.
+    let created: api::game::GameStateDto = super::tests::read_json(
+        send_json_auth(
+            app.clone(),
+            Method::POST,
+            "/games",
+            Some(&token),
+            &create_naming("greedy-v1 (bot)"),
+        )
+        .await,
+    )
+    .await;
+    // By a seat added to a game of Alice's alone.
+    let mut one = create_naming("Alice");
+    one.seats.truncate(1);
+    one.seats.push(api::CreateSeatRequest {
+        kind: api::SeatKind::Human,
+        display_name: "Open".to_string(),
+        engine_id: None,
+        claim: Some(api::SeatClaim::Open),
+    });
+    let added: api::game::GameStateDto = super::tests::read_json(
+        send_json_auth(app.clone(), Method::POST, "/games", Some(&token), &one).await,
+    )
+    .await;
+    accepted(
+        send_add_seat(
+            app.clone(),
+            &token,
+            &added.id,
+            NewSeatDto::ByName {
+                display_name: "greedy-v1 (bot)".to_string(),
+            },
+        )
+        .await,
+    )
+    .await;
+    // The open seat has no taker: withdraw it so the game can start.
+    accepted(send_withdraw(app.clone(), &token, &added.id, 1).await).await;
+
+    for id in [&created.id, &added.id] {
+        accepted(send_start(app.clone(), &token, id).await).await;
+        let seat = state
+            .read_game(id)
+            .await
+            .unwrap()
+            .seats()
+            .iter()
+            .find(|seat| seat.kind == api::SeatKind::Engine)
+            .unwrap()
+            .id;
+        assert!(state.bots.is_running(id, seat));
+        super::tests_bots::play_seat_zero_until(&state, id, &token, "the bot has moved", |game| {
+            game.moves.iter().any(|record| record.seat_number != 0)
+        })
+        .await;
+    }
+}
+
+/// A bot's account the list does not name is refused with 400 on both routes,
+/// naming the account, and nothing is made or added. A person's name still
+/// succeeds.
+#[tokio::test]
+async fn a_seat_named_for_an_unlisted_bots_account_is_refused_by_both_routes() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
     persistence::create_bot_player(&state.db, "unlisted", "Fred (bot)")
@@ -697,13 +870,7 @@ async fn a_seat_named_for_a_bots_account_is_refused_by_both_routes_listed_or_not
         .await
         .unwrap();
 
-    // A listed bot's account, an unlisted one's, and each in another case.
-    for name in [
-        "greedy-v1 (bot)",
-        "Fred (bot)",
-        "FRED (BOT)",
-        "Greedy-V1 (Bot)",
-    ] {
+    for name in ["Fred (bot)", "FRED (BOT)"] {
         let error = super::tests_send::refused(
             send_add_seat(
                 app.clone(),
@@ -719,40 +886,22 @@ async fn a_seat_named_for_a_bots_account_is_refused_by_both_routes_listed_or_not
         )
         .await;
         assert!(error.sentence().contains(name), "{}", error.sentence());
+        assert!(
+            error.sentence().contains("no bot run here"),
+            "{}",
+            error.sentence()
+        );
 
         let created = send_json_auth(
             app.clone(),
             Method::POST,
             "/games",
             Some(&token),
-            &api::CreateGameRequest {
-                seats: vec![
-                    api::CreateSeatRequest {
-                        kind: api::SeatKind::Human,
-                        display_name: "Alice".to_string(),
-                        engine_id: None,
-                        claim: Some(api::SeatClaim::Creator),
-                    },
-                    api::CreateSeatRequest {
-                        kind: api::SeatKind::Human,
-                        display_name: "Invitee".to_string(),
-                        engine_id: None,
-                        claim: Some(api::SeatClaim::Named {
-                            display_name: name.to_string(),
-                        }),
-                    },
-                ],
-                seed: Some(1),
-                variant: None,
-                language: None,
-                board_layout: None,
-                move_time_limit_seconds: None,
-            },
+            &create_naming(name),
         )
         .await;
         super::tests_send::refused(created, 400, Reason::BotNotInvitable).await;
     }
-    // Nothing was made or added by any of them.
     assert_eq!(
         state
             .read_game(&waiting.game.id)

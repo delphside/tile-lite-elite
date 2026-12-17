@@ -611,7 +611,7 @@ impl GameSession {
                 GameMessage::InvitationDeclined { seat } => {
                     self.decline_invitation(seat, &sender)?
                 }
-                GameMessage::SeatWithdrawn { seat } => self.withdraw_seat(seat, &sender)?,
+                GameMessage::SeatWithdrawn { seat } => self.withdraw_seat(seat)?,
                 GameMessage::KeepRequested => match self.status {
                     GameStatus::Waiting => GameEvent::KeepRequested,
                     // A game that never started cannot be kept as started.

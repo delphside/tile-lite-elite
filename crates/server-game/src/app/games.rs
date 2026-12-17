@@ -153,26 +153,41 @@ fn list_relationship(
     (shown > 0).then_some((GameRelationship::Participant, None))
 }
 
-/// **Interim, pending the owner's answer on inviting a bot by name** (design
-/// authority, 2026-12-14): a seat named by name that resolves to a bot's
-/// account, listed or not (by its credentials, `is_bot`), is refused on both
-/// routes that name one (`POST /games` and a `seat_added` message), because a
-/// bot can never answer an invitation and the seat would wait for ever. A seat
-/// by email cannot resolve to a bot, which has no address. If the owner picks
-/// "seat a listed bot", that replaces this refusal for listed bots.
-pub(crate) fn refuse_a_bot_by_name(
+/// The bot a seat by name names, where it names one (71-04, *How a seat is
+/// filled*), for both routes that name a seat (`POST /games` and a
+/// `seat_added` message).
+///
+/// `None` for an account that is not a bot's: its seat is invited. A bot's
+/// account that the server runs from its list is that bot, whose seat is its
+/// own at once, as a bot seat added by its name is; a bot's account the list
+/// does not name is refused, since nothing would play the seat. A seat by
+/// email cannot name a bot, which has no address.
+pub(crate) fn bot_named_by_name<'a>(
+    state: &'a AppState,
     player: &persistence::PlayerRecord,
     display_name: &str,
-) -> Result<(), ApiProblem> {
-    if player.is_bot() {
-        return Err(ApiProblem::new(
-            Reason::BotNotInvitable,
-            format!(
-                "'{display_name}' is a bot's account, which cannot answer an invitation: add a bot seat instead, where the bot is run here"
-            ),
-        ));
+) -> Result<Option<&'a ListedBot>, ApiProblem> {
+    if !player.is_bot() {
+        return Ok(None);
     }
-    Ok(())
+    state
+        .bot_list
+        .by_account(&player.id)
+        .map(Some)
+        .ok_or_else(|| {
+            ApiProblem::new(
+                Reason::BotNotInvitable,
+                format!("'{display_name}' is a bot's account, and no bot run here plays it"),
+            )
+        })
+}
+
+/// The name a listed bot's seat shows: its engine's, else the account's.
+pub(crate) fn bot_seat_name(state: &AppState, bot: &ListedBot) -> String {
+    state.engines.find(&bot.engine_id).map_or_else(
+        || bot.display_name.clone(),
+        |engine| engine.metadata().name.clone(),
+    )
 }
 
 pub(crate) async fn create_game(
@@ -225,6 +240,8 @@ pub(crate) async fn create_game(
     // Resolve every named invitee up front, before creating anything, so a
     // typo'd name fails cleanly instead of leaving a half-built game behind.
     let mut named_invitees: HashMap<u8, persistence::PlayerRecord> = HashMap::new();
+    // A name that is a listed bot's account is that bot's seat (71-04).
+    let mut named_bots: HashMap<u8, ListedBot> = HashMap::new();
     for (seat_number, seat) in request.seats.iter().enumerate() {
         if let Some(api::SeatClaim::Named { display_name }) = &seat.claim {
             let player = persistence::get_player_by_name(&state.db, display_name)
@@ -236,7 +253,9 @@ pub(crate) async fn create_game(
                         format!("No player named '{display_name}'"),
                     )
                 })?;
-            refuse_a_bot_by_name(&player, display_name)?;
+            if let Some(bot) = bot_named_by_name(&state, &player, display_name)? {
+                named_bots.insert(seat_number as u8, bot.clone());
+            }
             named_invitees.insert(seat_number as u8, player);
         }
     }
@@ -310,6 +329,17 @@ pub(crate) async fn create_game(
                 ),
                 (api::SeatKind::Human, Some(api::SeatClaim::Email { email })) => {
                     Seat::invited(Invitation::ByEmail { email }, display_name)
+                }
+                (api::SeatKind::Human, Some(api::SeatClaim::Named { .. }))
+                    if named_bots.contains_key(&(seat_number as u8)) =>
+                {
+                    let bot = &named_bots[&(seat_number as u8)];
+                    Seat::claimed(
+                        Some(bot.account.clone()),
+                        bot_seat_name(&state, bot),
+                        api::SeatKind::Engine,
+                        Some(bot.engine_id.clone()),
+                    )
                 }
                 (api::SeatKind::Human, Some(api::SeatClaim::Named { .. })) => {
                     let player = PlayerId(

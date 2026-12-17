@@ -127,10 +127,7 @@ async fn resolve(
                 })?;
                 Resolved {
                     player: Some(bot.account.clone()),
-                    display_name: state.engines.find(&bot.engine_id).map_or_else(
-                        || bot.display_name.clone(),
-                        |engine| engine.metadata().name.clone(),
-                    ),
+                    display_name: super::games::bot_seat_name(state, bot),
                     engine_id: Some(bot.engine_id.clone()),
                 }
             }
@@ -144,7 +141,15 @@ async fn resolve(
                             format!("No player named '{display_name}'"),
                         )
                     })?;
-                super::games::refuse_a_bot_by_name(&player, display_name)?;
+                // A listed bot's account is that bot's seat, resolved as a bot
+                // seat is: `add_seat` seats whoever carries an engine as it.
+                if let Some(bot) = super::games::bot_named_by_name(state, &player, display_name)? {
+                    return Ok(Some(Resolved {
+                        player: Some(bot.account.clone()),
+                        display_name: super::games::bot_seat_name(state, bot),
+                        engine_id: Some(bot.engine_id.clone()),
+                    }));
+                }
                 Resolved {
                     player: Some(PlayerId(player.id)),
                     display_name: player.display_name,

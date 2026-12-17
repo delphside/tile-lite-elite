@@ -65,7 +65,16 @@ impl GameSession {
             ),
             NewSeat::ByName { .. } => {
                 let player = lookup.player.ok_or_else(missing)?;
-                if Some(&player) == creator.as_ref() {
+                // A listed bot's account named by name is that bot's seat,
+                // claimed, as a bot seat is (71-04); only a bot has an engine.
+                if lookup.engine_id.is_some() {
+                    Seat::claimed(
+                        Some(player),
+                        lookup.display_name,
+                        SeatKind::Engine,
+                        lookup.engine_id,
+                    )
+                } else if Some(&player) == creator.as_ref() {
                     Seat::claimed(Some(player), lookup.display_name, SeatKind::Human, None)
                 } else {
                     Seat::invited(Invitation::ByName { player }, lookup.display_name)
@@ -94,14 +103,10 @@ impl GameSession {
     /// in the roster, keeping whoever it names, until the start drops it, and
     /// is never sent again.
     ///
-    /// A player withdrawing from their own seat hides the game from their
-    /// list in the same change (#105); the creator's withdrawal does not, and
-    /// nor does the creator's withdrawing their own.
-    pub(super) fn withdraw_seat(
-        &mut self,
-        id: SeatId,
-        sender: &PlayerId,
-    ) -> Result<GameEvent, ApplyError> {
+    /// The seat is hidden in the same change, so the game leaves its player's
+    /// list at once, whoever sent the withdrawal (DEL-5; #105). The creator's
+    /// own seat is the exception: the game stays in their list.
+    pub(super) fn withdraw_seat(&mut self, id: SeatId) -> Result<GameEvent, ApplyError> {
         if self.status != GameStatus::Waiting {
             return Err(ApplyError::SeatChangeAfterStart(SeatChange::Withdraw));
         }
@@ -114,10 +119,9 @@ impl GameSession {
         if seat.is_spent() {
             return Err(ApplyError::SeatSpent);
         }
-        let sender = sender.0.as_str();
-        let by_its_player = seat.holder() == Some(sender) && Some(sender) != creator;
+        let creators_own = seat.player.as_ref().map(|player| player.0.as_str()) == creator;
         seat.state = SeatState::Withdrawn;
-        if by_its_player {
+        if !creators_own {
             seat.hidden_by_player = true;
         }
         Ok(GameEvent::SeatWithdrawn { seat: id })
@@ -573,7 +577,7 @@ mod tests {
     // ---- withdrawing a seat ------------------------------------------------
 
     #[test]
-    fn the_creator_withdrawing_a_seat_spends_it_and_keeps_it_and_its_name() {
+    fn the_creator_withdrawing_a_seat_spends_it_keeps_its_name_and_hides_it() {
         let mut game = creators_game();
         let id = add_named(&mut game, "bob");
         let (version, turn) = (game.version(), game.turn());
@@ -591,8 +595,8 @@ mod tests {
         );
         assert_eq!(seat.holder(), None);
         assert!(
-            !seat.hidden_by_player,
-            "the creator's withdrawal hides nothing"
+            seat.hidden_by_player,
+            "the creator's withdrawal takes the game off the player's list (DEL-5)"
         );
         assert_eq!(game.seats().len(), 2);
     }

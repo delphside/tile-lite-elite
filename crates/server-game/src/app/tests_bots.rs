@@ -277,7 +277,7 @@ async fn a_bots_link_for_one_seat_cannot_move_its_accounts_other_seat() {
 }
 
 /// Plays the person's seat 0 whenever it is on turn, until `done` holds.
-async fn play_seat_zero_until(
+pub(super) async fn play_seat_zero_until(
     state: &AppState,
     game_id: &str,
     token: &str,

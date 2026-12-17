@@ -92,6 +92,8 @@ impl GameSession {
         };
         seat.player = Some(addressee);
         seat.state = SeatState::Declined;
+        // The game leaves the addressee's list in the same change (DEL-5).
+        seat.hidden_by_player = true;
         Ok(GameEvent::InvitationDeclined { seat: id })
     }
 
@@ -452,6 +454,7 @@ mod tests {
         assert!(seat.is_spent());
         assert_eq!(seat.player, Some(player("bob")), "who said no is kept");
         assert_eq!(seat.holder(), None, "and holds nothing");
+        assert!(seat.hidden_by_player, "the game leaves their list (DEL-5)");
 
         // Declined is terminal (GAME-9).
         let before = snapshot(&game);
