@@ -177,7 +177,7 @@ images = ["server", "web"]
 payload_image = "server"
 join = ["docker-compose.yml", "Caddyfile"]
 # What a failed first deploy on an adopted host prints.
-fallback = "see docs/4.3.3, Roll back a first Turpin deploy"
+fallback = "see docs/4.3.12, Roll back a first Turpin deploy"
 
 [turpin.build]
 # Build arguments, each taken from a value of the build (`SHORT_SHA` is the
