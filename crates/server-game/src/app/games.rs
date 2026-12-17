@@ -2,12 +2,12 @@ use super::*;
 use api::game::{GameRelationship, GameStateDto, GameSummaryDto, SeatDto};
 
 /// **The caller's games** (`GET /games`): the games where a seat names them
-/// (held, or declined or withdrawn, as 71-03's `Hide` row lets them hide it)
-/// until they hide it, the games they created (until they hide them once
-/// over, whatever they did with their own seat), and the games where a seat
-/// is `Invited` with them as its addressee. A seat the creator withdraws keeps
-/// its game in its player's list until that player hides it (#105); a player's
-/// own withdrawal hides it in the same change, so it leaves their list at once.
+/// and is not hidden (a seat they hold, or held at the start, until they hide
+/// it), the games they created (until they hide them once over, whatever they
+/// did with their own seat), and the games where a seat is `Invited` with them
+/// as its addressee. A seat declined or withdrawn, by its player or the
+/// creator, is hidden by that change, except the creator's own, so the game
+/// leaves that player's list at once (#105).
 ///
 /// Each is the caller's own view of the game, without its board, racks, moves
 /// and chat (`GameSummaryDto`), so the list shows what the game does and no
@@ -100,11 +100,10 @@ pub(crate) async fn list_games(
 /// A seat names the caller while they hold it (`Claimed`, `Playing`,
 /// `Departed`) and after they said no or walked away (`Declined`,
 /// `Withdrawn`); it keeps the game in their list until its `hidden_by_player`
-/// is set, which `Hide` does and a player's own withdrawal does at once. So
-/// the creator's withdrawal of a player's seat leaves the game where it was.
-/// The game's creator is the exception: whatever happens to their own seat,
-/// the game stays in their list until it is over and they hide it, with their
-/// own seat or none.
+/// is set, which `Hide` does and a decline or withdrawal does at once, so a
+/// spent seat is not shown. The game's creator is the exception: whatever
+/// happens to their own seat, the game stays in their list until it is over
+/// and they hide it, with their own seat or none.
 /// Nothing here reads another account's seats, so no other list moves.
 fn list_relationship(
     game: &GameSession,

@@ -360,13 +360,15 @@ pub(super) fn seats_from_legacy(game: &LegacyGame<'_>, old: Vec<LegacyParticipan
                     p.player_id.clone().map(PlayerId),
                 )
             };
+            // A decline hides the seat from its player now, as it did not then.
+            let hidden_by_player = p.removed_by_player || matches!(state, SeatState::Declined);
             Seat {
                 id: SeatId(index as u32),
                 number: p.seat_number,
                 player,
                 invitation,
                 state,
-                hidden_by_player: p.removed_by_player,
+                hidden_by_player,
                 reminder_sent_turn: p.reminder_sent_turn,
                 kind: p.kind,
                 display_name: p.display_name,
@@ -778,6 +780,10 @@ mod tests {
             session_from_snapshot_json_with(&json, &rows, &names_of(&[("dave", "seat 2")]))
                 .unwrap();
         assert_eq!(genuine.seats()[2].state, SeatState::Declined);
+        assert!(
+            genuine.seats()[2].hidden_by_player,
+            "a declined seat is hidden from its player, as a decline hides it now"
+        );
         assert_eq!(genuine.seats()[2].player, Some(PlayerId("dave".into())));
 
         // A player nobody could name (the account is gone) is not believed.

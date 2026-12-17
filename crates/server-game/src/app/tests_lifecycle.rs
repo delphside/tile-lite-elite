@@ -2155,7 +2155,7 @@ async fn a_spent_seat_takes_the_game_off_its_players_list_and_the_creators_own_d
     let app = build_router(state.clone());
     let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
     let alice = &waiting.alice.session_token;
-    let bob = &super::tests::register_player(app.clone(), "Carol")
+    let carol = &super::tests::register_player(app.clone(), "Carol")
         .await
         .session_token;
     let id = &waiting.game.id;
@@ -2182,14 +2182,19 @@ async fn a_spent_seat_takes_the_game_off_its_players_list_and_the_creators_own_d
         .await,
     )
     .await;
-    assert!(listed(bob.clone()).await, "an unanswered invitee has it");
+    assert!(listed(carol.clone()).await, "an unanswered invitee has it");
 
     accepted(send_withdraw(app.clone(), alice, id, 2).await).await;
-    assert!(!listed(bob.clone()).await, "the creator spent his seat");
+    assert!(!listed(carol.clone()).await, "the creator spent his seat");
     assert_eq!(
-        super::tests::send_empty_auth(app.clone(), Method::GET, &format!("/games/{id}"), Some(bob))
-            .await
-            .status(),
+        super::tests::send_empty_auth(
+            app.clone(),
+            Method::GET,
+            &format!("/games/{id}"),
+            Some(carol)
+        )
+        .await
+        .status(),
         StatusCode::FORBIDDEN
     );
 
@@ -2206,7 +2211,7 @@ async fn a_spent_seat_shuts_its_player_out_of_the_game_unless_creator_or_seated_
     let waiting = super::tests::create_two_human_game_waiting(app.clone()).await;
     let alice = &waiting.alice.session_token;
     let held = &waiting.bob.session_token;
-    let bob = &super::tests::register_player(app.clone(), "Carol")
+    let carol = &super::tests::register_player(app.clone(), "Carol")
         .await
         .session_token;
     let id = &waiting.game.id;
@@ -2236,18 +2241,22 @@ async fn a_spent_seat_shuts_its_player_out_of_the_game_unless_creator_or_seated_
 
     // Declined.
     by_name(app.clone(), alice.clone(), id.clone()).await;
-    assert_eq!(open(bob.clone()).await, StatusCode::OK, "invited");
-    accepted(send_decline(app.clone(), bob, id, 2).await).await;
-    assert_eq!(open(bob.clone()).await, StatusCode::FORBIDDEN, "declined");
+    assert_eq!(open(carol.clone()).await, StatusCode::OK, "invited");
+    accepted(send_decline(app.clone(), carol, id, 2).await).await;
+    assert_eq!(open(carol.clone()).await, StatusCode::FORBIDDEN, "declined");
 
     // Withdrawn by the player, and by the creator.
     by_name(app.clone(), alice.clone(), id.clone()).await;
-    accepted(send_accept(app.clone(), bob, id, 3).await).await;
-    accepted(send_withdraw(app.clone(), bob, id, 3).await).await;
-    assert_eq!(open(bob.clone()).await, StatusCode::FORBIDDEN, "withdrew");
+    accepted(send_accept(app.clone(), carol, id, 3).await).await;
+    accepted(send_withdraw(app.clone(), carol, id, 3).await).await;
+    assert_eq!(open(carol.clone()).await, StatusCode::FORBIDDEN, "withdrew");
     by_name(app.clone(), alice.clone(), id.clone()).await;
     accepted(send_withdraw(app.clone(), alice, id, 4).await).await;
-    assert_eq!(open(bob.clone()).await, StatusCode::FORBIDDEN, "withdrawn");
+    assert_eq!(
+        open(carol.clone()).await,
+        StatusCode::FORBIDDEN,
+        "withdrawn"
+    );
 
     // Another seat held: Bob holds one and declines a second.
     accepted(
