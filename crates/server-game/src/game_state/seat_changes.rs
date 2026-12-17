@@ -228,9 +228,9 @@ impl GameSession {
     /// game for its creator. Only once they are no longer playing in it: their
     /// seat is declined, withdrawn or departed, or the game is over. The
     /// creator's hide once the game is over, with their own seat or with none,
-    /// marks the game as well, so it leaves their list; before it is over a
-    /// creator's seat-hide hides only that seat. It changes nobody's view, so
-    /// no counter moves.
+    /// marks the game as well and hides each of their own spent seats, so it
+    /// leaves their list; before it is over a creator's seat-hide hides only
+    /// that seat. It changes nobody's view, so no counter moves.
     pub(super) fn hide(
         &mut self,
         seat: Option<SeatId>,
@@ -257,6 +257,20 @@ impl GameSession {
         }
         if over && (seat.is_none() || by_creator) {
             self.removed_by_creator = true;
+        }
+        if over && by_creator {
+            // The creator's own spent seats go with the game, so none of
+            // them keeps it on their list.
+            for held in &mut self.seats {
+                if held.player.as_ref() == Some(sender)
+                    && matches!(
+                        held.state,
+                        SeatState::Declined | SeatState::Withdrawn | SeatState::Departed { .. }
+                    )
+                {
+                    held.hidden_by_player = true;
+                }
+            }
         }
         Ok(GameEvent::SeatHidden { seat })
     }
@@ -796,6 +810,21 @@ mod tests {
         send_as(&mut game, "alice", GameMessage::Abort).unwrap();
         send_as(&mut game, "alice", GameMessage::Hide { seat: None }).unwrap();
         assert!(game.removed_by_creator());
+    }
+
+    #[test]
+    fn a_creator_hiding_with_no_seat_also_hides_their_own_spent_seat() {
+        let mut game = creators_game();
+        send_as(
+            &mut game,
+            "alice",
+            GameMessage::SeatWithdrawn { seat: SeatId(0) },
+        )
+        .unwrap();
+        send_as(&mut game, "alice", GameMessage::Abort).unwrap();
+        send_as(&mut game, "alice", GameMessage::Hide { seat: None }).unwrap();
+        assert!(game.removed_by_creator());
+        assert!(game.seat(SeatId(0)).unwrap().hidden_by_player);
     }
 
     #[test]

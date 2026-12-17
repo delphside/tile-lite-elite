@@ -441,6 +441,36 @@ async fn a_creator_who_withdrew_and_hid_their_seat_still_has_the_game_after_the_
     assert_eq!(game.relationships().await[0], Some(Creator));
 }
 
+/// A creator who withdrew their own seat, then aborted the game and hid it
+/// with no seat, no longer has it listed: the hide takes their spent seat too.
+#[tokio::test]
+async fn a_creator_who_withdrew_their_seat_and_hides_an_aborted_game_with_no_seat_loses_it() {
+    let game = invited_game().await;
+    accepted(
+        send_withdraw(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            ALICE_SEAT,
+        )
+        .await,
+    )
+    .await;
+    accepted(send_abort(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    assert_eq!(game.relationships().await[0], Some(Creator));
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[0], None);
+}
+
 /// A decliner's game is off their list from the decline, and stays off at the
 /// start, which drops the spent seats.
 #[tokio::test]

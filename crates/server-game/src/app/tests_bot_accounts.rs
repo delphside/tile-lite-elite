@@ -738,7 +738,7 @@ async fn a_seat_named_for_a_listed_bot_is_its_bot_seat_claimed_with_no_invitatio
                 &token,
                 &waiting.game.id,
                 NewSeatDto::ByName {
-                    display_name: name.trim().to_string(),
+                    display_name: name.to_string(),
                 },
             )
             .await,
@@ -762,7 +762,7 @@ async fn a_seat_named_for_a_listed_bot_is_its_bot_seat_claimed_with_no_invitatio
                 Method::POST,
                 "/games",
                 Some(&token),
-                &create_naming(name.trim()),
+                &create_naming(name),
             )
             .await,
         )
