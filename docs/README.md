@@ -15,6 +15,7 @@ programme-wide numbering
 | test or release | [4.3.3 Testing, CI and release](4.3.3-testing-ci-and-release.md), and the test policy in [1.9](https://github.com/delphside/programme/blob/main/docs/1.9-testing-standards.md) |
 | roll back, ship an emergency change or diagnose a failing step | [4.3.6 When a release goes wrong](4.3.6-when-a-release-goes-wrong.md) |
 | operate production | [4.3.4 Production environment and operations](4.3.4-production-environment.md) |
+| read the logs or respond to an alarm | [4.3.14 Logging, monitoring and alerting](4.3.14-logging-monitoring-and-alerting.md) |
 | take, check or restore a backup | [4.3.9 Backups and restores](4.3.9-backups-and-restores.md) |
 | raise, plan or ship a change | [1.2 The change lifecycle](https://github.com/delphside/programme/blob/main/docs/1.2-change-lifecycle.md), and the one-page rules in [`CLAUDE.md`](../CLAUDE.md) |
 | find a script | [4.3.0 Tools](4.3.0-tools.md) for the application's, [1.1 Programme tooling](https://github.com/delphside/programme/blob/main/docs/1.1-programme-tooling.md) for the programme's |
@@ -73,7 +74,7 @@ programme-wide numbering
   to type to take a change from a commit to production
 - [4.3.4 Production environment and operations](4.3.4-production-environment.md)
   — the running system: container topology, secrets, admin CLI, inspecting
-  the database, logging, monitoring and changing production configuration
+  the database and changing production configuration
 - [4.3.5 Word lists and dictionaries](4.3.5-word-lists-and-dictionaries.md) —
   how a published word list becomes the trie the engine searches, and the
   runbooks for changing the mature list or the denylist
@@ -81,9 +82,8 @@ programme-wide numbering
   rolling back, an emergency change, the read-only diagnostics and what to do
   when a release step fails
 - [4.3.7 How testing and release work](4.3.7-how-testing-and-release-work.md)
-  — the environments, the tests, CI, version numbers, how Turpin and the
-  fallback `deploy.sh` ship an image, what `verify.sh` checks and how a change
-  is merged
+  — the environments, the tests, CI, version numbers, how Turpin ships an
+  image, what `verify.sh` checks and how a change is merged
 - [4.3.8 Building and maintaining a host](4.3.8-building-and-maintaining-a-host.md)
   — building this application's stack on a production or rehearsal host,
   and keeping the application current
@@ -95,6 +95,14 @@ programme-wide numbering
   performance, and reading a run
 - [4.3.11 Benchmark run](4.3.11-benchmark-run.md) — the runbook for the
   `benchmark-run` activity on rehearsal and production
+- [4.3.12 The fallback deploy](4.3.12-the-fallback-deploy.md) — how
+  `deploy.sh` ships an image, and rolling a host back from its first Turpin
+  deploy; retires with the fallback
+- [4.3.13 Branches](4.3.13-branches.md) — steps 1.8 to 1.10 of 4.3.3's
+  pipeline: keeping a release branch current, landing a branch on `main` and
+  deleting it
+- [4.3.14 Logging, monitoring and alerting](4.3.14-logging-monitoring-and-alerting.md)
+  — what production logs, its metrics and alarms, and responding to an alarm
 
 ## 4.4 Reference
 

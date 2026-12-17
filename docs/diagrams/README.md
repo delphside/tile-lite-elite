@@ -1,18 +1,19 @@
 # Diagram sources
 
-The Mermaid sources of the pre-rendered diagrams, how to re-render them and the
-conventions every Tile Lite Elite diagram follows, inline or here.
+This folder holds the Mermaid sources of the pre-rendered diagrams. This page
+also says how to re-render them and the conventions every Tile Lite Elite
+diagram follows, inline or here.
 
 | Diagram | Source | Shows | Used in |
 | --- | --- | --- | --- |
-| [`release-flow.svg`](release-flow.svg) | [`release-flow.mmd`](release-flow.mmd) | the release runbook's steps as numbered arrows between the environments and the repositories | [4.3.3](../4.3.3-testing-ci-and-release.md#the-pipeline) |
-| [`flavour-a-pre-approved.svg`](flavour-a-pre-approved.svg), [`flavour-b-repository-change.svg`](flavour-b-repository-change.svg), [`flavour-c-single-delivery-release.svg`](flavour-c-single-delivery-release.svg), [`flavour-d-multi-delivery-release.svg`](flavour-d-multi-delivery-release.svg) | [`flavour-a-pre-approved.mmd`](flavour-a-pre-approved.mmd), [`flavour-b-repository-change.mmd`](flavour-b-repository-change.mmd), [`flavour-c-single-delivery-release.mmd`](flavour-c-single-delivery-release.mmd), [`flavour-d-multi-delivery-release.mmd`](flavour-d-multi-delivery-release.mmd) | the steps each shape of delivery runs | [4.3.3](../4.3.3-testing-ci-and-release.md#which-steps-each-shape-runs) |
+| [`release-flow.svg`](release-flow.svg) | [`release-flow.mmd`](release-flow.mmd) | the release runbook's steps as numbered arrows between the environments and the repositories, with the fallback's commands (`deploy.sh`, [4.3.12](../4.3.12-the-fallback-deploy.md)) | [4.3.3](../4.3.3-testing-ci-and-release.md#the-pipeline) |
+| [`flavour-a-pre-approved.svg`](flavour-a-pre-approved.svg), [`flavour-b-repository-change.svg`](flavour-b-repository-change.svg), [`flavour-c-single-delivery-release.svg`](flavour-c-single-delivery-release.svg), [`flavour-d-multi-delivery-release.svg`](flavour-d-multi-delivery-release.svg) | [`flavour-a-pre-approved.mmd`](flavour-a-pre-approved.mmd), [`flavour-b-repository-change.mmd`](flavour-b-repository-change.mmd), [`flavour-c-single-delivery-release.mmd`](flavour-c-single-delivery-release.mmd), [`flavour-d-multi-delivery-release.mmd`](flavour-d-multi-delivery-release.mmd) | the steps each shape of delivery runs; the two release shapes show the fallback's commands (`deploy.sh`, [4.3.12](../4.3.12-the-fallback-deploy.md)) | [4.3.3](../4.3.3-testing-ci-and-release.md#which-steps-each-shape-runs) |
 | [`version-lifecycle.svg`](version-lifecycle.svg) | [`version-lifecycle.mmd`](version-lifecycle.mmd) | where each version comes from, and the two comparisons a running tab makes | [4.4.1](../4.4.1-configuration.md) |
 | [`roadmap.svg`](roadmap.svg) | the board ([the roadmap](#the-roadmap)) | when work happens: workstreams as swimlanes, sequencing left to right | [4.1.5](../4.1.5-work-in-progress.md) |
 | [`mermaid-config.json`](mermaid-config.json) | itself | the render settings ([settings](#settings)) | none |
 
-The diagrams are process diagrams: they take none of the
-[views](#which-view-a-diagram-takes-and-saying-so).
+The release-flow and flavour diagrams are process diagrams: they take none of
+the [views](#which-view-a-diagram-takes-and-saying-so).
 
 ## Which view a diagram takes, and saying so
 
@@ -28,7 +29,7 @@ with five from other frameworks that C4 lacks:
 | Component | C4 | what is inside one container | [4.2.0](../4.2.0-design-map.md) |
 | Code | C4 | inside one component: the modules and functions that own its logic | none yet |
 | Deployment | C4 | which containers run on which infrastructure, per environment (physical) | [4.1.1](../4.1.1-architecture.md) |
-| Dynamic | C4 | how elements interact over time: a sequence or a collaboration | [4.1.2](../4.1.2-components-and-interactions.md), [4.3.4](../4.3.4-production-environment.md#monitoring-and-alerting)'s job-alert flow, [4.4.3](../4.4.3-api-schema.md#sequence-diagrams-every-endpoint-with-context)'s sequence diagrams |
+| Dynamic | C4 | how elements interact over time: a sequence or a collaboration | [4.1.2](../4.1.2-components-and-interactions.md), [4.3.14](../4.3.14-logging-monitoring-and-alerting.md#monitoring-and-alerting)'s job-alert flow, [4.4.3](../4.4.3-api-schema.md#sequence-diagrams-every-endpoint-with-context)'s sequence diagrams |
 | Concurrency | Rozanski and Woods | what can run at the same time and how it is bounded: the semaphores, the sweeps, the scheduler | none yet |
 | Information | Rozanski and Woods | the data: what is stored, its shape and who owns it, and how it flows | [4.4.2](../4.4.2-database-schema.md)'s entity-relationship diagram, [4.4.4](../4.4.4-snapshot-json-schema.md)'s class diagram, [4.3.5](../4.3.5-word-lists-and-dictionaries.md#from-upstream-to-dictionary)'s data flow diagram |
 | State machine | UML | the lifecycle of one thing: its states and the transitions between them | none yet |
@@ -37,8 +38,7 @@ with five from other frameworks that C4 lacks:
 
 - **Information**: the data's structure is an entity-relationship diagram. Its
   flows go on the arrows of the other views, each arrow labelled with the data
-  it carries: a data transfer object (DTO), a row or an event. So the Container
-  and Component views show them without a diagram of their own. A separate
+  it carries: a data transfer object (DTO), a row or an event. A separate
   data flow diagram is the fallback, for the part of a system whose arrows
   carry too many flows to read.
 - **State machines** label a transition with the method or event that causes it,
@@ -53,15 +53,16 @@ with five from other frameworks that C4 lacks:
   Each step either causes a state machine transition or only reads state, and
   cites the [4.1.0](../4.1.0-rules.md) rules it exercises, so the end-to-end
   tests come from them.
-- **Code** is drawn only for a component with real rules in it, such as the game
-  service or the rules engine.
-- **Container and Deployment**: a missing environment shows only in a
-  Deployment view.
+- **Code** is drawn only for a component that enforces
+  [4.1.0](../4.1.0-rules.md) rules, such as the game service or the rules
+  engine.
+- **Container and Deployment**: an environment that lacks a container is drawn
+  in the Deployment view; a Container view is the same for every environment.
 - **Boxes**: a C4 view labels its boxes as the programme's
   [*Label each box in a diagram as C4 does*](https://github.com/delphside/programme/blob/main/docs/1.5-writing-documents.md#label-each-box-in-a-diagram-as-c4-does)
   says.
 
-### Change state
+## Change state
 
 **A diagram of a change colours every box by what happens to it**, in these
 classes. A *diagram of a change* is one in a change document that shows what the
@@ -112,7 +113,7 @@ classDef removed      fill:#ffebe9,stroke:#cf222e,color:#6e0a12
 
 A diagram that reads clearly with Mermaid's default layout, dagre, stays inline
 in its document, where GitHub renders it from source, and needs no rendering
-step. One that needs ELK is pre-rendered here ([settings](#settings)).
+step.
 
 ## Rendering
 
@@ -145,9 +146,8 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD/docs/diagrams":/data \
 
 ### The roadmap
 
-**`roadmap.svg` has no `.mmd`.** The board is its source.
-Regenerate it, and the block in [4.1.5](../4.1.5-work-in-progress.md) that
-embeds it, with:
+**The board is `roadmap.svg`'s source**, and there is no `.mmd`. Regenerate it,
+and the block in [4.1.5](../4.1.5-work-in-progress.md) that embeds it, with:
 
 ```bash
 programme/scripts/board/roadmap-diagram.py --write
@@ -174,7 +174,7 @@ line number and nothing on stderr; bisect the source to find the line.
   block.
 - A `gitGraph` branch name that starts with a digit is quoted:
   `branch "297-lockfile"`, as every `<issue>-short-name` branch is.
-- A `gitGraph` `merge` takes an `id:` or a `tag:`, not both.
+- A `gitGraph` `merge` takes at most one of `id:` or `tag:`.
 - `linkStyle`'s `color:` does not reach label text while `htmlLabels` is false.
 
 ## Design notes

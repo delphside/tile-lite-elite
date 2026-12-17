@@ -3,7 +3,7 @@
 This folder holds the versioned schema migrations, which sqlx's `Migrator`
 (`persistence::migrate`) runs at server startup, and which a deploy also
 runs as a step of its own
-([4.3.7 §8.1](../../../docs/4.3.7-how-testing-and-release-work.md#81-the-hooks)).
+([4.3.7 §7.1](../../../docs/4.3.7-how-testing-and-release-work.md#71-the-hooks)).
 
 Each schema change is one numbered file, from `0001_baseline.sql` on, applied
 in number order. The tables they create are in
