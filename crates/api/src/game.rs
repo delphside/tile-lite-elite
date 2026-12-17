@@ -343,8 +343,8 @@ pub enum GameRelationship {
     Participant,
     /// You created the game and hold no unhidden seat in it. The creator
     /// keeps the game in their list, whatever they do with their own seat,
-    /// until the game is over and they hide it, which hides their own spent
-    /// seats too.
+    /// until the game is over and they hide it, which hides their own seats
+    /// too.
     Creator,
     /// A seat in the game is `Invited` with you as its addressee.
     Invited,

@@ -611,3 +611,83 @@ async fn a_listed_game_carries_no_rack() {
         );
     }
 }
+
+/// Once the game is over, the creator's `Hide` with no seat takes it off their
+/// list whatever state their own seat is in: a seat they still hold, one they
+/// played to the end, or one they gave up.
+#[tokio::test]
+async fn a_creator_holding_a_claimed_seat_hides_an_aborted_game_with_no_seat() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_abort(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    assert!(
+        game.relationships().await[0].is_some(),
+        "listed until hidden"
+    );
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[0], None);
+}
+
+#[tokio::test]
+async fn a_creator_who_played_to_the_end_hides_the_game_with_no_seat() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    for (token, seat) in [(&game.bob.session_token, 1), (&game.carol.session_token, 2)] {
+        accepted(send_resign(game.app.clone(), token, &game.game_id, seat).await).await;
+    }
+    assert!(
+        game.relationships().await[0].is_some(),
+        "listed until hidden"
+    );
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[0], None);
+}
+
+#[tokio::test]
+async fn a_creator_who_resigned_hides_the_ended_game_with_no_seat() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    accepted(
+        send_resign(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            0,
+        )
+        .await,
+    )
+    .await;
+    accepted(send_resign(game.app.clone(), &game.bob.session_token, &game.game_id, 1).await).await;
+    assert!(
+        game.relationships().await[0].is_some(),
+        "listed until hidden"
+    );
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(game.relationships().await[0], None);
+}

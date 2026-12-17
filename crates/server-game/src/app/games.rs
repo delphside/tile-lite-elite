@@ -103,7 +103,7 @@ pub(crate) async fn list_games(
 /// is set, which `Hide` does and a decline or withdrawal does at once, so a
 /// spent seat is not shown. The game's creator is the exception: whatever
 /// happens to their own seat, the game stays in their list until it is over
-/// and they hide it, which hides their own spent seats too.
+/// and they hide it, which hides their own seats too.
 /// Nothing here reads another account's seats, so no other list moves.
 fn list_relationship(
     game: &GameSession,
@@ -144,7 +144,7 @@ fn list_relationship(
         return Some((GameRelationship::Invited, invitation_seat));
     }
     // The creator keeps the game until it is over and they hide it
-    // (`Hide`, which hides their own spent seats too): before that, hiding or
+    // (`Hide`, which hides their own seats too): before that, hiding or
     // withdrawing their own seat never takes it off their list.
     if game.creator_player_id.as_deref() == Some(caller.0.as_str()) && !game.removed_by_creator() {
         return Some((GameRelationship::Creator, None));

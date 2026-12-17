@@ -228,7 +228,7 @@ impl GameSession {
     /// game for its creator. Only once they are no longer playing in it: their
     /// seat is declined, withdrawn or departed, or the game is over. The
     /// creator's hide once the game is over, with their own seat or with none,
-    /// marks the game as well and hides each of their own spent seats, so it
+    /// marks the game as well and hides each of their own seats, so it
     /// leaves their list; before it is over a creator's seat-hide hides only
     /// that seat. It changes nobody's view, so no counter moves.
     pub(super) fn hide(
@@ -259,15 +259,10 @@ impl GameSession {
             self.removed_by_creator = true;
         }
         if over && by_creator {
-            // The creator's own spent seats go with the game, so none of
-            // them keeps it on their list.
+            // Every seat the creator holds or is named on goes with the game,
+            // so none of them keeps it on their list.
             for held in &mut self.seats {
-                if held.player.as_ref() == Some(sender)
-                    && matches!(
-                        held.state,
-                        SeatState::Declined | SeatState::Withdrawn | SeatState::Departed { .. }
-                    )
-                {
+                if held.player.as_ref() == Some(sender) {
                     held.hidden_by_player = true;
                 }
             }
