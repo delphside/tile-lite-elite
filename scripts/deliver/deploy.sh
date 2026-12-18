@@ -1020,8 +1020,8 @@ fi
 # the rule — "this commit is on the remote" — and pinning it to main was
 # stricter than that without saying so. It also blocked a legitimate case:
 # deploying a branch deliberately, to trial a change or to rehearse a
-# rollback with something you intend to abandon. A branch that has been pushed is just as reproducible as main;
-# what must never ship is a commit that exists only on this machine.
+# rollback with something you intend to abandon. A branch that has been pushed
+# is just as reproducible as main; what must never ship is a commit that exists only on this machine.
 #
 # `grep -v '\->'` drops the `origin/HEAD -> origin/main` symbolic line,
 # which is not a branch and would otherwise make any commit look reachable.
@@ -1040,8 +1040,9 @@ note_gate on-remote
 # and have not shipped. That is the intended state, and it is also a hazard at
 # exactly one moment: an emergency deploy of `main` ships every one of them
 # alongside the fix, and the person restoring service cannot audit what else is
-# there. `docs/4.3.6` §3 says to cut from the last released tag and apply the
-# one fix; this is what makes ignoring that visible at the point it is happening.
+# there. `docs/4.3.6` §3 says to cut from the commit production runs and apply
+# the one fix; this is what makes ignoring that visible at the point it is
+# happening.
 #
 # **Asked, not refused.** Production is down when this runs. A gate that stops
 # a restore because the record is untidy would be bypassed the first time it
@@ -1056,8 +1057,8 @@ if [[ -n "$EMERGENCY" && "$DEPLOY_ENV" == "production" ]]; then
                 | sed -n 's/.*"app_version":"[^+]*+\([^"]*\)".*/\1/p')"
   if [[ -n "$EMERG_LIVE" ]] && git cat-file -e "$EMERG_LIVE^{commit}" 2>/dev/null; then
     EMERG_EXTRA=""
-    # **Only what is also on `main`.** Cutting from the last `prod-*` tag — which
-    # is what 4.3.6 §3 now says to do — makes the fix itself a change
+    # **Only what is also on `main`.** Cutting from the commit production runs —
+    # which is what 4.3.6 §3 now says to do — makes the fix itself a change
     # production lacks, so counting everything flagged the emergency's own
     # commit and asked about it. A false positive at the worst possible moment,
     # found by walking the path on 2026-09-20 rather than by reading it.
@@ -1083,8 +1084,8 @@ if [[ -n "$EMERGENCY" && "$DEPLOY_ENV" == "production" ]]; then
       echo
       printf '%s' "$EMERG_EXTRA"
       echo
-      echo "    docs/4.3.6 §3: cut an emergency from the last released tag, not from main."
-      echo "      git switch --detach prod-<version> && <apply the fix> "
+      echo "    docs/4.3.6 §3: cut an emergency from the commit production runs, not from main."
+      echo "      git switch --detach <the commit in production's /health> && <apply the fix> "
       echo
       if [[ ! -t 0 ]]; then
         echo "error: refusing — an emergency carrying unreleased work, and no terminal to confirm at." >&2
@@ -1092,7 +1093,7 @@ if [[ -n "$EMERGENCY" && "$DEPLOY_ENV" == "production" ]]; then
       fi
       read -r -p "    Ship those too? [y/N] " REPLY_EMERG
       if [[ "$REPLY_EMERG" != "y" && "$REPLY_EMERG" != "Y" ]]; then
-        echo "    Stopped. Cut from the tag instead." >&2
+        echo "    Stopped. Cut from the commit production runs instead." >&2
         exit 1
       fi
     fi
@@ -1106,7 +1107,7 @@ echo "==> $TARGET_SHA confirmed on the remote ($REMOTE_BRANCHES)"
 # red run stopped nothing, and the only real check was whoever remembered
 # to run the suites by hand.
 #
-# Delegated to ci-status.sh so that the check made by hand at step 1.e and
+# Delegated to ci-status.sh so that the check made by hand (docs/4.3.3 §1.2) and
 # the one enforced here are the same code, and cannot answer differently.
 #
 # **Named run, not any run.** A production deploy ships what is on `main`, so
@@ -1123,8 +1124,8 @@ echo "==> $TARGET_SHA confirmed on the remote ($REMOTE_BRANCHES)"
 # run there: requiring it would refuse every rehearsal rather than every other
 # one.
 #
-# **An emergency is judged by its pull request's run.** It is cut from the last
-# `prod-*` tag, never from `main` (docs/4.3.6 §3), so its commit has no
+# **An emergency is judged by its pull request's run.** It is cut from the
+# commit production runs, never from `main` (docs/4.3.6 §3), so its commit has no
 # push-to-`main` run to wait for — and a branch push skips e2e. The pull
 # request's run is the one that exercises e2e against the branch, which is the
 # run the second gate below already reads; here it is required, with e2e, so
@@ -1236,8 +1237,8 @@ fi
 note_gate version
 
 # A patch release may not carry functional change — the rule and the reasoning
-# are in docs/4.3.7 §4.2, "Decide whether the app version moves". Checked here, before anything is
-# built, so a wrong version number costs a moment rather than a release. The
+# are in docs/4.3.7 §4.2, "Decide whether the app version moves". Checked
+# here, before anything is built, so a wrong version number costs a moment rather than a release. The
 # check passes whenever it cannot judge (no milestone, no `gh`, no network), so
 # it can only ever catch a mistake, never invent one.
 if (( IS_RELEASE )); then
@@ -1405,7 +1406,8 @@ note_gate milestone
 # this check, rehearsing commit A and then committing a "quick
 # fix" B before deploying would silently ship B untested — easy to do
 # without noticing, since deploy.sh has no other way to know the rehearsal host
-# wasn't re-run. See docs/4.3.3-testing-ci-and-release.md §1.5.
+# wasn't re-run. See the `rehearsal` gate in docs/4.3.12-the-fallback-deploy.md
+# §2.
 if [[ "$DEPLOY_REF" == "HEAD" ]]; then
   STAGING_CMD="./scripts/deliver/deploy-rehearsal.sh"
 else

@@ -200,7 +200,7 @@ ahead() {
   assert_output --partial "Skipping the rehearsal gate (emergency)"
 }
 
-# An emergency is cut from the last prod-* tag (docs/4.3.6 §3), so its commit
+# An emergency is cut from the commit production runs (docs/4.3.6 §3), so its commit
 # has no push-to-main run and its branch push skips e2e. The run that answers
 # for it is the pull request's, which does execute e2e against the branch.
 @test "an emergency is judged by its pull request's run, with e2e, and names it" {
@@ -284,12 +284,12 @@ scope_commits() {
 # The target is main itself, so its extra commits are on main by definition.
 # The fix-not-on-main case, the one the drill found, cannot be built from real
 # history without a branch that outlives the test.
-@test "an emergency carrying unreleased image changes names them, says to cut from the tag, and refuses" {
+@test "an emergency carrying unreleased image changes names them, says to cut from production's commit, and refuses" {
   scope_commits
   gates "$GREEN_MAIN" "$GREEN_JOBS" "$(all_current $IMG_OLD)" $IMG_NEW "DEPLOY_EMERGENCY=testing R3"
   assert_equal "$status" 1
   assert_output --partial "also ships image changes"
-  assert_output --partial "last released tag"
+  assert_output --partial "the commit production runs"
 }
 
 # The half that keeps it from becoming noise.

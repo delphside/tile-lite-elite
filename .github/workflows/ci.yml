@@ -218,12 +218,12 @@ jobs:
         run: cargo build -p tile-lite-elite-ui --target wasm32-unknown-unknown
 
   # End-to-end UI tests: build + run the preview Docker stack (the same images
-  # scripts/deliver/deploy.sh ships — so the fragile dx/wasm-bindgen packaging is done
+  # Turpin's build hook ships — so the fragile dx/wasm-bindgen packaging is done
   # inside the Dockerfile, not reproduced on the runner) and drive the real
   # client in a browser with Playwright. Heavier than `check` (a full image
-  # build), so it's gated to main pushes / PRs / manual runs, and only after
-  # `check` passes — no point burning a build if the code doesn't lint. See
-  # docs/4.3.7 §3 and e2e/README.md.
+  # build), so it's gated to verdict-branch pushes / PRs that reach the image /
+  # manual runs, and only after `check` passes — no point burning a build if
+  # the code doesn't lint. See docs/4.3.7 §3 and e2e/README.md.
   stamp:
     name: commit stamp (app/api versions)
     runs-on: ubuntu-latest
