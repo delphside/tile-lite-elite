@@ -9,10 +9,10 @@ run_log_start deploy-preview.sh "$@"
 
 # deploy-preview.sh — Build and run the preview stack locally (e.g. inside
 # WSL), using the exact same Dockerfile/build process as scripts/deliver/deploy.sh,
-# just without the ssh/scp hop to the real VM. The fallback for preview:
-# `turpin deploy preview SHA` deploys it (docs/4.3.3-testing-ci-and-release.md
-# §1.3), and this stays until the fallback retires
-# (docs/4.3.12-the-fallback-deploy.md).
+# just without the ssh/scp hop to the real VM. Superseded: preview is
+# deployed by `turpin deploy preview SHA` (docs/4.3.3-testing-ci-and-release.md
+# §1.3, which names what this script still does), and this stays as part of
+# the fallback until it retires (docs/4.3.12-the-fallback-deploy.md).
 #
 # Every mode builds a *fresh checkout of a commit* in a throwaway
 # `git worktree`, never the working tree — same principle as deploy.sh, and
@@ -90,7 +90,7 @@ usage: deploy-preview.sh                # build + (re)start preview from HEAD
 
 Builds and runs the preview stack locally from a fresh checkout of a
 commit, using the same Dockerfile as deploy.sh. See the header comment
-above and docs/4.3.12, "The fallback deploy".
+above and docs/4.3.3 §1.3, "Deploy to the preview environment".
 
 Refuses (exit 1) when:
   - 'at' is given with no ref

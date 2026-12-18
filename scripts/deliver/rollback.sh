@@ -152,7 +152,7 @@ if [[ -z "$SNAPSHOT" ]]; then
       echo
       echo '    Snapshots (newest first):'
       if ! ls snapshots/*.tgz > /dev/null 2>&1; then
-          echo '      (none yet — deploy.sh writes one before each deploy)'
+          echo '      (none yet — each deploy writes one before it starts)'
           exit 0
       fi
       ls -1t snapshots/*.tgz | while read -r f; do

@@ -8,8 +8,8 @@ set -euo pipefail
 # docs/4.3.7-how-testing-and-release-work.md §4.2: a `functional` issue in
 # the scope makes the release at least a minor.
 #
-# This checks rather than decides, deliberately. The version is chosen when the
-# release branch is created, with the scope in front of whoever chose it —
+# This checks rather than decides, deliberately. The version is set at the
+# release build (docs/4.3.3 §1.2.4), with the scope in front of whoever sets it —
 # earlier, and by someone who knows more, than any inference here could manage.
 # What the choice needs is something that notices when it was wrong, which is
 # the failure the old "edit Cargo.toml yourself afterwards" rule never got:
