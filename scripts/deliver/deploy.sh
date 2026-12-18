@@ -1021,7 +1021,8 @@ fi
 # stricter than that without saying so. It also blocked a legitimate case:
 # deploying a branch deliberately, to trial a change or to rehearse a
 # rollback with something you intend to abandon. A branch that has been pushed
-# is just as reproducible as main; what must never ship is a commit that exists only on this machine.
+# is just as reproducible as main; what must never ship is a commit that
+# exists only on this machine.
 #
 # `grep -v '\->'` drops the `origin/HEAD -> origin/main` symbolic line,
 # which is not a branch and would otherwise make any commit look reachable.
@@ -1125,9 +1126,8 @@ echo "==> $TARGET_SHA confirmed on the remote ($REMOTE_BRANCHES)"
 # one.
 #
 # **An emergency is judged by its pull request's run.** It is cut from the
-# commit production runs, never from `main` (docs/4.3.6 §3), so its commit has no
-# push-to-`main` run to wait for — and a branch push skips e2e. The pull
-# request's run is the one that exercises e2e against the branch, which is the
+# commit production runs, never from `main` (docs/4.3.6 §3), so its commit has
+# no push-to-`main` run to wait for. The pull request's run is the one that exercises e2e against the branch, which is the
 # run the second gate below already reads; here it is required, with e2e, so
 # that an emergency still cannot ship past a failing test. An emergency with no
 # pull request has no run that executed e2e, and waits here as a release waits
@@ -1238,8 +1238,8 @@ note_gate version
 
 # A patch release may not carry functional change — the rule and the reasoning
 # are in docs/4.3.7 §4.2, "Decide whether the app version moves". Checked
-# here, before anything is built, so a wrong version number costs a moment rather than a release. The
-# check passes whenever it cannot judge (no milestone, no `gh`, no network), so
+# here, before anything is built, so a wrong version number costs a moment
+# rather than a release. The check passes whenever it cannot judge (no milestone, no `gh`, no network), so
 # it can only ever catch a mistake, never invent one.
 if (( IS_RELEASE )); then
   "$REPO_DIR/scripts/deliver/check-release-version.sh" "$DEPLOYED_VERSION"
