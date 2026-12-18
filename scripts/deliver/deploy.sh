@@ -1127,8 +1127,9 @@ echo "==> $TARGET_SHA confirmed on the remote ($REMOTE_BRANCHES)"
 #
 # **An emergency is judged by its pull request's run.** It is cut from the
 # commit production runs, never from `main` (docs/4.3.6 §3), so its commit has
-# no push-to-`main` run to wait for. The pull request's run is the one that exercises e2e against the branch, which is the
-# run the second gate below already reads; here it is required, with e2e, so
+# no push-to-`main` run to wait for. The pull request's run is the one that
+# exercises e2e against the branch, which is the run the second gate below
+# already reads; here it is required, with e2e, so
 # that an emergency still cannot ship past a failing test. An emergency with no
 # pull request has no run that executed e2e, and waits here as a release waits
 # for its push to `main`. Found on the first emergency, 2026-10-02.
