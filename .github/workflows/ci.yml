@@ -130,7 +130,7 @@ jobs:
           --check
 
       # This repository's own Python tests, on the standard library's runner
-      # (docs/4.3.3 §2.4): checks of its own files in scripts/tests/test_*.py. The
+      # (docs/4.3.7 §2): checks of its own files in scripts/tests/test_*.py. The
       # board model's tests, and the programme scripts' and hooks', are the
       # programme repository's, run by its own CI (#485): a change to them reaches
       # this repository only by moving the `programme/` pin, which this job then
@@ -149,7 +149,7 @@ jobs:
       # ran, which is how two of them came to fail open and a third to refuse
       # every rehearsal for a day.
       #
-      # bats-core runs the shell tooling's tests (docs/4.3.3 §2.2), with the
+      # bats-core runs the shell tooling's tests (docs/4.3.7 §2), with the
       # standard bats-support and bats-assert helpers. None is on the image.
       # Every *.bats in the directory, not a list: the list CI once kept by
       # hand had lost three suites, including one a project's post-deployment
@@ -223,7 +223,7 @@ jobs:
   # client in a browser with Playwright. Heavier than `check` (a full image
   # build), so it's gated to main pushes / PRs / manual runs, and only after
   # `check` passes — no point burning a build if the code doesn't lint. See
-  # docs/4.3.3's runbook step 3 and e2e/README.md.
+  # docs/4.3.7 §3 and e2e/README.md.
   stamp:
     name: commit stamp (app/api versions)
     runs-on: ubuntu-latest
@@ -243,7 +243,7 @@ jobs:
       # `pull_request` event `github.sha` is GitHub's merge of the branch with
       # its base, and `before` is the branch's previous head — so the range
       # above took in everything on `main` the branch did not have. Found on
-      # 2026-10-02 by a branch cut from a `prod-*` tag (docs/4.3.3 §1.13): the
+      # 2026-10-02 by a branch cut from a `prod-*` tag (docs/4.3.6 §3): the
       # job reported a stampless commit from `main`, and would have refused
       # every emergency for a commit that was not the emergency's.
       - name: Check the version stamp on each new commit

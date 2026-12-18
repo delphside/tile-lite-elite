@@ -5,9 +5,8 @@ set -euo pipefail
 # *kind* of version for what is in it?
 #
 # A patch release may not carry functional change. The rule lives in
-# docs/4.3.3-testing-ci-and-release.md ("Releases are branches"): any
-# a `functional` issue in the scope makes it a minor,
-# and a minor is branched to rather than bumped into.
+# docs/4.3.7-how-testing-and-release-work.md §4.2: a `functional` issue in
+# the scope makes the release at least a minor.
 #
 # This checks rather than decides, deliberately. The version is chosen when the
 # release branch is created, with the scope in front of whoever chose it —
@@ -57,7 +56,7 @@ usage: check-release-version.sh <version> [previous-version]
 
 Checks whether <version> is the right kind of release given what its
 milestone contains: a patch may not carry functional change
-(docs/4.3.3, "Releases are branches").
+(docs/4.3.7 §4.2, "Decide whether the app version moves").
 
 Exits 1 (wrong) only when:
   - <version> is a patch bump over its predecessor, and the milestone
@@ -194,9 +193,10 @@ cat >&2 <<EOF
 
 A patch release may not carry functional change. Either:
 
-  - this belongs on a minor release branch — see docs/4.3.3,
-    "Releases are branches"; or
-  - the labels are wrong, and these are fixes rather than functionality.
+  - the version should be at least the next minor — see docs/4.3.7 §4.2,
+    "Decide whether the app version moves"; or
+  - the issues' "Type of change" is wrong, and these are fixes rather than
+    functionality.
 
 Nothing here is automatic on purpose: which of those it is, is a judgement.
 EOF

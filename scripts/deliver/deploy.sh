@@ -2,14 +2,15 @@
 set -euo pipefail
 
 # deploy.sh — Build the container images locally and ship them to the
-# deployment VM.
+# deployment VM. The fallback deploy: Turpin deploys every environment, and
+# this stays until it retires (#633), as docs/4.3.12-the-fallback-deploy.md says.
 #
 # Why not build on the VM: the Always Free shape this project runs on
 # (VM.Standard.E2.1.Micro) has 1GB RAM, which isn't enough to compile the
 # Rust/wasm workspace. So this always builds locally (where there's room)
 # and transfers the finished images instead of the source — `docker save`,
-# scp, `docker load`, `docker compose up`. See docs/4.3.7-how-testing-and-release-work.md
-# §5 for the full story. It assumes the Oracle Cloud networking that
+# scp, `docker load`, `docker compose up`. See docs/4.3.12-the-fallback-deploy.md
+# §2 for the full story. It assumes the Oracle Cloud networking that
 # Infrastructure sets up (its docs/6.3.4-hosts.md).
 #
 # What gets built is a *fresh checkout of a commit*, never the working
@@ -87,7 +88,7 @@ previous_release_tag() {
 # GitHub writes the notes from the pull requests merged since the previous
 # release, so nobody types a changelog — one that has to be remembered is one
 # that stops being written. `programme/applications/tile-lite-elite/3.1.1-delivery-log.md` is not replaced by this: a delivery that
-# ships no code has no tag for a release to hang on. See docs/4.3.3 §2.5.4.
+# ships no code has no tag for a release to hang on. See docs/4.3.12 §2.4.
 #
 # Never fatal. Production is already serving the new version by the time this
 # runs, so a changelog that fails to post prints the command to run by hand and
@@ -713,8 +714,8 @@ usage: deploy.sh              # deploy HEAD
 Builds fresh images from a clean checkout and ships them to the
 deployment VM (production by default; DEPLOY_ENV=rehearsal for the
 rehearsal host — deploy-rehearsal.sh sets that and more). See the
-header comment above for the full six-step sequence, and docs/4.3.3,
-"Container Deployment".
+header comment above for the full six-step sequence, and docs/4.3.12 §2,
+"How deploy.sh ships an image".
 
 Refuses before touching anything (exit 1) when:
   - PROD_URL is set instead of TARGET_URL
@@ -846,8 +847,8 @@ esac
 # --- Emergency changes -------------------------------------------------------
 #
 # `DEPLOY_EMERGENCY="<why>"` — restore service when the normal path is too slow.
-# See docs/4.3.3, "Emergency changes", which says the important part: **try
-# rollback first.** `rollback.sh` is a retag and a restore, needs no build and
+# See docs/4.3.6 §3, "Ship an emergency change", which says the important part:
+# **try rollback first.** `rollback.sh` is a retag and a restore, needs no build and
 # no transfer, and has no gates because it only ever moves to something that
 # was already running. This path is for when rolling back cannot help — a bug
 # that has been live for a week, or an outage caused by something outside the
@@ -1019,8 +1020,7 @@ fi
 # the rule — "this commit is on the remote" — and pinning it to main was
 # stricter than that without saying so. It also blocked a legitimate case:
 # deploying a branch deliberately, to trial a change or to rehearse a
-# rollback with something you intend to abandon (docs/4.3.3's "Rollback
-# drill"). A branch that has been pushed is just as reproducible as main;
+# rollback with something you intend to abandon. A branch that has been pushed is just as reproducible as main;
 # what must never ship is a commit that exists only on this machine.
 #
 # `grep -v '\->'` drops the `origin/HEAD -> origin/main` symbolic line,
@@ -1040,8 +1040,8 @@ note_gate on-remote
 # and have not shipped. That is the intended state, and it is also a hazard at
 # exactly one moment: an emergency deploy of `main` ships every one of them
 # alongside the fix, and the person restoring service cannot audit what else is
-# there. `docs/4.3.3` says to cut from the last released tag and apply the one
-# fix; this is what makes ignoring that visible at the point it is happening.
+# there. `docs/4.3.6` §3 says to cut from the last released tag and apply the
+# one fix; this is what makes ignoring that visible at the point it is happening.
 #
 # **Asked, not refused.** Production is down when this runs. A gate that stops
 # a restore because the record is untidy would be bypassed the first time it
@@ -1057,7 +1057,7 @@ if [[ -n "$EMERGENCY" && "$DEPLOY_ENV" == "production" ]]; then
   if [[ -n "$EMERG_LIVE" ]] && git cat-file -e "$EMERG_LIVE^{commit}" 2>/dev/null; then
     EMERG_EXTRA=""
     # **Only what is also on `main`.** Cutting from the last `prod-*` tag — which
-    # is what 4.3.3 §1.13 now says to do — makes the fix itself a change
+    # is what 4.3.6 §3 now says to do — makes the fix itself a change
     # production lacks, so counting everything flagged the emergency's own
     # commit and asked about it. A false positive at the worst possible moment,
     # found by walking the path on 2026-09-20 rather than by reading it.
@@ -1083,7 +1083,7 @@ if [[ -n "$EMERGENCY" && "$DEPLOY_ENV" == "production" ]]; then
       echo
       printf '%s' "$EMERG_EXTRA"
       echo
-      echo "    docs/4.3.3: cut an emergency from the last released tag, not from main."
+      echo "    docs/4.3.6 §3: cut an emergency from the last released tag, not from main."
       echo "      git switch --detach prod-<version> && <apply the fix> "
       echo
       if [[ ! -t 0 ]]; then
@@ -1114,7 +1114,7 @@ echo "==> $TARGET_SHA confirmed on the remote ($REMOTE_BRANCHES)"
 # explicitly, because a job whose `if` does not match is recorded as `skipped`
 # and a run of skipped jobs still concludes success. Asking the looser question
 # is what passed the commit released as 0.5.0, whose only run that executed
-# e2e had failed. See docs/4.3.3, "Gating on a particular run".
+# e2e had failed. See docs/4.3.12 §2.3, "Gating on a particular run".
 #
 # **Which run depends on the environment.** A rehearsal exercises a commit that
 # is usually still on a branch, so there is no push-to-`main` run to wait for —
@@ -1124,7 +1124,7 @@ echo "==> $TARGET_SHA confirmed on the remote ($REMOTE_BRANCHES)"
 # one.
 #
 # **An emergency is judged by its pull request's run.** It is cut from the last
-# `prod-*` tag, never from `main` (docs/4.3.3 §1.13), so its commit has no
+# `prod-*` tag, never from `main` (docs/4.3.6 §3), so its commit has no
 # push-to-`main` run to wait for — and a branch push skips e2e. The pull
 # request's run is the one that exercises e2e against the branch, which is the
 # run the second gate below already reads; here it is required, with e2e, so
@@ -1236,7 +1236,7 @@ fi
 note_gate version
 
 # A patch release may not carry functional change — the rule and the reasoning
-# are in docs/4.3.3, "Releases are branches". Checked here, before anything is
+# are in docs/4.3.7 §4.2, "Decide whether the app version moves". Checked here, before anything is
 # built, so a wrong version number costs a moment rather than a release. The
 # check passes whenever it cannot judge (no milestone, no `gh`, no network), so
 # it can only ever catch a mistake, never invent one.
@@ -1405,7 +1405,7 @@ note_gate milestone
 # this check, rehearsing commit A and then committing a "quick
 # fix" B before deploying would silently ship B untested — easy to do
 # without noticing, since deploy.sh has no other way to know the rehearsal host
-# wasn't re-run. See docs/4.3.3-testing-ci-and-release.md.
+# wasn't re-run. See docs/4.3.3-testing-ci-and-release.md §1.5.
 if [[ "$DEPLOY_REF" == "HEAD" ]]; then
   STAGING_CMD="./scripts/deliver/deploy-rehearsal.sh"
 else
@@ -1819,8 +1819,8 @@ if (( IS_RELEASE )); then
       && echo "==> Tagged $DEPLOY_TAG"
   fi
 
-  # The public changelog for this version, generated by GitHub. See §3.3.1 of
-  # docs/4.3.3 for why it does not replace the delivery log.
+  # The public changelog for this version, generated by GitHub. See
+  # docs/4.3.12 §2.4 for why it does not replace the delivery log.
   post_deploy "publishing the release notes" "gh release create $DEPLOY_TAG --generate-notes" publish_release "$DEPLOY_TAG" "$DEPLOYED_VERSION" || true
 fi
 

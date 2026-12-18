@@ -9,8 +9,9 @@ set -euo pipefail
 # that already exists — wrong types, unexpected nulls, a UNIQUE that only
 # collides once there are duplicates to collide.
 #
-# It uses the snapshots deploy.sh already writes before every production
-# deploy, rather than exporting separately. Nothing new runs against
+# It uses the snapshots each production deploy already writes before it
+# starts (Turpin's `save-state` hook, `turpin-N.tgz`; the fallback deploy.sh,
+# `pre-*`), rather than exporting separately. Nothing new runs against
 # production: this reads a file that is already there.
 #
 # **Routed through this machine deliberately.** The two hosts share a subnet
@@ -30,7 +31,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   cat <<'EOF'
 usage: seed-rehearsal.sh [snapshot-name]
 
-Copies one of production's own deploy.sh snapshots into the rehearsal
+Copies one of production's own pre-deploy snapshots into the rehearsal
 host, discarding whatever rehearsal's database held. With no argument,
 uses the newest snapshot on production; production is only ever read
 from, never written to.
@@ -81,7 +82,7 @@ if [[ -z "$SNAPSHOT" ]]; then
 fi
 if [[ -z "$SNAPSHOT" ]]; then
   echo "error: no snapshot found on production ($PROD_HOST)." >&2
-  echo "       deploy.sh writes one before each deploy; there may not have been one yet." >&2
+  echo "       each deploy writes one before it starts; there may not have been one yet." >&2
   exit 1
 fi
 

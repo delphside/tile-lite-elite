@@ -4,7 +4,7 @@ set -euo pipefail
 # e2e-clean.sh — remove Playwright E2E test data from the local dev database.
 #
 # Deletes every player whose display_name starts with the test prefix
-# (default "e2e-"), plus the games they took part in and all dependent rows
+# (default "T-e2e-"), plus the games they took part in and all dependent rows
 # (moves, messages, participants, invitations, rating history, sessions,
 # tokens, ratings). Safe to run any time — it only ever touches prefixed test
 # data. Runs automatically as the Playwright global teardown; also runnable by
@@ -16,7 +16,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 # The suite's own prefix by default — every run's accounts. The global teardown
-# overrides it with `T-e2e-<run>_`, so a run cleans only what it made (#252 R1);
+# overrides it with `T-e2e-<run>-`, so a run cleans only what it made (#252 R1);
 # by hand, wanting all of them is the normal case.
 PREFIX="${E2E_PREFIX:-T-e2e-}"
 DB="${E2E_DB_FILE:-$REPO_DIR/data/tile-lite-elite.sqlite3}"
