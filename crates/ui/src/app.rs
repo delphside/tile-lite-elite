@@ -462,6 +462,40 @@ pub fn RootApp() -> Element {
         }
     });
 
+    // A tab that becomes visible again checks for a new bundle at once, rather
+    // than whenever it next happens to make a request: a backgrounded tab (a
+    // phone's, above all) is throttled or frozen across a deploy, and a signed-
+    // out one makes no requests at all to notice with.
+    //
+    // The JS listener only counts; the work is in the effect below, which runs
+    // inside the Dioxus runtime where `spawn` and the global signals exist.
+    #[cfg(target_arch = "wasm32")]
+    let became_visible = use_signal(|| 0u32);
+    #[cfg(target_arch = "wasm32")]
+    use_hook(move || on_page_visible(became_visible));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let server_url = server_url.clone();
+        use_effect(move || {
+            if became_visible() == 0 {
+                return;
+            }
+            let server_url = server_url.clone();
+            spawn(async move {
+                // `/health` first, for its build-id header: it refreshes
+                // `SERVER_BUILD`, which a signed-out tab otherwise holds from
+                // its first load. The watcher compares that against the served
+                // bundle, and a stale value reads as a deploy in progress, so
+                // it would give up without reloading.
+                check_api_version(&server_url).await;
+                let served = fetch_web_build_id().await;
+                if should_watch_after_visible(served.as_deref(), CLIENT_BUILD_ID) {
+                    watch_for_new_bundle(info_message, None);
+                }
+            });
+        });
+    }
+
     // Session death, handled once wherever it is noticed.
     //
     // It used to be handled only inside the games-list poll, so whether a dead
@@ -853,11 +887,20 @@ pub fn RootApp() -> Element {
         direction_override(),
     );
 
-    // Shown in the top bar so you can always tell which build/wire-contract is
-    // actually running — `app` mirrors GET /health's `app_version` (includes
-    // the +build-sha on deployed builds), `api` mirrors `api_version`.
+    // Shown in the top bar so you can always tell which build and wire contract
+    // this client is. These are the client's own compiled constants
+    // (`crate::app_version()` includes the +build-sha on deployed builds), not
+    // what GET /health reports: the two agree only when both came from one
+    // build, and part when switching branches under `dx serve` rebuilds the
+    // client and not the server. A dev build therefore adds the server's, from
+    // the last /health answer, so the difference can be seen.
     let app_version = crate::app_version();
     let api_version = api::API_VERSION.to_string();
+    let server_version = if cfg!(debug_assertions) {
+        server_version_label(SERVER_HEALTH().as_ref())
+    } else {
+        None
+    };
 
     rsx! {
         document::Link { rel: "stylesheet", href: MAIN_CSS }
@@ -870,7 +913,12 @@ pub fn RootApp() -> Element {
             header { class: "topbar",
                 div { class: "topbar-brand",
                     p { class: "topbar-kicker", "Tile Lite Elite" }
-                    p { class: "topbar-version", "app {app_version} · api {api_version}" }
+                    p { class: "topbar-version",
+                        "client app {app_version} · api {api_version}"
+                        if let Some(server) = server_version {
+                            " · {server}"
+                        }
+                    }
                 }
                 if !IS_ONLINE() {
                     span { class: "offline-indicator",
@@ -2537,13 +2585,36 @@ fn compare_api_version(server: api::ApiVersion, client: api::ApiVersion) -> Vers
     }
 }
 
-/// Checked once, at the start of bootstrap, before anything else talks to
-/// the server — see the call site in `RootApp`.
+/// Checked at the start of bootstrap, before anything else talks to the
+/// server, on reconnect, and when the page becomes visible: see the call
+/// sites in `RootApp`. Also keeps the answer in `SERVER_HEALTH`.
 async fn check_api_version(server_url: &str) -> VersionCheck {
     match get_json::<api::HealthDto>(&format!("{server_url}/health")).await {
-        Ok(health) => compare_api_version(health.api_version, api::API_VERSION),
+        Ok(health) => {
+            let check = compare_api_version(health.api_version, api::API_VERSION);
+            // Kept, not dropped: a dev build's top bar shows what the server
+            // said about itself.
+            *SERVER_HEALTH.write() = Some(health);
+            check
+        }
         Err(_) => VersionCheck::Unreachable,
     }
+}
+
+/// The server's own answer to the latest `/health`, which `check_api_version`
+/// reads on first connect, on reconnect and when the page becomes visible. Only
+/// a dev build's top bar shows it.
+static SERVER_HEALTH: GlobalSignal<Option<api::HealthDto>> = Signal::global(|| None);
+
+/// The top bar's server half, `server app X · api Y`, once `/health` has
+/// answered.
+fn server_version_label(health: Option<&api::HealthDto>) -> Option<String> {
+    health.map(|health| {
+        format!(
+            "server app {} · api {}",
+            health.app_version, health.api_version
+        )
+    })
 }
 
 /// Respond to a `VersionCheck` and report whether the client should keep
@@ -2669,6 +2740,20 @@ fn parse_served_version(body: &str) -> Option<String> {
     plausible.then(|| id.to_string())
 }
 
+/// Whether a tab that has just become visible should start watching for a new
+/// bundle (4.4.1, *How a tab learns there is a new build*): the id
+/// `/version.txt` gave (already through `parse_served_version`, so `None` for
+/// an unreadable body or the SPA fallback's HTML) is valid and differs from the
+/// one compiled into this client.
+///
+/// This only says a different bundle is being served. Whether reloading would
+/// land on it, or on a half-deployed pair, is the watcher's call. "Cannot tell"
+/// on either side is `build_differs`'s silence, never a reload.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn should_watch_after_visible(served_id: Option<&str>, ours: Option<&str>) -> bool {
+    build_differs(served_id, ours)
+}
+
 /// Reload the page as soon — and only as soon — as doing so would actually
 /// land on different code.
 ///
@@ -2730,6 +2815,30 @@ fn watch_for_new_bundle(mut info_message: Signal<Option<String>>, give_up_messag
             info_message.set(Some(message));
         }
     });
+}
+
+/// Counts each time the page goes from hidden to visible, for as long as the
+/// app runs. Registered once; the closure is leaked on purpose, since the
+/// listener lives as long as the page does.
+#[cfg(target_arch = "wasm32")]
+fn on_page_visible(mut counter: Signal<u32>) {
+    use web_sys::wasm_bindgen::{JsCast, closure::Closure};
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return;
+    };
+    let watched = document.clone();
+    let listener = Closure::<dyn FnMut()>::new(move || {
+        // `try_write`: the listener outlives a remount of `RootApp` (dev
+        // hot-reload), after which the signal it holds is gone.
+        if watched.visibility_state() == web_sys::VisibilityState::Visible
+            && let Ok(mut count) = counter.try_write()
+        {
+            *count += 1;
+        }
+    });
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", listener.as_ref().unchecked_ref());
+    listener.forget();
 }
 
 /// Loads the games list and a target game (a specific id if given, else the
@@ -5043,6 +5152,63 @@ mod tests {
             parse_served_version("<!DOCTYPE html>\n<html><head><title>Tile Lite Elite</title>"),
             None
         );
+    }
+
+    /// What the visibility listener does with a `/version.txt` body: the body
+    /// goes through `parse_served_version` and the result against our own id.
+    fn watches_for(body: Option<&str>, ours: Option<&str>) -> bool {
+        let served = body.and_then(parse_served_version);
+        should_watch_after_visible(served.as_deref(), ours)
+    }
+
+    #[test]
+    fn becoming_visible_watches_when_a_different_valid_id_is_served() {
+        assert!(watches_for(Some("b2c3d4e\n"), Some("a1b2c3d")));
+    }
+
+    #[test]
+    fn becoming_visible_does_not_watch_when_the_same_id_is_served() {
+        assert!(!watches_for(Some("a1b2c3d\n"), Some("a1b2c3d")));
+    }
+
+    #[test]
+    fn becoming_visible_does_not_watch_when_the_body_could_not_be_read() {
+        assert!(!watches_for(None, Some("a1b2c3d")));
+        assert!(!watches_for(Some(""), Some("a1b2c3d")));
+    }
+
+    /// Caddy's SPA fallback answers a missing /version.txt with HTML and a 200;
+    /// that differs from every id and must still not start a watcher.
+    #[test]
+    fn becoming_visible_does_not_watch_on_the_spa_fallbacks_html() {
+        assert!(!watches_for(
+            Some("<!DOCTYPE html>\n<html><head><title>Tile Lite Elite</title>"),
+            Some("a1b2c3d")
+        ));
+    }
+
+    #[test]
+    fn becoming_visible_does_not_watch_with_no_compiled_in_id() {
+        assert!(!watches_for(Some("b2c3d4e"), None));
+        assert!(!watches_for(Some("b2c3d4e"), Some("")));
+    }
+
+    #[test]
+    fn the_server_half_of_the_top_bar_names_the_servers_own_versions() {
+        let health = api::HealthDto {
+            status: "ok".to_string(),
+            api_version: api::ApiVersion {
+                major: 2,
+                minor: 17,
+            },
+            app_version: "0.11.0+abc1234".to_string(),
+            schema_version: Some(1),
+        };
+        assert_eq!(
+            server_version_label(Some(&health)).as_deref(),
+            Some("server app 0.11.0+abc1234 · api 2.17")
+        );
+        assert_eq!(server_version_label(None), None);
     }
 
     #[test]

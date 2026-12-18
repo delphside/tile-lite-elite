@@ -18,6 +18,8 @@ What each file holds:
 | [`tests/smoke.spec.ts`](tests/smoke.spec.ts) | registering, logging in and out, staying logged in, a bot game's board, unread chat, the invite-by-name dropdown, cache headers and layout at phone widths |
 | [`tests/ui-state.spec.ts`](tests/ui-state.spec.ts) | the panes follow the selected game, including after **Remove** and **Log out** |
 | [`tests/live.spec.ts`](tests/live.spec.ts) | an accepted invitation is pushed to the inviter |
+| [`tests/add-seat.spec.ts`](tests/add-seat.spec.ts) | the add-seat form on a waiting game adds a seat without reloading the page |
+| [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
 | [`tests/bundle.spec.ts`](tests/bundle.spec.ts) | an idle tab notices a new bundle after a deploy |
 | [`tests/naming.spec.ts`](tests/naming.spec.ts) | the account-name format, with no browser or server |
 
@@ -47,6 +49,19 @@ The variables it reads:
 | `PLAYWRIGHT_CHROMIUM_EXECUTABLE` | a browser binary to use in place of Playwright's own; set in a cloud session by `.claude/cloud-setup.sh` |
 | `REHEARSAL_ACCESS_KEY` | rehearsal's access key; when the URL names rehearsal and this is unset, `playwright.config.ts` runs `scripts/deliver/rehearsal-key.sh` |
 | `EXPECT_DEPLOY` | set to `1` to run `bundle.spec.ts`, which skips without it |
+
+`client-version.spec.ts` works out which build it has met from `/version.txt`
+([4.4.1](../docs/4.4.1-configuration.md#how-a-tab-learns-there-is-a-new-build)
+says when an image has one):
+
+| case | runs on | skips on |
+| --- | --- | --- |
+| the dev top bar | the local web client (`dx serve`), which has none | a stamped image |
+| the release top bar, and the three becoming-visible cases | a stamped image | the local web client |
+
+An image built by hand without `TILE_LITE_ELITE_BUILD_ID` has no
+`/version.txt`, so the spec takes it for the local web client and the dev case
+fails; the `build` hook and both deploy scripts set the id.
 
 Every run:
 
