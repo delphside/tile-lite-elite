@@ -117,6 +117,46 @@ impl Three {
 
 use GameRelationship::{Creator, Invited, Participant, YourTurn};
 
+/// GAME-1 and GAME-12: aborting cancels every invitation still pending, so
+/// once the game is over a seat left `Invited` is not an unanswered
+/// invitation: it neither lists the game to its addressee, lets them read it
+/// nor lets them chat in it.
+#[tokio::test]
+async fn an_invitee_of_a_game_that_was_aborted_has_it_neither_listed_nor_chat() {
+    let game = invited_game().await;
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), Some(Invited), Some(Invited)]
+    );
+    for token in [&game.bob.session_token, &game.carol.session_token] {
+        accepted(send_chat(game.app.clone(), token, &game.game_id, "before").await).await;
+    }
+
+    accepted(send_abort(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), None, None],
+        "Alice keeps it until she hides it; a cancelled invitation lists nothing"
+    );
+    for token in [&game.bob.session_token, &game.carol.session_token] {
+        refused(
+            send_chat(game.app.clone(), token, &game.game_id, "after").await,
+            403,
+            Reason::NotSeated,
+        )
+        .await;
+        let read = send_empty_auth(
+            game.app.clone(),
+            Method::GET,
+            &format!("/games/{}", game.game_id),
+            Some(token),
+        )
+        .await;
+        assert_eq!(read.status(), StatusCode::FORBIDDEN);
+    }
+}
+
 #[tokio::test]
 async fn a_seat_the_creator_withdraws_takes_its_game_off_its_players_list_at_once() {
     let game = invited_game().await.accepted().await;

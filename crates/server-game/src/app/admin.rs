@@ -100,8 +100,8 @@ pub(crate) async fn admin_delete_user(
     }
 
     // Refuse while anything still refers to the account — a game it created,
-    // a seat it holds, or an invitation it has not answered
-    // (docs/1.0-rules.md, DEL-2).
+    // a seat that names it in any state (given up or not), an invitation or a
+    // log entry (docs/4.1.0-rules.md, DEL-2).
     //
     // Deleting a user with games attached is what raises every awkward
     // question: unclaimed seats, an unmanageable game whose creator is gone,
@@ -135,10 +135,12 @@ pub(crate) async fn admin_delete_user(
                 continue;
             };
             let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
-                || game
-                    .seats()
-                    .iter()
-                    .any(|seat| seat.holder() == Some(player_id.as_str()));
+                || game.seats().iter().any(|seat| {
+                    // Named by the seat, not held: a declined or withdrawn
+                    // seat, and a bot's withdrawn one with no invitation row,
+                    // still name the account.
+                    seat.player.as_ref().is_some_and(|p| p.0 == player_id)
+                });
             if is_attached {
                 attached.push((game.id.clone(), game.status, game.admin_participants()));
             } else if mentioned_by.contains(&game.id) {

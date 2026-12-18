@@ -115,16 +115,7 @@ fn list_relationship(
         .filter(|seat| seat.player.as_ref() == Some(caller) && !seat.is_pending())
         .collect::<Vec<_>>();
     let shown = named.iter().filter(|seat| !seat.hidden_by_player).count();
-    let invitation_seat = game
-        .seats()
-        .iter()
-        .find(|seat| {
-            matches!(
-                &seat.state,
-                SeatState::Invited { addressee: Some(addressee), .. } if addressee == caller
-            )
-        })
-        .map(|seat| seat.id.0);
+    let invitation_seat = game.invited_seat_of(&caller.0).map(|seat| seat.id.0);
     let holds_shown = named
         .iter()
         .any(|seat| seat.holder() == Some(caller.0.as_str()) && !seat.hidden_by_player);

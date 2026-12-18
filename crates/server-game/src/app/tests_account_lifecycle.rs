@@ -875,6 +875,70 @@ async fn cannot_delete_a_player_whose_seat_was_withdrawn_or_declined_even_after_
     assert_deleted(app, &state, &dave.player_id).await;
 }
 
+/// DEL-2: an account cannot be deleted while any seat names it, whether or not
+/// the seat was given up. With no invitation row or log entry left to find it
+/// (a bot's seat has none), a seat the creator withdrew and one its player
+/// declined still refuse the deletion: only the seat names the account.
+#[tokio::test]
+async fn cannot_delete_a_player_a_given_up_seat_names_with_no_invitation_row() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let named = |name: &str| {
+        human(
+            name,
+            Some(SeatClaim::Named {
+                display_name: name.to_string(),
+            }),
+        )
+    };
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            named("Bob"),
+            named("Carol"),
+        ],
+    )
+    .await;
+    // Seats 0 to 2 are Alice's, Bob's and Carol's.
+    assert_eq!(
+        send_decline(app.clone(), &bob.session_token, &game.id, 1)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_accept(app.clone(), &carol.session_token, &game.id, 2)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_withdraw(app.clone(), &alice.session_token, &game.id, 2)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for table in ["game_invitations", "game_events", "game_messages"] {
+        sqlx::query(&format!("delete from {table}"))
+            .execute(&state.db)
+            .await
+            .expect("the rows should be removable");
+    }
+    {
+        let held = state.read_game(&game.id).await.expect("the game");
+        assert_eq!(held.seats()[1].state, SeatState::Declined);
+        assert_eq!(held.seats()[2].state, SeatState::Withdrawn);
+    }
+    for gone in [&bob, &carol] {
+        assert_refused(app.clone(), &gone.player_id, &[&game.id]).await;
+    }
+}
+
 /// Ends a game in play the way an administrator does, so a test can sweep it.
 async fn abort_by_force(app: Router, state: &AppState, game_id: &str) {
     let response = send_admin::<()>(

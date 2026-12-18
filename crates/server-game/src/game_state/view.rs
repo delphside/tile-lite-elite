@@ -10,18 +10,19 @@
 //!   for both; every other rack is [`SeatRack::Hidden`] with its count, which
 //!   is public.
 //! - **Chat**: to whoever may post it ([`GameSession::may_chat`], GAME-12): the
-//!   creator, an invited seat's addressee and the player of a seat that is
-//!   claimed, playing or departed; nobody else.
+//!   creator, the addressee of an invited seat while the game is not over and
+//!   the player of a seat that is claimed, playing or departed; nobody else.
 //! - **Invitations**: as [`Seat::invitation_seen_by`] says: a seat by name to
 //!   everybody, an email seat's addressee to that account alone and its typed
 //!   address to the creator alone, an open seat neither.
 //! - **Players**: [`GameView::players`] names only the accounts the view
 //!   itself shows, so an addressee kept from the viewer is not named either.
 //!
-//! The viewer is an account, or nobody. A viewer who is neither a participant nor the
-//! creator is shown what the creator who holds no seat is shown; callers
-//! refuse such a viewer before they ask ([`resolve_viewer_access`]), and the
-//! event stream does ([`super::super::app`]'s `updates_for`).
+//! The viewer is an account, or nobody. A viewer who is neither a participant,
+//! the creator nor the addressee of an invited seat is shown what the creator
+//! who holds no seat is shown; callers refuse such a viewer before they ask
+//! ([`resolve_viewer_access`]), and the event stream does
+//! ([`super::super::app`]'s `updates_for`).
 
 use std::collections::HashMap;
 

@@ -7897,8 +7897,8 @@ fn game_request_with_limit(move_time_limit_seconds: Option<u64>) -> CreateGameRe
     }
 }
 
-/// A user with any game attached cannot be deleted — a participant or created,
-/// whatever its status.
+/// A user with any game attached cannot be deleted — one it created or is a
+/// participant in, whatever its status.
 ///
 /// Deleting a user with games attached is what raises the awkward questions:
 /// unclaimed seats, a game whose creator no longer exists, another player's

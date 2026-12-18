@@ -170,8 +170,8 @@ pub(crate) const MAX_CHAT_MESSAGE_LEN: usize = 1000;
 /// the event stream refuse a `Rejected` caller by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAccess {
-    /// Not logged in, or logged in but neither the creator nor a
-    /// participant of this specific game. Callers must reject outright
+    /// Not logged in, or logged in but neither the creator, a participant
+    /// nor the addressee of an invited seat of this specific game. Callers must reject outright
     /// (401/403) rather than return a redacted-to-nothing payload.
     Rejected,
     /// Created this game but holds no seat in it (e.g. watching a Bot
@@ -209,9 +209,7 @@ pub fn resolve_viewer_access(session: &GameSession, player_id: Option<&str>) -> 
     if session.creator_player_id.as_deref() == Some(player_id) {
         return ViewerAccess::Creator;
     }
-    if session.seats.iter().any(|seat| {
-        matches!(&seat.state, SeatState::Invited { addressee: Some(addressee), .. } if addressee.0 == player_id)
-    }) {
+    if session.invited_seat_of(player_id).is_some() {
         return ViewerAccess::Addressee;
     }
     ViewerAccess::Rejected
@@ -725,21 +723,37 @@ impl GameSession {
             .collect()
     }
 
+    /// The seat `player` is invited to by name and has not answered, while the
+    /// game is not over: aborting cancels every invitation still pending
+    /// (GAME-1), though the seat is left `Invited`, so an invitation in a game
+    /// that is over is not an unanswered one. What lists the game to an
+    /// invitee, lets them read it and chat in it all ask this.
+    pub(crate) fn invited_seat_of(&self, player: &str) -> Option<&Seat> {
+        if matches!(self.status, GameStatus::Finished | GameStatus::Aborted) {
+            return None;
+        }
+        self.seats.iter().find(|seat| {
+            matches!(
+                &seat.state,
+                SeatState::Invited { addressee: Some(addressee), .. } if addressee.0 == player
+            )
+        })
+    }
+
     /// Whether `player` may post in this game, and so read its chat (GAME-12;
-    /// 71-03's table): its creator, even holding no seat, the addressee of a
-    /// seat still `Invited`, and the player of a seat `Claimed`, `Playing` or
-    /// `Departed`. The player of a seat `Declined` or `Withdrawn` may not,
-    /// unless they hold another seat that qualifies. Not gated on the game's
-    /// status: players chat after a game finishes, and for the week until it
-    /// is swept.
+    /// 71-03's table): its creator, even holding no seat, a participant
+    /// (GAME-15), and a player invited to a seat who has not answered. The
+    /// player of a seat `Declined` or `Withdrawn` may not, unless they qualify
+    /// another way. Not gated on the game's status: players chat after a game
+    /// finishes, and for the week until it is swept.
     pub fn may_chat(&self, player: &PlayerId) -> bool {
         self.creator_player_id.as_deref() == Some(player.0.as_str())
-            || self.seats.iter().any(|seat| match &seat.state {
-                SeatState::Invited { addressee, .. } => addressee.as_ref() == Some(player),
-                SeatState::Claimed | SeatState::Playing { .. } | SeatState::Departed { .. } => {
-                    seat.player.as_ref() == Some(player)
-                }
-                SeatState::Declined | SeatState::Withdrawn => false,
+            || self.invited_seat_of(&player.0).is_some()
+            || self.seats.iter().any(|seat| {
+                matches!(
+                    seat.state,
+                    SeatState::Claimed | SeatState::Playing { .. } | SeatState::Departed { .. }
+                ) && seat.player.as_ref() == Some(player)
             })
     }
 

@@ -1055,11 +1055,19 @@ mod tests {
                 } else {
                     "Waiting"
                 };
-                for who in [creator, "alice", "bob", "carol"] {
+                // The abort cancels Carol's invitation (GAME-1), so she is no
+                // longer an unanswered invitee.
+                let invitees: &[&str] = if aborted { &[] } else { &["carol"] };
+                for who in [creator, "alice", "bob"].iter().chain(invitees) {
                     chat(&mut game, who, "hello")
                         .unwrap_or_else(|error| panic!("{who} in a game {state}: {error:?}"));
                 }
-                for who in ["dave", "erin", "mallory"] {
+                let refused: &[&str] = if aborted {
+                    &["carol", "dave", "erin", "mallory"]
+                } else {
+                    &["dave", "erin", "mallory"]
+                };
+                for who in refused {
                     assert_eq!(
                         chat(&mut game, who, "hello").unwrap_err(),
                         ApplyError::NotSeated,

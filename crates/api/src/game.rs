@@ -337,9 +337,9 @@ pub struct ChatMessageDto {
 pub enum GameRelationship {
     /// You hold a seat in a game in play, and it is on turn.
     YourTurn,
-    /// You hold a seat, and it is not on turn; or you held it at the start and
-    /// have not hidden it. A seat declined or withdrawn is hidden by that
-    /// change, so it is not here.
+    /// A participant (GAME-15) whose seat is not on turn, and who has not
+    /// hidden the game. A seat declined or withdrawn is hidden by that change,
+    /// so it is not here.
     Participant,
     /// You created the game and hold no unhidden seat in it. The creator
     /// keeps the game in their list, whatever they do with their own seat,

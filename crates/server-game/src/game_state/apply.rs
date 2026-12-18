@@ -2504,11 +2504,12 @@ mod tests {
         };
 
         let from_waiting = {
-            // Alice and Bob claimed, Carol invited and not yet answered.
+            // Alice and Bob claimed, Carol invited and not yet answered; the
+            // abort cancels her invitation (GAME-1), so she may not chat.
             let mut game = waiting_with_a_third("name");
             let frozen: Vec<_> = game.seats().to_vec();
             send_as(&mut game, "alice", GameMessage::Abort);
-            (game, frozen, ["alice", "bob", "carol"])
+            (game, frozen, vec!["alice", "bob"])
         };
         let from_active = {
             // Alice and Bob playing, Carol departed.
@@ -2516,7 +2517,7 @@ mod tests {
             send_as(&mut game, "carol", GameMessage::Resign { seat: 2 });
             let frozen: Vec<_> = game.seats().to_vec();
             send_as(&mut game, "alice", GameMessage::Abort);
-            (game, frozen, ["alice", "bob", "carol"])
+            (game, frozen, vec!["alice", "bob", "carol"])
         };
         for (from, (mut game, frozen, people)) in
             [("Waiting", from_waiting), ("Active", from_active)]
@@ -2544,6 +2545,22 @@ mod tests {
                 .unwrap_or_else(|error| {
                     panic!("{who} chats after an abort from {from}: {error:?}")
                 });
+            }
+            if from == "Waiting" {
+                assert_eq!(
+                    game.apply(
+                        by(
+                            "carol",
+                            GameMessage::ChatPosted {
+                                body: "oh well".into()
+                            }
+                        ),
+                        NOW
+                    )
+                    .unwrap_err(),
+                    ApplyError::NotSeated,
+                    "an invitation cancelled by the abort is not an unanswered one"
+                );
             }
             assert_eq!(game.seats(), &frozen[..], "{from}: a chat moves no seat");
             let before = picture(&game);
