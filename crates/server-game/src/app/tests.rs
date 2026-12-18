@@ -3184,7 +3184,7 @@ async fn seated_participant_can_chat_and_it_persists() {
     // Trimmed, per `post_chat_message`'s own contract.
     assert_eq!(dto.messages[0].body, "good luck!");
 
-    // Shows up for the other seated participant too, via a plain fetch.
+    // Shows up for the other participant too, via a plain fetch.
     let fetched: GameStateDto = read_json(
         send_empty_auth(
             app,
@@ -7897,7 +7897,7 @@ fn game_request_with_limit(move_time_limit_seconds: Option<u64>) -> CreateGameRe
     }
 }
 
-/// A user with any game attached cannot be deleted — seated or created,
+/// A user with any game attached cannot be deleted — a participant or created,
 /// whatever its status.
 ///
 /// Deleting a user with games attached is what raises the awkward questions:

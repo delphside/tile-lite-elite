@@ -2146,7 +2146,7 @@ async fn one_game_of_every_kind_of_seat_goes_through_resignation_timeout_abort_a
 }
 
 /// DEL-5 and 71-04: before the start a game is listed to its creator, its
-/// seated players and its unanswered invitees. A creator's withdrawal of
+/// participants and its unanswered invitees. A creator's withdrawal of
 /// another player's seat, and a decline, take the game off that player's list
 /// at once; the creator's withdrawal of their own seat keeps it on theirs.
 #[tokio::test]

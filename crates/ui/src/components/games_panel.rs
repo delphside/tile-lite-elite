@@ -345,7 +345,7 @@ pub fn GamesPanel(
         .cloned()
         .partition(|s| s.relationship == GameRelationship::YourTurn);
     // A `Creator` game (e.g. Engine vs Engine, where you hold no seat) is
-    // grouped alongside seated participant games — same section, since both
+    // grouped alongside participant games — same section, since both
     // mean "yours to watch/manage," just with or without a rack.
     let (participant, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|s| {
         matches!(
@@ -1164,7 +1164,7 @@ fn player_table(
     can_reorder: bool,
     // The single gate on every management control below (send/resend an
     // invitation, add/remove a seat, force-resign) — the creator is this
-    // game's manager, nobody else. Doesn't affect what a seated participant
+    // game's manager, nobody else. Doesn't affect what a participant
     // can already do on their own behalf (chat, play, withdraw their own
     // claim), none of which ever needed creator permission.
     viewer_is_creator: bool,

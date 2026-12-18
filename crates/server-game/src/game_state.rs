@@ -170,7 +170,7 @@ pub(crate) const MAX_CHAT_MESSAGE_LEN: usize = 1000;
 /// the event stream refuse a `Rejected` caller by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAccess {
-    /// Not logged in, or logged in but neither the creator nor a seated
+    /// Not logged in, or logged in but neither the creator nor a
     /// participant of this specific game. Callers must reject outright
     /// (401/403) rather than return a redacted-to-nothing payload.
     Rejected,
@@ -280,7 +280,7 @@ pub struct GameSession {
     /// they hold no seat at all. `None` only for games persisted before
     /// this field existed.
     pub creator_player_id: Option<String>,
-    /// The creator has hidden this (finished) game from their own games
+    /// The creator has hidden this (over) game from their own games
     /// list — the `creator_player_id` counterpart to `Seat::hidden_by_player`.
     /// Belongs to the game itself rather than to any seat because an unseated
     /// creator (e.g. an Engine vs Engine game set up to watch) has no seat to

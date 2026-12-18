@@ -18,7 +18,7 @@
 //! - **Players**: [`GameView::players`] names only the accounts the view
 //!   itself shows, so an addressee kept from the viewer is not named either.
 //!
-//! The viewer is an account, or nobody. A viewer who is neither seated nor the
+//! The viewer is an account, or nobody. A viewer who is neither a participant nor the
 //! creator is shown what the creator who holds no seat is shown; callers
 //! refuse such a viewer before they ask ([`resolve_viewer_access`]), and the
 //! event stream does ([`super::super::app`]'s `updates_for`).

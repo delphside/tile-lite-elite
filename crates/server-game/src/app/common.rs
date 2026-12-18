@@ -2,7 +2,7 @@ use super::*;
 
 /// Whether `caller_player_id` may perform a game-*management* action —
 /// start, reorder, add/remove/invite a seat, force-resign. The creator is
-/// the game's manager; everyone else (including a seated participant) is
+/// the game's manager; everyone else (including a participant) is
 /// not. A game persisted before `creator_player_id` existed (`None`) falls
 /// back to the old, more permissive rule instead of becoming permanently
 /// unmanageable: any claimed-seat owner, or (for an all-engine game, which

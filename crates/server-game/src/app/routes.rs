@@ -20,7 +20,7 @@ pub(super) enum Access {
     Session,
     /// The player `{player_id}` names. 401 without a session, 403 for another.
     Owner,
-    /// A player seated in the game, its creator or an invited seat's addressee;
+    /// A participant in the game, its creator or an invited seat's addressee;
     /// a handler may narrow it to the seat or the turn. 401 without a session, 403 for anyone else.
     Game,
     /// The operator, on the host. 403 from anywhere else.
