@@ -1923,7 +1923,7 @@ pub async fn get_invitations_for_player(
 
 /// Every game whose rows still mention this player, other than through the
 /// creator or a seat — which the caller checks against the loaded sessions
-/// (docs/1.0-rules.md, DEL-2).
+/// (docs/4.1.0-rules.md, DEL-2).
 ///
 /// Deliberately broad. Deleting an account is a data-cleanup command, so
 /// anything at all tying it to a game that still exists is reason enough to

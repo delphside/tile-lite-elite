@@ -1,7 +1,7 @@
 //! An account through the whole life of its games — created, invited, seated,
 //! played, ended, swept, and only then deleted.
 //!
-//! Rules: `docs/1.0-rules.md` — DEL-1 to DEL-9, GAME-1 and GAME-2, RET-1 to
+//! Rules: `docs/4.1.0-rules.md` — DEL-1 to DEL-9, GAME-1 and GAME-2, RET-1 to
 //! RET-4, TIME-1 to TIME-4. Test plan: issue #41.
 //!
 //! It began as a test of deleting an account and grew into this, because the
@@ -28,7 +28,7 @@
 //! over adding a point check.
 use super::tests::{
     create_test_state, create_three_human_game, create_two_human_game,
-    create_two_human_game_waiting, loopback_peer, read_json, register_player, send_admin,
+    create_two_human_game_waiting, log_out, loopback_peer, read_json, register_player, send_admin,
     send_empty_auth, send_json_auth, test_database_url,
 };
 use super::tests_send::*;
@@ -571,6 +571,48 @@ async fn cannot_delete_a_player_with_an_unanswered_invitation() {
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app, &state, &bob.player_id).await;
+}
+
+/// DEL-2's "a seat that names it", for an email seat. Following the link names
+/// the account the seat's addressee, and no other row then names it: the seat
+/// has no player, the invitation names no invited player and the log names
+/// nobody. Only the seat does.
+#[tokio::test]
+async fn cannot_delete_the_player_whose_link_claimed_an_email_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+
+    let alice = register_player(app.clone(), "Alice").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            human(
+                "carol@example.com",
+                Some(SeatClaim::Email {
+                    email: "carol@example.com".to_string(),
+                }),
+            ),
+        ],
+    )
+    .await;
+    let invitation = persistence::get_invitations_for_game(&state.db, &game.id)
+        .await
+        .expect("invitations should load")
+        .remove(0);
+    let claimed = send_claim(app.clone(), Some(&carol.session_token), &invitation.id).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    log_out(app.clone(), &carol.session_token).await;
+
+    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
+
+    abort(app.clone(), &game.id, &alice.session_token).await;
+    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
+    sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
+
+    assert_deleted(app, &state, &carol.player_id).await;
 }
 
 /// Inviting somebody and then changing the roster is ordinary behaviour, and

@@ -171,8 +171,9 @@ pub(crate) const MAX_CHAT_MESSAGE_LEN: usize = 1000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAccess {
     /// Not logged in, or logged in but neither the creator, a participant
-    /// nor the addressee of an invited seat of this specific game. Callers must reject outright
-    /// (401/403) rather than return a redacted-to-nothing payload.
+    /// nor a player whose invitation to a seat of this specific game is still
+    /// pending. Callers must reject outright (401/403) rather than return a
+    /// redacted-to-nothing payload.
     Rejected,
     /// Created this game but holds no seat in it (e.g. watching a Bot
     /// Showdown they set up). Sees board/moves/seats and the chat, never any
@@ -181,9 +182,9 @@ pub enum ViewerAccess {
     /// Holds a seat. Sees everything the creator sees, plus chat, plus
     /// their own rack (other seats' racks stay redacted).
     Participant { seat_number: u8 },
-    /// Holds no seat and did not create the game, but is the addressee of a
-    /// seat still `Invited`: reads the game as the creator who holds no seat
-    /// does, and its chat, which they may post in (GAME-12).
+    /// Holds no seat and did not create the game, but has an invitation to one
+    /// of its seats still pending (GAME-1): reads the game as the creator who
+    /// holds no seat does, and its chat, which they may post in (GAME-12).
     Addressee,
 }
 
@@ -742,10 +743,11 @@ impl GameSession {
 
     /// Whether `player` may post in this game, and so read its chat (GAME-12;
     /// 71-03's table): its creator, even holding no seat, a participant
-    /// (GAME-15), and a player invited to a seat who has not answered. The
-    /// player of a seat `Declined` or `Withdrawn` may not, unless they qualify
-    /// another way. Not gated on the game's status: players chat after a game
-    /// finishes, and for the week until it is swept.
+    /// (GAME-15), and a player whose invitation to one of its seats is still
+    /// pending (GAME-1). The player of a seat `Declined` or `Withdrawn` may
+    /// not, unless they qualify another way. Not gated on the game's status,
+    /// except the invitee's (`invited_seat_of`): participants and the creator
+    /// chat after a game finishes, and for the week until it is swept.
     pub fn may_chat(&self, player: &PlayerId) -> bool {
         self.creator_player_id.as_deref() == Some(player.0.as_str())
             || self.invited_seat_of(&player.0).is_some()

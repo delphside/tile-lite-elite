@@ -138,8 +138,14 @@ pub(crate) async fn admin_delete_user(
                 || game.seats().iter().any(|seat| {
                     // Named by the seat, not held: a declined or withdrawn
                     // seat, and a bot's withdrawn one with no invitation row,
-                    // still name the account.
+                    // still name the account. So does an `Invited` seat whose
+                    // addressee it is, whatever the game's status: an email
+                    // seat's link, once claimed, names no other row.
                     seat.player.as_ref().is_some_and(|p| p.0 == player_id)
+                        || matches!(
+                            &seat.state,
+                            SeatState::Invited { addressee: Some(a), .. } if a.0 == player_id
+                        )
                 });
             if is_attached {
                 attached.push((game.id.clone(), game.status, game.admin_participants()));

@@ -162,6 +162,9 @@ impl GameSession {
     /// A seat that was held or was waiting on the account becomes `Withdrawn`
     /// and names nobody, which is what "unclaimed" means now that a seat is
     /// never put back; a seat already spent keeps its state and loses the name.
+    /// DEL-2 refuses a deletion while any seat names the account, so these
+    /// branches cover only a seat that came to name it between that check and
+    /// the delete.
     ///
     /// **A seat in play, or one that has left, keeps its player** (71-04: every
     /// state from `Claimed` on names one). The account may go, but the seat
@@ -189,8 +192,8 @@ impl GameSession {
                 SeatState::Playing { .. } | SeatState::Departed { .. }
             ) {
                 // DEL-2 refuses an account's deletion while any game has a seat
-                // it holds or held, so a seat in play or departed never names
-                // an account being deleted; nothing here writes an id back.
+                // that names it, so a seat in play or departed never names an
+                // account being deleted; nothing here writes an id back.
                 debug_assert!(
                     seat.player.as_ref().is_none_or(|p| p.0 != player_id),
                     "an account was deleted while it held a seat in play (DEL-2)"
@@ -1080,7 +1083,7 @@ mod tests {
         assert_eq!((again.event, game.version()), (None, before + 1));
     }
 
-    /// DEL-2 refuses an account's deletion while it holds or held a seat, so an
+    /// DEL-2 refuses an account's deletion while any seat names it, so an
     /// account that goes never names a seat in play or departed, and the game
     /// asserts it: reaching this is a defect in the deletion's check, and the
     /// seat is left as it is (71-04: it keeps who it was played under).
