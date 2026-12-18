@@ -374,7 +374,7 @@ git config --global core.sshCommand 'env SSH_AUTH_SOCK="$HOME/.ssh/agent.sock" s
 echo "    core.sshCommand set"
 
 echo "==> Admin CLI aliases (sadev, sapre)"
-# The VM has `sa`, written into its ~/.bashrc by deploy.sh, because the admin
+# The VM has `sa`, in /etc/profile.d from each deploy, because the admin
 # CLI has to run where 127.0.0.1 is the server's own loopback. The same problem
 # exists here in two flavours, so there are two aliases rather than one:
 #
@@ -383,7 +383,7 @@ echo "==> Admin CLI aliases (sadev, sapre)"
 #   sapre   preview runs in a container, and the host's 127.0.0.1 is not the
 #           container's, so admin.sh cannot reach it. It has to run inside.
 #
-# Delete-then-append, like deploy.sh's, so re-running updates a stale line
+# Delete-then-append, so re-running updates a stale line
 # rather than leaving two that disagree.
 sed -i '/alias sadev=/d;/alias sapre=/d' ~/.bashrc 2>/dev/null || true
 {
