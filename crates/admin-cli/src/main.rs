@@ -1,8 +1,8 @@
 //! Operator tooling for a tile-lite-elite server: list/delete users, reset
-//! passwords, list/delete/abort games (`force-end`). Talks to the server's `/admin/*`
-//! endpoints over plain HTTP rather than touching the database directly, so
-//! it can't drift from the cascading-delete/password-hashing logic the
-//! server already has to get right for its own sake.
+//! passwords, list/delete/abort games (`force-end`). Talks to the server's
+//! `/admin/*` endpoints over plain HTTP rather than touching the database
+//! directly, so it can't drift from the cascading-delete/password-hashing
+//! logic the server already has to get right for its own sake.
 //!
 //! The server only accepts these endpoints from loopback callers — running
 //! this CLI IS the authentication, in the sense that you need to be on the

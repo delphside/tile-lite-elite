@@ -174,9 +174,9 @@ pub enum GameStatus {
     Waiting,
     Active,
     Finished,
-    /// The game's creator cancelled it (force-resigning everyone) before a
-    /// natural finish. Terminal like `Finished`, but not a real result — no
-    /// winner, no rating change.
+    /// The game's creator or an administrator cancelled it before a natural
+    /// finish. Terminal like `Finished`, but not a real result — no winner,
+    /// no rating change.
     Aborted,
 }
 

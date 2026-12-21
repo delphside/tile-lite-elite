@@ -5458,11 +5458,12 @@ async fn admin_games_list_filters_by_aborted_status() {
 async fn an_admin_abort_rejects_a_game_that_has_already_ended() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let aborted = create_two_human_game(app.clone()).await;
     let abort = send_abort(app.clone(), &aborted.alice.session_token, &aborted.game.id).await;
     assert_eq!(abort.status(), StatusCode::OK);
+    let logged = super::tests_messages::log_rows(&state, &aborted.game.id).await;
 
     let force_end_aborted = send_admin::<()>(
         app.clone(),
@@ -5489,9 +5490,10 @@ async fn an_admin_abort_rejects_a_game_that_has_already_ended() {
         api::GameStatus::Aborted,
         "a refused abort must leave the abort intact"
     );
-    assert!(
-        still_aborted.moves.is_empty(),
-        "a refused abort must not record a move"
+    assert_eq!(
+        super::tests_messages::log_rows(&state, &aborted.game.id).await,
+        logged,
+        "a refused abort adds nothing to the game's log"
     );
 
     // The same guard applies to a game the administrator aborted already.

@@ -452,7 +452,7 @@ pub(crate) async fn admin_abort_game(
     let last_activity = persistence::last_move_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    tracing::warn!(game_id, "admin: game force-ended");
+    tracing::warn!(game_id, "admin: game aborted");
     Ok(Json(AdminGameSummaryDto {
         created_at: created_at.get(&game.id).copied().unwrap_or(0),
         last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),

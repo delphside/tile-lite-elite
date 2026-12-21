@@ -492,7 +492,7 @@ impl From<ApplyError> for Refusal {
             ),
             ApplyError::NotSeated => Refusal::new(
                 Reason::NotSeated,
-                "Only the game's players and its creator can chat in this game",
+                "Only the game's members can chat in this game",
             ),
             ApplyError::ChatEmpty => {
                 Refusal::new(Reason::ChatEmpty, "Chat message cannot be empty")
@@ -2094,7 +2094,7 @@ mod tests {
             ),
             ("an abort", waiting(2), by("alice", GameMessage::Abort), 0),
             (
-                "an admin force-end",
+                "an admin abort",
                 started(2),
                 GameCommand::System(SystemMessage::AdminAbort),
                 0,

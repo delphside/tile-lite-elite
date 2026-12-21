@@ -229,13 +229,14 @@ impl GameSession {
 
     /// Hides the game from one player's list: a flag on their seat, or on the
     /// game for its creator (DEL-5). A member may hide it once the game is
-    /// over; before that, a player whose seat is spent, or an inactive
-    /// participant (GAME-15), may. The creator is an active participant, so
-    /// hides a departed seat only once the game is over. The creator's hide
-    /// once the game is over, with their own seat or with none, marks the game
-    /// as well and hides each of their own seats, so it leaves their list;
-    /// before it is over a creator's hide of a spent seat hides only that
-    /// seat. It changes nobody's view, so no counter moves.
+    /// over; before that, a player whose seat is declined or withdrawn, or an
+    /// inactive participant (GAME-15), may. An active participant (the
+    /// creator, or a player who still holds a Claimed or Playing seat) hides a
+    /// departed seat only once the game is over. The creator's hide once the
+    /// game is over, with their own seat or with none, marks the game as well
+    /// and hides each of their own seats, so it leaves their list; before it
+    /// is over a creator's hide of a spent seat hides only that seat. It
+    /// changes nobody's view, so no counter moves.
     pub(super) fn hide(
         &mut self,
         seat: Option<SeatId>,
@@ -243,6 +244,11 @@ impl GameSession {
     ) -> Result<GameEvent, ApplyError> {
         let over = matches!(self.status, GameStatus::Finished | GameStatus::Aborted);
         let by_creator = self.creator_player_id.as_deref() == Some(sender.0.as_str());
+        let active = by_creator
+            || self.seats.iter().any(|held| {
+                held.player.as_ref() == Some(sender)
+                    && matches!(held.state, SeatState::Claimed | SeatState::Playing { .. })
+            });
         if let Some(id) = seat {
             let held = self
                 .seats
@@ -250,11 +256,11 @@ impl GameSession {
                 .find(|held| held.id == id)
                 .ok_or(ApplyError::UnknownSeatId(id))?;
             // A departed seat is an inactive participant's, who may hide the
-            // game sooner (DEL-5). The creator is always active (GAME-15), so
-            // hides only once the game is over.
+            // game sooner (DEL-5). An active participant (GAME-15) hides only
+            // once the game is over.
             let finished_with = match held.state {
                 SeatState::Declined | SeatState::Withdrawn => true,
-                SeatState::Departed { .. } => !by_creator,
+                SeatState::Departed { .. } => !active,
                 _ => false,
             };
             if !over && !finished_with {
@@ -881,6 +887,41 @@ mod tests {
         )
         .unwrap();
         assert!(game.seats()[0].hidden_by_player);
+    }
+
+    /// DEL-5, GAME-15: a player who resigned one seat but still holds another
+    /// is an active participant, so hides the resigned seat only once the game
+    /// is over.
+    #[test]
+    fn a_player_holding_two_seats_hides_a_departed_one_only_once_the_game_is_over() {
+        let mut game = creators_game();
+        for (number, name) in [(1, "bob"), (2, "bob"), (3, "carol")] {
+            add_open(&mut game);
+            claim(&mut game, number, name);
+        }
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
+        send_as(&mut game, "bob", GameMessage::Resign { seat: 1 }).unwrap();
+        assert_eq!(game.status, GameStatus::Active);
+
+        let hide = || GameMessage::Hide {
+            seat: Some(SeatId(1)),
+        };
+        let before = picture(&game);
+        assert_eq!(
+            send_as(&mut game, "bob", hide()).unwrap_err(),
+            ApplyError::GameNotOver
+        );
+        assert_eq!(picture(&game), before, "a refusal changes nothing");
+
+        send_as(&mut game, "alice", GameMessage::Resign { seat: 0 }).unwrap();
+        send_as(&mut game, "carol", GameMessage::Resign { seat: 3 }).unwrap();
+        assert_eq!(game.status, GameStatus::Finished);
+        send_as(&mut game, "bob", hide()).unwrap();
+        assert!(game.seats()[1].hidden_by_player);
     }
 
     #[test]

@@ -574,8 +574,8 @@ async fn a_seat_naming_an_account_that_does_not_exist_is_refused_and_leaves_noth
 /// kind (by name, by email, open) no message changes its `Invitation` or its
 /// invitation ID or gives it a second invitation: it keeps one
 /// `game_invitations` row and one email is sent for it; a link claim sets only
-/// its addressee; `POST /games/{game_id}/invite` answers 404; and a new seat for
-/// the same player or address, after a decline or alongside a seat still
+/// its addressee; `POST /games/{game_id}/invite` answers 404; and a new seat
+/// for the same player or address, after a decline or alongside a seat still
 /// `Invited`, is added with a new invitation ID and a second invitation sent,
 /// while the first seat keeps its own.
 #[tokio::test]
@@ -1681,12 +1681,12 @@ async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
 
 /// Box 66, the rest of its words: across a whole game, a seatless creator's
 /// start, force-resign and chat, a rename, and an administrator's abort both
-/// before the start and after it, no event names an
-/// account but a chat's author (`ChatPosted`) and the renamed player
-/// (`UserDetailsUpdated`), `ForceResigned` names no creator, and neither an
-/// event nor a state names the administrator; the log's `actor_id` says who
-/// acted. (A state names the creator, the seats' players, the invitations'
-/// addressees and the chat's authors as facts about the game, not as the actor.)
+/// before the start and after it, no event names an account but a chat's author
+/// (`ChatPosted`) and the renamed player (`UserDetailsUpdated`),
+/// `ForceResigned` names no creator, and neither an event nor a state names the
+/// administrator; the log's `actor_id` says who acted. (A state names the
+/// creator, the seats' players, the invitations' addressees and the chat's
+/// authors as facts about the game, not as the actor.)
 #[tokio::test]
 async fn only_a_chats_author_and_a_renamed_player_are_named_by_an_event_and_nobody_names_the_administrator()
  {

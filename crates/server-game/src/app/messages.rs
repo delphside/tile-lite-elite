@@ -236,10 +236,11 @@ fn authorise(
         | GameMessage::InvitationDeclined { .. }
         | GameMessage::ChatPosted { .. } => Ok(()),
         // A seat a player holds or held (a declined or withdrawn one still
-        // names them) is theirs to hide, once they are no longer playing in
-        // it. A creator's hide, with their own seat or none, once the game is
-        // over takes the game off their list too; before that it hides only
-        // the seat. When it is allowed is `apply`'s.
+        // names them) is theirs to hide. An active participant's hide of a
+        // departed seat waits for the game to be over; a creator's hide, with
+        // their own seat or none, once it is over takes the game off their
+        // list too, and before that hides only the seat. When it is allowed is
+        // `apply`'s.
         GameMessage::Hide { seat: Some(seat) } => {
             let theirs = game
                 .seat(*seat)
