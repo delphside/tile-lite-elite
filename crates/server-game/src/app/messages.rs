@@ -239,8 +239,8 @@ fn authorise(
         // names them) is theirs to hide. An active participant's hide of a
         // departed seat waits for the game to be over; a creator's hide, with
         // their own seat or none, once it is over takes the game off their
-        // list too, and before that hides only the seat. When it is allowed is
-        // `apply`'s.
+        // list too. Before then, a declined or withdrawn seat's hide hides only
+        // that seat. When it is allowed is `apply`'s.
         GameMessage::Hide { seat: Some(seat) } => {
             let theirs = game
                 .seat(*seat)

@@ -538,7 +538,7 @@ fn last_move_board_indices(moves: &[MoveRecordDto]) -> HashSet<usize> {
 /// still in progress.
 fn finished_game_summary(game: &GameStateDto) -> Option<String> {
     // An aborted game is terminal but not a result — no winner to announce,
-    // just a note that the creator called it off.
+    // just a note that it was called off.
     if game.status == GameStatus::Aborted {
         return Some("Game aborted.".to_string());
     }
