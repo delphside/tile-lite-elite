@@ -951,7 +951,7 @@ pub(crate) async fn suggest_move(
 /// any move, so nothing else triggers `run_engine_turns`: without this, an
 /// engine seat waits on turn until it too is retired for exceeding the move
 /// time limit, and every engine after it in turn the same way. TIME-3
-/// retires only the seat that overran ([4.1.0](docs/4.1.0-rules.md)); the
+/// retires only the seat that overran (`docs/4.1.0-rules.md`); the
 /// rest of the game goes on as after any other turn.
 ///
 /// Saves only when an engine advanced, because `run_engine_turns` saves a
