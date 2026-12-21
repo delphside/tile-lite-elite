@@ -950,7 +950,9 @@ pub(crate) async fn suggest_move(
 /// result. A timeout or a creator's force-resign moves the turn on outside
 /// any move, so nothing else triggers `run_engine_turns`: without this, an
 /// engine seat waits on turn until it too is retired for exceeding the move
-/// time limit, and every engine after it in turn the same way.
+/// time limit, and every engine after it in turn the same way. TIME-3
+/// retires only the seat that overran ([4.1.0](docs/4.1.0-rules.md)); the
+/// rest of the game goes on as after any other turn.
 ///
 /// Saves only when an engine advanced, because `run_engine_turns` saves a
 /// finishing turn itself and leaves every other turn to its caller; the
@@ -976,8 +978,9 @@ pub(crate) async fn play_engine_turns_after_retirement(
 /// Hobby-project default; not yet configurable per engine or per game.
 pub(crate) const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Safety ceiling on engine turns run per trigger (a `/start` or `/actions`
-/// call). This isn't meant to be hit in practice: `maybe_run_engine_turn`
+/// Safety ceiling on engine turns run per trigger (a `/start`, `/actions`
+/// or `/suggest` call, or a retirement outside a move: see
+/// `play_engine_turns_after_retirement`). This isn't meant to be hit in practice: `maybe_run_engine_turn`
 /// already stops as soon as the current seat isn't an engine, and a real
 /// game is bounded by its tile bag (well under 200 turns even worst-case).
 /// It exists only to keep a future buggy engine from hanging a request
