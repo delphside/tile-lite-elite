@@ -118,7 +118,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
                         "artefact" "crates/server-game/src/persistence.rs"
                     }
                 }
-                metrics = component "Metrics" "Counts responses by status class and error type, caught panics and WebSocket handshake failures, and records latency, in atomics the admin endpoints read." {
+                metrics = component "Metrics" "Counts responses by status class and error type, caught panics and WebSocket handshake failures, and records latency, in atomics the admin endpoint reads." {
                     properties {
                         "artefact" "crates/server-game/src/app/metrics.rs"
                     }
