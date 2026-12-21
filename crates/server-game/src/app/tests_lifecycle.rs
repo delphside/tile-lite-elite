@@ -320,12 +320,12 @@ async fn a_refused_exchange_and_a_placement_out_of_turn_leave_the_game_exactly_a
     assert_eq!(version_of(&state, &id).await, before.2 + 2);
 }
 
-/// Box 41: a force-end and a sweep's deletion publish through the same path as
+/// Box 41: an administrator's abort and a sweep's deletion publish through the same path as
 /// a request: subscribers to the game are told the new state, or `GameRemoved`
 /// and their stream ends. (A timeout's is
 /// `tests_account_lifecycle::a_timeout_announces_a_finish_only_when_the_game_finishes`.)
 #[tokio::test]
-async fn a_force_end_and_a_sweeps_deletion_reach_the_subscribers_as_a_request_does() {
+async fn an_admin_abort_and_a_sweeps_deletion_reach_the_subscribers_as_a_request_does() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
     let game = create_two_human_game(app.clone()).await;
@@ -344,9 +344,9 @@ async fn a_force_end_and_a_sweeps_deletion_reach_the_subscribers_as_a_request_do
     assert_eq!(ended.status(), StatusCode::OK);
     for updates in [&mut for_alice, &mut for_bob] {
         let (view, because) = the_one_update(updates).await;
-        assert_eq!(view.status, game_wire::GameStatus::Finished);
+        assert_eq!(view.status, game_wire::GameStatus::Aborted);
         assert!(
-            matches!(because, Some(GameEventDto::Finished { .. })),
+            matches!(because, Some(GameEventDto::Aborted)),
             "told what ended it: {because:?}"
         );
     }
@@ -1537,7 +1537,7 @@ async fn an_abort_of_a_finished_or_an_aborted_game_is_refused_and_leaves_the_rat
 /// beyond the seat it acted on; the log row's `actor_id` does. (A chat names its
 /// author, 71-05b's `ChatPosted { seat, player }`, and a rename its player; both
 /// are by design and are left out.) The creator's abort and an administrator's
-/// force-end of a game not started are the same event, told apart in the log.
+/// abort are the same event, told apart in the log.
 #[tokio::test]
 async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
     let state = create_test_state(&test_database_url()).await;
@@ -1637,7 +1637,7 @@ async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
     );
     assert_eq!(actor_of("passed").as_deref(), Some(bob.player_id.as_str()));
 
-    // A creator's abort and an administrator's force-end say the same thing.
+    // A creator's abort and an administrator's say the same thing.
     let by_creator = alices_open_game(&state, a).await;
     let by_admin = alices_open_game(&state, a).await;
     let mut seen = Vec::new();
@@ -1680,8 +1680,8 @@ async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
 }
 
 /// Box 66, the rest of its words: across a whole game, a seatless creator's
-/// start, force-resign and chat, a rename, and an administrator's force-end both
-/// before the start (an abort) and after it (a finish), no event names an
+/// start, force-resign and chat, a rename, and an administrator's abort both
+/// before the start and after it, no event names an
 /// account but a chat's author (`ChatPosted`) and the renamed player
 /// (`UserDetailsUpdated`), `ForceResigned` names no creator, and neither an
 /// event nor a state names the administrator; the log's `actor_id` says who
@@ -1734,7 +1734,7 @@ async fn only_a_chats_author_and_a_renamed_player_are_named_by_an_event_and_nobo
         api::GameStatus::Finished
     );
 
-    // An abort by the creator, one by the administrator, and a force-end by the
+    // An abort by the creator, one by the administrator, and one by the
     // administrator of a game in play.
     let by_creator = alices_open_game(&state, a).await;
     accepted(send_abort(app(), a, &by_creator).await).await;
@@ -1846,17 +1846,15 @@ async fn only_a_chats_author_and_a_renamed_player_are_named_by_an_event_and_nobo
         Some("administrator")
     );
     assert_eq!(
-        actor(&states[3].1, "finished").as_deref(),
+        actor(&states[3].1, "aborted").as_deref(),
         Some("administrator")
     );
     assert!(
-        actor(&states[3].1, "finished").is_some()
-            && states[3]
-                .1
-                .iter()
-                .any(|row| row.0 == "finished"
-                    && row.2.starts_with(r#"{"kind":"finished","winner":"#)),
-        "the force-end's event is a finish that names no one"
+        states[3]
+            .1
+            .iter()
+            .any(|row| row.0 == "aborted" && row.2 == r#"{"kind":"aborted"}"#),
+        "the administrator's abort in play is an event that names no one"
     );
 }
 
@@ -1948,7 +1946,7 @@ async fn the_admin_deletes_a_game_not_started_and_a_game_over_and_refuses_one_in
     }
     assert_eq!(games_in_the_database(&state).await, vec![in_play.clone()]);
 
-    // The administrator ends it, and then it is not in play.
+    // The administrator aborts it, and then it is not in play.
     let ended = send_admin::<()>(
         app(),
         Method::POST,

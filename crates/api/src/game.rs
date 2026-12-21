@@ -444,11 +444,6 @@ pub enum GameEventDto {
     },
     Started,
     Aborted,
-    /// A game that ends without a turn: an administrator's force-end after
-    /// the start.
-    Finished {
-        winner: Option<u8>,
-    },
     UserDetailsUpdated {
         player: String,
     },
@@ -613,7 +608,7 @@ mod tests {
             E::InvitationPassed { .. } | E::InvitationAccepted { .. } => {}
             E::InvitationDeclined { .. } | E::SeatWithdrawn { .. } | E::SeatAdded { .. } => {}
             E::SeatsSwapped { .. } | E::KeepRequested | E::SeatHidden { .. } => {}
-            E::ReminderSent { .. } | E::Started | E::Aborted | E::Finished { .. } => {}
+            E::ReminderSent { .. } | E::Started | E::Aborted => {}
             E::UserDetailsUpdated { .. } | E::ChatPosted { .. } => {}
         }
         match s {
@@ -817,7 +812,6 @@ mod tests {
                 (E::ReminderSent { seat: 0 }, "reminder_sent"),
                 (E::Started, "started"),
                 (E::Aborted, "aborted"),
-                (E::Finished { winner: None }, "finished"),
                 (
                     E::UserDetailsUpdated { player: "p".into() },
                     "user_details_updated",
@@ -830,7 +824,7 @@ mod tests {
                     "chat_posted",
                 ),
             ],
-            21,
+            20,
         );
         pin(
             &[

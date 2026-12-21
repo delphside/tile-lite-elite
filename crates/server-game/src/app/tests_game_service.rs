@@ -7,7 +7,7 @@
 //! change; a change has happened only once it is in the database, D69) and
 //! 71-08's *Database* (`game_events`: one row for each applied change, with its
 //! version, kind and actor; deleted with its game), with GAME-11 (an
-//! administrator's force-end names the administrator).
+//! administrator's abort names the administrator).
 
 use super::tests::{
     create_test_state, create_two_human_game_waiting, loopback_peer, read_json, register_player,
@@ -309,14 +309,14 @@ async fn a_pre_start_event_names_its_seat_by_id_and_still_names_the_right_seat_a
 }
 
 #[tokio::test]
-async fn an_administrators_force_end_before_the_start_aborts_and_names_the_administrator() {
+async fn an_administrators_abort_names_the_administrator_and_the_creators_does_not() {
     let state = create_test_state(&test_database_url()).await;
     let forced = waiting_game(&state).await;
     let aborted_by_creator = waiting_game(&state).await;
 
-    submit(&state, &forced, system(SystemMessage::AdminForceEnd))
+    submit(&state, &forced, system(SystemMessage::AdminAbort))
         .await
-        .expect("a waiting game is force-ended");
+        .expect("a waiting game is aborted");
     submit(&state, &aborted_by_creator, from(ALICE, GameMessage::Abort))
         .await
         .expect("the creator aborts");
@@ -334,26 +334,25 @@ async fn an_administrators_force_end_before_the_start_aborts_and_names_the_admin
 }
 
 #[tokio::test]
-async fn a_force_end_after_the_start_logs_finished_for_the_administrator_and_a_server_message_has_no_actor()
- {
+async fn an_abort_in_play_logs_aborted_for_the_administrator_and_a_server_message_has_no_actor() {
     let state = create_test_state(&test_database_url()).await;
     let id = started_game(&state).await;
 
     submit(&state, &id, system(SystemMessage::ReminderSent { seat: 0 }))
         .await
         .expect("a reminder is recorded");
-    let accepted = submit(&state, &id, system(SystemMessage::AdminForceEnd))
+    let accepted = submit(&state, &id, system(SystemMessage::AdminAbort))
         .await
-        .expect("a game in play is force-ended");
+        .expect("a game in play is aborted");
     assert_eq!(
-        accepted.applied.finished,
-        Some(crate::game_state::Finish::ForceEnded)
+        accepted.applied.finished, None,
+        "an abort settles no ratings"
     );
 
     let rows = log(&state, &id).await;
     assert_eq!(
         kinds(&rows),
-        ["created", "started", "reminder_sent", "finished"]
+        ["created", "started", "reminder_sent", "aborted"]
     );
     assert_eq!(rows[2].actor_id, None, "a reminder is the server's own");
     assert_eq!(
@@ -372,9 +371,9 @@ async fn a_hide_and_a_reminder_log_a_row_without_moving_the_version_or_publishin
     submit(&state, &id, system(SystemMessage::ReminderSent { seat: 0 }))
         .await
         .expect("a reminder is recorded");
-    submit(&state, &id, system(SystemMessage::AdminForceEnd))
+    submit(&state, &id, system(SystemMessage::AdminAbort))
         .await
-        .expect("the game ends");
+        .expect("the game is aborted");
     let ended = version_of(&state, &id).await;
     published(&mut events).await;
     submit(&state, &id, from(ALICE, GameMessage::Hide { seat: None }))
@@ -388,7 +387,7 @@ async fn a_hide_and_a_reminder_log_a_row_without_moving_the_version_or_publishin
             "created",
             "started",
             "reminder_sent",
-            "finished",
+            "aborted",
             "seat_hidden"
         ]
     );
@@ -469,7 +468,7 @@ async fn a_change_is_published_once_it_is_saved_with_the_event_that_made_it() {
         .await
         .unwrap();
     told.extend(published(&mut events).await);
-    submit(&state, &id, system(SystemMessage::AdminForceEnd))
+    submit(&state, &id, system(SystemMessage::AdminAbort))
         .await
         .unwrap();
     told.extend(published(&mut events).await);
@@ -492,9 +491,9 @@ async fn a_change_is_published_once_it_is_saved_with_the_event_that_made_it() {
     ));
     assert!(matches!(
         states[2].2,
-        Some(api::game::GameEventDto::Finished { .. })
+        Some(api::game::GameEventDto::Aborted)
     ));
-    assert_eq!(states[2].1, game_wire::GameStatus::Finished);
+    assert_eq!(states[2].1, game_wire::GameStatus::Aborted);
     let versions: Vec<i64> = states.iter().map(|state| state.0).collect();
     assert_eq!(versions, [2, 3, 4], "each carries the version it made");
 }
@@ -1062,7 +1061,7 @@ async fn every_message_that_changes_a_game_leaves_a_row_naming_who_made_the_chan
             "started",
             "passed",
             "chat_posted",
-            "finished",
+            "aborted",
             "seat_hidden"
         ]
     );

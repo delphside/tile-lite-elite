@@ -148,6 +148,6 @@ pub(super) fn all() -> Vec<Route> {
         row(Post,   "/admin/users/{player_id}/reset-password", Loopback, Unlimited, admin_reset_password),
         row(Get,    "/admin/games",                  Loopback, Unlimited, admin_list_games),
         row(Delete, "/admin/games/{game_id}",        Loopback, Unlimited, admin_delete_game),
-        row(Post,   "/admin/games/{game_id}/force-end",        Loopback, Unlimited, admin_force_end_game),
+        row(Post,   "/admin/games/{game_id}/force-end",        Loopback, Unlimited, admin_abort_game),
     ]
 }

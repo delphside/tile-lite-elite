@@ -253,8 +253,8 @@ impl GameSession {
 }
 
 /// One move of the history as the wire has it. A record that is not a turn of
-/// play (the abort's and an administrator's force-end, which the game's status
-/// and the log already say) has no kind on the wire and is left out.
+/// play (the abort, whoever made it, which the game's status and the log
+/// already say) has no kind on the wire and is left out.
 fn move_record_for_view(record: &super::MoveRecord) -> Option<MoveRecord> {
     let kind = match record.move_type.as_str() {
         "place" => MoveKind::Place,

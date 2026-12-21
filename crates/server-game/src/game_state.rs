@@ -725,10 +725,11 @@ impl GameSession {
     }
 
     /// The seat `player` is invited to by name and has not answered, while the
-    /// game is not over: aborting cancels every invitation still pending
-    /// (GAME-1), though the seat is left `Invited`, so an invitation in a game
-    /// that is over is not an unanswered one. What lists the game to an
-    /// invitee, lets them read it and chat in it all ask this.
+    /// game is not over: they are its invitee (GAME-15). Aborting cancels
+    /// every invitation still pending (GAME-1), though the seat is left
+    /// `Invited`, so an invitation in a game that is over is not an unanswered
+    /// one. What lists the game to an invitee, lets them read it and chat in
+    /// it all ask this.
     pub(crate) fn invited_seat_of(&self, player: &str) -> Option<&Seat> {
         if matches!(self.status, GameStatus::Finished | GameStatus::Aborted) {
             return None;
@@ -741,13 +742,14 @@ impl GameSession {
         })
     }
 
-    /// Whether `player` may post in this game, and so read its chat (GAME-12;
-    /// 71-03's table): its creator, even holding no seat, a participant
-    /// (GAME-15), and a player whose invitation to one of its seats is still
-    /// pending (GAME-1). The player of a seat `Declined` or `Withdrawn` may
-    /// not, unless they qualify another way. Not gated on the game's status,
-    /// except the invitee's (`invited_seat_of`): participants and the creator
-    /// chat after a game finishes, and for the week until it is swept.
+    /// Whether `player` may post in this game, and so read its chat: a member
+    /// (GAME-12, GAME-15; 71-03's table). That is its creator, even holding no
+    /// seat, the player of a `Claimed`, `Playing` or `Departed` seat (a
+    /// finished game's winners and defeated are its `Playing` seats), and an
+    /// invitee. The player of a seat `Declined` or `Withdrawn` may not, unless
+    /// they are a member another way. Not gated on the game's status, except
+    /// the invitee's (`invited_seat_of`): the other members chat after a game
+    /// finishes, and for the week until it is swept.
     pub fn may_chat(&self, player: &PlayerId) -> bool {
         self.creator_player_id.as_deref() == Some(player.0.as_str())
             || self.invited_seat_of(&player.0).is_some()
@@ -1133,46 +1135,13 @@ impl GameSession {
         Ok(self.handle_seat_exit(seat_number, now))
     }
 
-    /// The admin cleanup tool's own ending path (`admin_force_end_game` in
-    /// `app/admin.rs`, as `SystemMessage::AdminForceEnd`) — for abandoned/stuck games, bypassing normal win/resign/
-    /// timeout logic entirely (no `winner_seat`, no `resigned` flag, can
-    /// even apply to a `Waiting` game with unclaimed seats). Pushes a
-    /// terminal move so downstream code can tell this ending apart from
-    /// every other kind — specifically, rating: an admin force-end
-    /// shouldn't move anyone's ELO, same reasoning as a timeout or a
-    /// creator-forced resignation not moving it either.
-    /// Rejects a game that has already ended, for the same reason `abort`
-    /// does: `Finished` and `Aborted` mean genuinely different things (a
-    /// played-out result vs. no result at all), and silently overwriting
-    /// either with a fresh `Finished` would rewrite history — turning an
-    /// abort into an apparent real ending, or stacking a second
-    /// `admin_force_end` record onto a game that needed no intervention.
-    /// The guard is what makes the command idempotent-by-refusal rather
-    /// than destructive on a mistyped id.
-    ///
-    /// **A game not started is aborted, not finished** (GAME-11): it has no
-    /// result to freeze. The force-end of a game in play is a `Finished` game
-    /// with the seats as they stand.
-    fn admin_force_finish(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
-        if self.status == GameStatus::Waiting {
-            return self.abort_game(now, "Game aborted by an administrator");
-        }
-        if self.status == GameStatus::Finished || self.status == GameStatus::Aborted {
-            return Err(ApplyError::GameOver);
-        }
-        let next_move_number = self.next_move_number();
-        self.moves.push(MoveRecord {
-            move_number: next_move_number,
-            seat_number: self.current_seat,
-            move_type: "admin_force_end".to_string(),
-            main_word: None,
-            score_delta: 0,
-            positions: Vec::new(),
-            description: "Game force-ended by admin".to_string(),
-            elapsed_us: None,
-        });
-        self.end_game(GameStatus::Finished, now);
-        Ok(GameEvent::Finished { winner: None })
+    /// An administrator's abort (GAME-11), the creator's in all but the
+    /// record of who made it: the game is aborted, whether it is waiting or in
+    /// play, with no result and no rating change (RATE-1). A game already
+    /// over is refused, as `abort_game` refuses it, so a mistyped id cannot
+    /// turn a result into an abort.
+    fn admin_abort(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
+        self.abort_game(now, "Game aborted by an administrator")
     }
 
     /// The creator's "abort" — cancels the whole game at once, conceptually
@@ -1965,9 +1934,12 @@ mod tests {
         let mut forced = two_human_game(Some("alice"));
         start(&mut forced);
         forced
-            .apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW)
-            .expect("force finish");
-        assert!(forced.ended_at.is_some(), "force-end should stamp ended_at");
+            .apply(GameCommand::System(SystemMessage::AdminAbort), NOW)
+            .expect("admin abort");
+        assert!(
+            forced.ended_at.is_some(),
+            "admin abort should stamp ended_at"
+        );
 
         let mut resigned = two_human_game(Some("alice"));
         start(&mut resigned);

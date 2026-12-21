@@ -319,7 +319,6 @@ fn events() -> Vec<GameEventDto> {
         },
         GameEventDto::SeatsSwapped { a: 4, b: 9 },
         GameEventDto::SeatHidden { seat: None },
-        GameEventDto::Finished { winner: None },
         GameEventDto::ChatPosted {
             seat: Some(4),
             player: "p4".into(),

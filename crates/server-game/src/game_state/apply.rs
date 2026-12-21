@@ -90,10 +90,9 @@ pub enum SystemMessage {
     AccountDeleted { player: PlayerId },
     /// The seat on turn ran out its time (`move_time_limit_seconds`).
     TimeOut { seat: u8 },
-    /// An administrator ends the game outright: one not started is aborted
-    /// (GAME-11), the log's `Aborted` row naming the administrator as its
-    /// actor.
-    AdminForceEnd,
+    /// An administrator aborts the game, in any state but over (GAME-11): the
+    /// log's `Aborted` row names the administrator as its actor.
+    AdminAbort,
     /// A move-time reminder went out for the seat, so it is not sent twice.
     ReminderSent { seat: u8 },
     /// The account was renamed (71-03, *Which changes move which counter*): the
@@ -149,10 +148,6 @@ pub enum GameEvent {
     /// where they hold none.
     SeatHidden {
         seat: Option<SeatId>,
-    },
-    /// An administrator's force-end.
-    Finished {
-        winner: Option<u8>,
     },
     ChatPosted {
         player: PlayerId,
@@ -219,7 +214,6 @@ impl GameEvent {
             Self::SeatWithdrawn { .. } => "seat_withdrawn",
             Self::SeatsSwapped { .. } => "seats_swapped",
             Self::SeatHidden { .. } => "seat_hidden",
-            Self::Finished { .. } => "finished",
             Self::ChatPosted { .. } => "chat_posted",
             Self::ReminderSent { .. } => "reminder_sent",
             Self::InvitationPassed { .. } => "invitation_passed",
@@ -269,7 +263,6 @@ impl GameEvent {
             Self::SeatHidden { seat } => Dto::SeatHidden {
                 seat: seat.map(|seat| seat.0),
             },
-            Self::Finished { winner } => Dto::Finished { winner: *winner },
             Self::ChatPosted { player } => Dto::ChatPosted {
                 // The author's seat by its id, which the start never changes;
                 // none for a creator who holds no seat.
@@ -343,8 +336,6 @@ pub enum Finish {
     /// left standing after resignations or time-outs. What it does to ratings
     /// is `stats::settle_ratings`'s, which reads the move types.
     Played,
-    /// An administrator's force-end: no rating changes.
-    ForceEnded,
 }
 
 /// Which change of the roster came after the start. Each keeps the sentence
@@ -378,7 +369,7 @@ pub enum ApplyError {
     GameNotActiveToResign,
     /// A force-resignation in a game that is not under way.
     GameNotActiveToForceResign,
-    /// An abort or force-end of a game already `Finished` or `Aborted`.
+    /// An abort of a game already `Finished` or `Aborted`.
     GameOver,
     /// A start, a keep, an accept, a decline or a claim on an aborted game: the
     /// player is told why. Checked before anything else about an invitation
@@ -562,7 +553,6 @@ impl GameSession {
         now: i64,
         elapsed_us: Option<u64>,
     ) -> Result<Applied, ApplyError> {
-        let admin_end = matches!(command, GameCommand::System(SystemMessage::AdminForceEnd));
         let was_finished = self.status == GameStatus::Finished;
 
         // Whether a client could see the change: everything but a reminder.
@@ -671,7 +661,7 @@ impl GameSession {
                     self.time_out(seat, now)?;
                     GameEvent::TimedOut { seat }
                 }
-                SystemMessage::AdminForceEnd => self.admin_force_finish(now)?,
+                SystemMessage::AdminAbort => self.admin_abort(now)?,
                 SystemMessage::ReminderSent { seat } => {
                     if self.status != GameStatus::Active {
                         return Err(ApplyError::GameNotActive);
@@ -695,11 +685,7 @@ impl GameSession {
             self.version += 1;
         }
         let finished =
-            (self.status == GameStatus::Finished && !was_finished).then_some(if admin_end {
-                Finish::ForceEnded
-            } else {
-                Finish::Played
-            });
+            (self.status == GameStatus::Finished && !was_finished).then_some(Finish::Played);
         Ok(Applied {
             version: self.version,
             event: Some(event),
@@ -1250,16 +1236,22 @@ mod tests {
     }
 
     #[test]
-    fn an_admin_force_end_finishes_the_game_with_no_rating_and_only_once() {
+    fn an_admin_abort_in_play_aborts_the_game_with_no_result_and_only_once() {
         let mut game = started(2);
         let (version, turn) = (game.version(), game.turn());
         let applied = game
-            .apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW)
+            .apply(GameCommand::System(SystemMessage::AdminAbort), NOW)
             .unwrap();
-        assert_eq!(applied.finished, Some(Finish::ForceEnded));
+        assert_eq!(applied.event, Some(GameEvent::Aborted));
+        assert_eq!(applied.finished, None, "an abort settles no ratings");
+        assert_eq!(game.status, GameStatus::Aborted);
+        assert_eq!(game.winner_seat, None);
         assert_eq!((game.version(), game.turn()), (version + 1, turn));
         assert_eq!(game.ended_at, Some(NOW));
-        let again = game.apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW);
+        let record = game.moves.last().unwrap();
+        assert_eq!(record.move_type, "abort");
+        assert_eq!(record.description, "Game aborted by an administrator");
+        let again = game.apply(GameCommand::System(SystemMessage::AdminAbort), NOW);
         assert_eq!(again.unwrap_err(), ApplyError::GameOver);
         assert_eq!(game.version(), version + 1);
     }
@@ -1764,9 +1756,9 @@ mod tests {
                 1,
             ),
             (
-                "System AdminForceEnd",
+                "System AdminAbort",
                 started(2),
-                GameCommand::System(SystemMessage::AdminForceEnd),
+                GameCommand::System(SystemMessage::AdminAbort),
                 1,
             ),
             (
@@ -1827,7 +1819,7 @@ mod tests {
                     SystemMessage::InvitationPassed { .. } => "System InvitationPassed",
                     SystemMessage::AccountDeleted { .. } => "System AccountDeleted",
                     SystemMessage::TimeOut { .. } => "System TimeOut",
-                    SystemMessage::AdminForceEnd => "System AdminForceEnd",
+                    SystemMessage::AdminAbort => "System AdminAbort",
                     SystemMessage::ReminderSent { .. } => "System ReminderSent",
                     SystemMessage::UpdateUserDetails { .. } => "System UpdateUserDetails",
                 },
@@ -1987,9 +1979,9 @@ mod tests {
                 GameCommand::System(SystemMessage::TimeOut { seat: 0 }),
             ),
             (
-                "System AdminForceEnd of a finished game",
+                "System AdminAbort of a finished game",
                 finished(),
-                GameCommand::System(SystemMessage::AdminForceEnd),
+                GameCommand::System(SystemMessage::AdminAbort),
             ),
             (
                 "System ReminderSent to a waiting game",
@@ -2104,7 +2096,7 @@ mod tests {
             (
                 "an admin force-end",
                 started(2),
-                GameCommand::System(SystemMessage::AdminForceEnd),
+                GameCommand::System(SystemMessage::AdminAbort),
                 0,
             ),
             (

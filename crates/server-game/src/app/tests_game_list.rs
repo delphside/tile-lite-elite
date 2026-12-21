@@ -322,11 +322,13 @@ async fn a_creator_hiding_their_own_seat_keeps_the_game_until_they_hide_it_as_cr
 }
 
 #[tokio::test]
-async fn a_creator_who_hid_their_seat_after_the_start_still_has_the_game_until_it_is_over() {
+async fn a_creator_who_left_the_game_in_play_still_has_it_until_it_is_over() {
     let game = invited_game().await.accepted().await;
     accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
 
-    // Alice leaves the game in play and hides her seat; the game goes on.
+    // Alice leaves the game in play. She is still its creator, an active
+    // participant (GAME-15), so cannot hide her seat before it is over
+    // (DEL-5); the game goes on.
     accepted(
         send_resign(
             game.app.clone(),
@@ -337,17 +339,19 @@ async fn a_creator_who_hid_their_seat_after_the_start_still_has_the_game_until_i
         .await,
     )
     .await;
-    accepted(
-        send_hide(
-            game.app.clone(),
-            &game.alice.session_token,
-            &game.game_id,
-            Some(ALICE_SEAT),
-        )
-        .await,
+    let own_seat = send_hide(
+        game.app.clone(),
+        &game.alice.session_token,
+        &game.game_id,
+        Some(ALICE_SEAT),
     )
     .await;
-    assert_eq!(game.relationships().await[0], Some(Creator), "after start");
+    assert_eq!(own_seat.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        game.relationships().await[0],
+        Some(Participant),
+        "listed still, by the seat she holds"
+    );
 
     // Hiding it as its creator waits for the end.
     let early = send_hide(
@@ -358,7 +362,7 @@ async fn a_creator_who_hid_their_seat_after_the_start_still_has_the_game_until_i
     )
     .await;
     assert_eq!(early.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(game.relationships().await[0], Some(Creator));
+    assert_eq!(game.relationships().await[0], Some(Participant));
 
     // The others leave; the game is over, and Alice hides it as its creator.
     for (token, seat) in [(&game.bob.session_token, 1), (&game.carol.session_token, 2)] {

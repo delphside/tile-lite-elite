@@ -359,7 +359,7 @@ fn log_lifecycle(game: &GameSession, applied: &Applied, was_over: bool) {
 fn actor_of(command: &GameCommand) -> Option<String> {
     match command {
         GameCommand::Player { sender, .. } => Some(sender.0.clone()),
-        GameCommand::System(SystemMessage::AdminForceEnd) => Some(ADMINISTRATOR.to_string()),
+        GameCommand::System(SystemMessage::AdminAbort) => Some(ADMINISTRATOR.to_string()),
         // The renamed player made the change, though no message of theirs did.
         GameCommand::System(SystemMessage::UpdateUserDetails { player }) => Some(player.0.clone()),
         GameCommand::System(_) => None,

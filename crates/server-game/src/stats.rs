@@ -9,23 +9,6 @@ use sqlx::{Pool, Row, Sqlite, Transaction};
 
 use crate::game_state::GameSession;
 
-/// The move type of the very last move recorded, if any — for a `Finished`
-/// game this is whichever action actually finished it: `"place"`/
-/// `"pass"`/`"exchange"` for someone going out or hitting the scoreless-
-/// turn limit, **or `"rack_adjustment"`**, where that finish changed scores
-/// (each change is a record of its own, after the move), `"resign"`/`"force_resign"`/`"timeout"` if the very last
-/// active seat exited (the game only continues past an individual exit
-/// while 2+ active seats remain — see `GameSession::handle_seat_exit`), or
-/// `"admin_force_end"` for the admin cleanup tool. `None` only for a game
-/// with no moves at all (e.g. admin-force-ending a `Waiting` game that
-/// never started). Used only to detect the `admin_force_end` case today —
-/// per-seat exit classification for ranking/rating goes through
-/// `seat_exit` instead, since a game can have exit moves scattered
-/// throughout its history, not just as the last move.
-fn terminal_move_type(session: &GameSession) -> Option<&str> {
-    session.moves.last().map(|mv| mv.move_type.as_str())
-}
-
 /// A game's outcome for one seat, once it's `Finished`. Mutually exclusive —
 /// a finished game assigns exactly one of these to every seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,14 +157,9 @@ const RATING_FLOOR: f64 = 100.0;
 /// applied and no way to retry). Deliberately conservative about when it
 /// writes anything:
 ///
-/// - Skips entirely (no writes, no `games_rated` change) when the game's
-///   terminal move was an admin force-end — the one ending with no
-///   per-seat signal at all (see `SystemMessage::AdminForceEnd`), so
-///   there's nothing to attribute a rating change to.
 /// - A seat whose own exit was a force-resignation or a timeout is left
 ///   out of ranking entirely — not "last", simply not rated by this game
-///   at all, same treatment as an unresolvable seat (no `player_id`, e.g. an
-///   unclaimed seat on an admin-force-ended `Waiting` game).
+///   at all, same treatment as an unresolvable seat (no `player_id`).
 /// - Skips entirely if fewer than 2 rankable seats remain.
 ///
 /// The remaining seats rank in two tiers: still-active "finishers" (by
@@ -215,10 +193,6 @@ pub async fn settle_ratings(
     session: &GameSession,
     ended_at: i64,
 ) -> Result<(), sqlx::Error> {
-    if terminal_move_type(session) == Some("admin_force_end") {
-        return Ok(());
-    }
-
     // (account, rank_key) per rankable seat. `rank_key`'s
     // first element is the tier — 1 (finisher) always outranks 0
     // (resigner) regardless of the second element, since tuples compare

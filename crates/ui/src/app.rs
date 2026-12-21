@@ -808,7 +808,7 @@ pub fn RootApp() -> Element {
             .is_some_and(|participant| !participant.resigned);
     // `None` unless this game just moved the viewer's own rating — either
     // it's still in progress, this ending skipped rating (timeout/forced
-    // resignation/admin force-end), or the viewer holds no seat here at
+    // resignation/abort), or the viewer holds no seat here at
     // all. See `ParticipantDto.rating_before`/`rating_after`.
     let my_rating_delta = viewer_player_id.as_deref().and_then(|my_id| {
         game_for_view

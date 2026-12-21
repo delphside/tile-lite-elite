@@ -1,5 +1,5 @@
 //! Operator tooling for a tile-lite-elite server: list/delete users, reset
-//! passwords, list/delete/force-end games. Talks to the server's `/admin/*`
+//! passwords, list/delete/abort games (`force-end`). Talks to the server's `/admin/*`
 //! endpoints over plain HTTP rather than touching the database directly, so
 //! it can't drift from the cascading-delete/password-hashing logic the
 //! server already has to get right for its own sake.
@@ -148,12 +148,12 @@ enum GamesAction {
         older_than_days: Option<i64>,
     },
     /// Delete a game and all its moves, chat, participants, invitations and
-    /// rating history. Refused for a game in play (ADM-2): force-end it first,
-    /// or wait for it to end or time out.
+    /// rating history. Refused for a game in play (ADM-2): abort it first with
+    /// `force-end`, or wait for it to end or time out.
     Delete { game_id: String },
-    /// Mark a stuck or abandoned game Finished without going through
-    /// per-seat resignation. Doesn't touch scores. Refused for a game that
-    /// has already finished or been aborted.
+    /// Abort a stuck or abandoned game, waiting or in play, as its creator
+    /// may: it records no result and changes nobody's rating. Refused for a
+    /// game that has already finished or been aborted.
     ForceEnd { game_id: String },
 }
 
@@ -705,10 +705,11 @@ fn run_games(
             );
         }
         GamesAction::ForceEnd { game_id } => {
-            // The server returns the game as the force-end left it, not just
-            // a status code — worth showing, since the scores are the one
-            // thing an operator wants to see after ending a game by hand.
-            let finished: api::AdminGameSummaryDto = check_response(
+            // The server returns the game as the abort left it, not just a
+            // status code — worth showing, since the scores as they stood are
+            // the one thing an operator wants to see after ending a game by
+            // hand.
+            let aborted: api::AdminGameSummaryDto = check_response(
                 client
                     .post(format!("{server}/admin/games/{game_id}/force-end"))
                     .send()
@@ -717,17 +718,17 @@ fn run_games(
             .json()
             .map_err(fmt_err)?;
             if output.json {
-                print_json(&finished)?;
+                print_json(&aborted)?;
                 return Ok(());
             }
-            println!("Game {game_id} marked finished.");
-            println!("Final scores: {}", describe_final_scores(&finished));
+            println!("Game {game_id} aborted.");
+            println!("Scores as they stood: {}", describe_scores(&aborted));
         }
     }
     Ok(())
 }
 
-fn describe_final_scores(game: &api::AdminGameSummaryDto) -> String {
+fn describe_scores(game: &api::AdminGameSummaryDto) -> String {
     let mut seats: Vec<&api::AdminParticipantDto> = game.participants.iter().collect();
     seats.sort_by_key(|seat| seat.seat_number);
     seats

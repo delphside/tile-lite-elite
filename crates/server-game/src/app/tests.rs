@@ -3448,10 +3448,10 @@ async fn saves_keep_the_games_real_start_and_end_times_and_the_sweep_uses_the_en
             .await
             .expect("game should exist");
         game.apply(
-            GameCommand::System(SystemMessage::AdminForceEnd),
+            GameCommand::System(SystemMessage::AdminAbort),
             now_unix_seconds(),
         )
-        .expect("force finish");
+        .expect("admin abort");
         game.ended_at = Some(long_ago);
         persistence::save_game(&state.db, &game)
             .await
@@ -4409,7 +4409,7 @@ async fn timeout_does_not_move_rating() {
 }
 
 #[tokio::test]
-async fn admin_force_end_does_not_move_rating() {
+async fn an_admin_abort_in_play_does_not_move_rating() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
     let app = build_router(state.clone());
@@ -4424,11 +4424,11 @@ async fn admin_force_end_does_not_move_rating() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
-    let finished: api::AdminGameSummaryDto = read_json(response).await;
-    assert_eq!(finished.status, api::GameStatus::Finished);
+    let aborted: api::AdminGameSummaryDto = read_json(response).await;
+    assert_eq!(aborted.status, api::GameStatus::Aborted);
     assert!(
         rating_rows(&state, &started.game.id).await.is_empty(),
-        "an admin force-end must not move rating"
+        "an admin abort must not move rating"
     );
 }
 
@@ -5248,7 +5248,7 @@ async fn admin_can_list_and_delete_games() {
         .expect("created game should be listed");
     assert!(listed_game.created_at > 0);
 
-    // The game is in play, which the administrator ends before deleting it
+    // The game is in play, which the administrator aborts before deleting it
     // (ADM-2).
     let ended = send_admin::<()>(
         app.clone(),
@@ -5348,7 +5348,7 @@ async fn deleting_a_game_deletes_its_children_and_only_its_own_and_unlinks_its_r
         "game_messages",
         "game_events",
     ];
-    // The game is in play, which the administrator ends before deleting it
+    // The game is in play, which the administrator aborts before deleting it
     // (ADM-2).
     let ended = send_admin::<()>(
         app.clone(),
@@ -5451,12 +5451,11 @@ async fn admin_games_list_filters_by_aborted_status() {
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 }
 
-/// `Finished` and `Aborted` mean different things, and force-end used to
-/// overwrite either with a fresh `Finished` — turning a creator's abort
-/// into an apparent real ending and stacking a second `admin_force_end`
-/// move onto games that were already over.
+/// `Finished` and `Aborted` mean different things, and an administrator's abort
+/// leaves either as it was: a game already over is refused, and the creator's
+/// abort or a result is not overwritten or given a second record.
 #[tokio::test]
-async fn admin_force_end_rejects_a_game_that_has_already_ended() {
+async fn an_admin_abort_rejects_a_game_that_has_already_ended() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
     let app = build_router(state);
@@ -5488,15 +5487,15 @@ async fn admin_force_end_rejects_a_game_that_has_already_ended() {
     assert_eq!(
         still_aborted.status,
         api::GameStatus::Aborted,
-        "a refused force-end must leave the abort intact"
+        "a refused abort must leave the abort intact"
     );
     assert!(
         still_aborted.moves.is_empty(),
-        "a refused force-end must not record a move"
+        "a refused abort must not record a move"
     );
 
-    // The same guard applies to a game force-ended once already.
-    let played = create_and_start_engine_game(app.clone(), "ForceEndTwice").await;
+    // The same guard applies to a game the administrator aborted already.
+    let played = create_and_start_engine_game(app.clone(), "AbortTwice").await;
     let first = send_admin::<()>(
         app.clone(),
         Method::POST,
@@ -5731,7 +5730,7 @@ async fn admin_deleting_a_game_keeps_its_rating_history() {
 }
 
 #[tokio::test]
-async fn admin_can_force_end_a_stuck_game() {
+async fn an_admin_can_abort_a_stuck_game_in_play_and_it_has_no_result() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
     let app = build_router(state);
@@ -5749,7 +5748,7 @@ async fn admin_can_force_end_a_stuck_game() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let ended: api::AdminGameSummaryDto = read_json(response).await;
-    assert_eq!(ended.status, api::GameStatus::Finished);
+    assert_eq!(ended.status, api::GameStatus::Aborted);
 
     let fetched: GameStateDto = read_json(
         send_empty_auth(
@@ -5761,7 +5760,8 @@ async fn admin_can_force_end_a_stuck_game() {
         .await,
     )
     .await;
-    assert_eq!(fetched.status, api::GameStatus::Finished);
+    assert_eq!(fetched.status, api::GameStatus::Aborted);
+    assert_eq!(fetched.winner_seat, None);
 }
 
 #[tokio::test]
@@ -7333,10 +7333,10 @@ async fn creator_can_abort_a_waiting_game() {
 }
 
 /// 71-functional's *Aborting also cancels every invitation still pending*: the
-/// creator's abort, and an administrator's force-end of a game not started
-/// (GAME-11), leave no pending invitation of the game (an open seat's, a named
-/// player's and an email's), and another game's stay as they were. An answer to
-/// one of them afterwards is refused and leaves it as it was.
+/// creator's abort, and an administrator's (GAME-11), leave no pending
+/// invitation of the game (an open seat's, a named player's and an email's),
+/// and another game's stay as they were. An answer to one of them afterwards is
+/// refused and leaves it as it was.
 #[tokio::test]
 async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
     let state = create_test_state(&test_database_url()).await;

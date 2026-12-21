@@ -413,7 +413,7 @@ async fn cannot_delete_a_player_seated_in_a_game_in_play() {
     assert_refused(app.clone(), &playing.bob.player_id, &[&playing.game.id]).await;
     assert_refused(app.clone(), &playing.alice.player_id, &[&playing.game.id]).await;
 
-    let force_end = send_admin::<()>(
+    let admin_abort = send_admin::<()>(
         app.clone(),
         Method::POST,
         &format!("/admin/games/{}/force-end", playing.game.id),
@@ -421,7 +421,7 @@ async fn cannot_delete_a_player_seated_in_a_game_in_play() {
         None,
     )
     .await;
-    assert_eq!(force_end.status(), StatusCode::OK);
+    assert_eq!(admin_abort.status(), StatusCode::OK);
 
     sweep_away(
         app.clone(),
@@ -981,7 +981,7 @@ async fn cannot_delete_a_player_a_given_up_seat_names_with_no_invitation_row() {
     }
 }
 
-/// Ends a game in play the way an administrator does, so a test can sweep it.
+/// Aborts a game in play the way an administrator does, so a test can sweep it.
 async fn abort_by_force(app: Router, state: &AppState, game_id: &str) {
     let response = send_admin::<()>(
         app,
@@ -994,7 +994,7 @@ async fn abort_by_force(app: Router, state: &AppState, game_id: &str) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         state.read_game(game_id).await.expect("the game").status,
-        api::GameStatus::Finished
+        api::GameStatus::Aborted
     );
 }
 

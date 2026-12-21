@@ -134,6 +134,8 @@ pub(crate) async fn admin_delete_user(
             let Some(game) = read_saved(&state, handle).await? else {
                 continue;
             };
+            // DEL-2: a member (GAME-15), a spent seat or a cancelled
+            // invitation; a log mention is checked below.
             let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
                 || game.seats().iter().any(|seat| {
                     // Named by the seat, not held: a declined or withdrawn
@@ -403,7 +405,7 @@ pub(crate) async fn admin_delete_game(
     Path(game_id): Path<String>,
 ) -> Result<StatusCode, ApiProblem> {
     // ADM-2: a game in play is not deleted; the administrator ends it first
-    // (`force-end`), then deletes it.
+    // (`force-end`, which aborts it), then deletes it.
     match delete_game_unless(&state, &game_id, true)
         .await
         .map_err(ApiProblem::from_sqlx)?
@@ -423,12 +425,12 @@ pub(crate) async fn admin_delete_game(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Force-ends a game without going through per-seat resignation — for an
-/// operator to clear out a stuck or abandoned game (e.g. a human seat that
-/// will never act again). A game not started is aborted (GAME-11); one in play
-/// is finished with its scores and `winner_seat` as they stand. Rejects a game that has already ended (see
-/// `SystemMessage::AdminForceEnd`) rather than overwriting its result.
-pub(crate) async fn admin_force_end_game(
+/// Aborts a game, waiting or in play, for an operator to clear out a stuck or
+/// abandoned one (GAME-11): no result and no rating change (RATE-1), and the
+/// administrator is the change's actor in the game's log. Rejects a game that
+/// has already ended (see `SystemMessage::AdminAbort`) rather than
+/// overwriting its result.
+pub(crate) async fn admin_abort_game(
     State(state): State<AppState>,
     Path(game_id): Path<String>,
 ) -> Result<Json<AdminGameSummaryDto>, ApiProblem> {
@@ -436,17 +438,14 @@ pub(crate) async fn admin_force_end_game(
     let accepted = submit(
         &state,
         &game_id,
-        Submission::new(GameCommand::System(SystemMessage::AdminForceEnd)).with_snapshot(),
+        Submission::new(GameCommand::System(SystemMessage::AdminAbort)).with_snapshot(),
     )
     .await?;
     // The operator reads the whole roster: the admin shape, not a viewer's.
     let game = accepted.snapshot.ok_or_else(ApiProblem::internal)?;
-    // A game not started was aborted, as a creator's abort does: its pending
-    // invitations are cancelled (GAME-1; 71-functional, *Aborting also cancels
-    // every invitation still pending*).
-    if game.status == api::GameStatus::Aborted {
-        super::invitations::cancel_pending_invitations_of_saved_abort(&state, &game_id).await;
-    }
+    // As a creator's abort does, it cancels the invitations still pending
+    // (GAME-1).
+    super::invitations::cancel_pending_invitations_of_saved_abort(&state, &game_id).await;
     let created_at = persistence::created_at_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;

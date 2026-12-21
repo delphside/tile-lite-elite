@@ -228,12 +228,14 @@ impl GameSession {
     }
 
     /// Hides the game from one player's list: a flag on their seat, or on the
-    /// game for its creator. Only once they are no longer playing in it: their
-    /// seat is declined, withdrawn or departed, or the game is over. The
-    /// creator's hide once the game is over, with their own seat or with none,
-    /// marks the game as well and hides each of their own seats, so it
-    /// leaves their list; before it is over a creator's seat-hide hides only
-    /// that seat. It changes nobody's view, so no counter moves.
+    /// game for its creator (DEL-5). A member may hide it once the game is
+    /// over; before that, a player whose seat is spent, or an inactive
+    /// participant (GAME-15), may. The creator is an active participant, so
+    /// hides a departed seat only once the game is over. The creator's hide
+    /// once the game is over, with their own seat or with none, marks the game
+    /// as well and hides each of their own seats, so it leaves their list;
+    /// before it is over a creator's hide of a spent seat hides only that
+    /// seat. It changes nobody's view, so no counter moves.
     pub(super) fn hide(
         &mut self,
         seat: Option<SeatId>,
@@ -247,10 +249,14 @@ impl GameSession {
                 .iter_mut()
                 .find(|held| held.id == id)
                 .ok_or(ApplyError::UnknownSeatId(id))?;
-            let finished_with = matches!(
-                held.state,
-                SeatState::Declined | SeatState::Withdrawn | SeatState::Departed { .. }
-            );
+            // A departed seat is an inactive participant's, who may hide the
+            // game sooner (DEL-5). The creator is always active (GAME-15), so
+            // hides only once the game is over.
+            let finished_with = match held.state {
+                SeatState::Declined | SeatState::Withdrawn => true,
+                SeatState::Departed { .. } => !by_creator,
+                _ => false,
+            };
             if !over && !finished_with {
                 return Err(ApplyError::GameNotOver);
             }
@@ -825,6 +831,58 @@ mod tests {
         assert!(game.seat(SeatId(0)).unwrap().hidden_by_player);
     }
 
+    /// DEL-5, GAME-15: the creator is an active participant even when their
+    /// seat has departed, so hides the game only once it is over; another
+    /// player whose seat departed is inactive and hides it sooner.
+    #[test]
+    fn a_creator_whose_seat_departed_hides_only_once_the_game_is_over() {
+        let mut game = creators_game();
+        for (number, name) in [(1, "bob"), (2, "carol"), (3, "dan")] {
+            add_open(&mut game);
+            claim(&mut game, number, name);
+        }
+        game.apply(
+            GameCommand::sent_by(crate::game_state::anyone(), GameMessage::Start),
+            NOW,
+        )
+        .unwrap();
+        for (name, seat) in [("alice", 0), ("bob", 1)] {
+            send_as(&mut game, name, GameMessage::Resign { seat }).unwrap();
+        }
+        assert_eq!(game.status, GameStatus::Active, "two are still playing");
+
+        // Bob is an inactive participant: he hides it sooner. Alice is the
+        // creator, so does not.
+        send_as(
+            &mut game,
+            "bob",
+            GameMessage::Hide {
+                seat: Some(SeatId(1)),
+            },
+        )
+        .unwrap();
+        refused(
+            &mut game,
+            player(GameMessage::Hide {
+                seat: Some(SeatId(0)),
+            }),
+            ApplyError::GameNotOver,
+        );
+        assert!(!game.seats()[0].hidden_by_player);
+
+        send_as(&mut game, "carol", GameMessage::Resign { seat: 2 }).unwrap();
+        assert_eq!(game.status, GameStatus::Finished);
+        send_as(
+            &mut game,
+            "alice",
+            GameMessage::Hide {
+                seat: Some(SeatId(0)),
+            },
+        )
+        .unwrap();
+        assert!(game.seats()[0].hidden_by_player);
+    }
+
     #[test]
     fn a_player_still_playing_cannot_hide_but_one_who_withdrew_or_left_can() {
         let mut game = started_pair();
@@ -1008,13 +1066,13 @@ mod tests {
     // ---- ending a game before the start ------------------------------------
 
     #[test]
-    fn an_admin_force_end_before_the_start_aborts_the_game() {
+    fn an_admin_abort_before_the_start_aborts_the_game() {
         let mut game = creators_game();
         add_open(&mut game);
         let (version, turn) = (game.version(), game.turn());
 
         let applied = game
-            .apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW)
+            .apply(GameCommand::System(SystemMessage::AdminAbort), NOW)
             .unwrap();
 
         assert_eq!(applied.event, Some(GameEvent::Aborted));
@@ -1028,7 +1086,7 @@ mod tests {
             "told apart from the creator's own abort"
         );
         // Over is over.
-        let again = game.apply(GameCommand::System(SystemMessage::AdminForceEnd), NOW);
+        let again = game.apply(GameCommand::System(SystemMessage::AdminAbort), NOW);
         assert_eq!(again.unwrap_err(), ApplyError::GameOver);
     }
 
