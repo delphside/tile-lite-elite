@@ -43,7 +43,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
                         "artefact" "crates/server-game/src/app.rs, crates/server-game/src/app/routes.rs, crates/server-game/src/app/common.rs, crates/server-game/src/app/error.rs"
                     }
                 }
-                throttle = component "Rate limiting" "How often a caller may ask, on every public route but /health." "tower_governor" {
+                throttle = component "Rate limiting" "How often a caller may ask, on every public route except /health." "tower_governor" {
                     properties {
                         "artefact" "crates/server-game/src/app/throttle.rs"
                     }
@@ -88,7 +88,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
                         "artefact" "crates/server-game/src/app/admin.rs"
                     }
                 }
-                scheduler = component "Scheduler" "Periodic jobs: overdue turns, move-time reminders and stalled-job checks and, when configured, the support-mail poll." {
+                scheduler = component "Scheduler" "Periodic jobs: overdue turns, move-time reminders, stalled-job checks and, when configured, the support-mail poll." {
                     properties {
                         "artefact" "crates/server-game/src/app/scheduler.rs, crates/server-game/src/app/scheduler_jobs.rs, crates/server-game/src/app/sweeps_game.rs"
                     }
@@ -145,14 +145,15 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
         player -> tle.web "plays in"
         player -> tle.desktop "plays in"
         admin -> tle.cli "runs"
-        tle.caddy -> tle.web "serves the wasm bundle"
+        tle.caddy -> tle.web "serves the WebAssembly bundle"
 
         tle.web -> tle.caddy "sends requests, receives GameEventDto, polls version.txt for a new bundle" "HTTPS, WebSocket"
         tle.desktop -> tle.caddy "sends requests, receives GameEventDto" "HTTPS, WebSocket"
-        tle.caddy -> tle.server.throttle "reverse-proxies the API paths its Caddyfile lists, but /health" "HTTP"
+        tle.caddy -> tle.server.throttle "reverse-proxies the API paths its Caddyfile lists, except /health" "HTTP"
         tle.caddy -> tle.server.catalog "reverse-proxies /health" "HTTP"
+        tle.caddy -> tle.server "reverse-proxies the API paths its Caddyfile lists and /health" "HTTP"
         tle.cli -> tle.server.adminApi "sends admin requests" "HTTP, loopback"
-        tle.server -> resend "sends each email as JSON to, and reads the newest support message's id from" "HTTPS"
+        tle.server -> resend "sends each email as JSON to, and reads the newest support message's ID from" "HTTPS"
 
         tle.server.throttle -> tle.server.api "passes requests within their limits"
         tle.server.api -> tle.server.auth "routes account requests"
@@ -207,7 +208,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
         tle.server.auth -> tle.server.throttle "forgets a signed-out session"
         tle.server.adminApi -> tle.server.auth "hashes a reset password with"
         tle.server.scheduler -> tle.server.supportMail "polls for new support mail with"
-        tle.server.supportMail -> resend "reads the newest received message's id from" "HTTPS"
+        tle.server.supportMail -> resend "reads the newest received message's ID from" "HTTPS"
         tle.server.supportMail -> github "dispatches the intake workflow on" "HTTPS"
         tle.server.auth -> tle.server.email "sends welcome and password-reset emails with"
         tle.server.games -> tle.server.email "sends invitation emails with"
