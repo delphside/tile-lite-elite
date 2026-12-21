@@ -950,9 +950,10 @@ pub(crate) async fn suggest_move(
 /// result. A timeout or a creator's force-resign moves the turn on outside
 /// any move, so nothing else triggers `run_engine_turns`: without this, an
 /// engine seat waits on turn until it too is retired for exceeding the move
-/// time limit, and every engine after it in turn the same way. TIME-3
-/// retires only the seat that overran (`docs/4.1.0-rules.md`); the
-/// rest of the game goes on as after any other turn.
+/// time limit, and every engine after it in turn the same way. Enforces
+/// TIME-3 (`docs/4.1.0-rules.md`): the turn passes on at once, and an
+/// engine on turn plays without waiting. A force-resign takes the same
+/// path.
 ///
 /// Saves only when an engine advanced, because `run_engine_turns` saves a
 /// finishing turn itself and leaves every other turn to its caller; the
