@@ -149,9 +149,9 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
 
         tle.web -> tle.caddy "sends requests, receives GameEventDto, polls version.txt for a new bundle" "HTTPS, WebSocket"
         tle.desktop -> tle.caddy "sends requests, receives GameEventDto" "HTTPS, WebSocket"
+        tle.caddy -> tle.server "reverse-proxies the API paths its Caddyfile lists and /health" "HTTP"
         tle.caddy -> tle.server.throttle "reverse-proxies the API paths its Caddyfile lists, except /health" "HTTP"
         tle.caddy -> tle.server.catalog "reverse-proxies /health" "HTTP"
-        tle.caddy -> tle.server "reverse-proxies the API paths its Caddyfile lists and /health" "HTTP"
         tle.cli -> tle.server.adminApi "sends admin requests" "HTTP, loopback"
         tle.server -> resend "sends each email as JSON to, and reads the newest support message's ID from" "HTTPS"
 
