@@ -118,7 +118,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
                         "artefact" "crates/server-game/src/persistence.rs"
                     }
                 }
-                metrics = component "Metrics" "Counts every response, by status class and error type, with caught panics, WebSocket handshake failures and latency, in atomics the admin endpoint reads." {
+                metrics = component "Metrics" "Counts responses by status class and error type, caught panics and WebSocket handshake failures, and records latency, in atomics the admin endpoints read." {
                     properties {
                         "artefact" "crates/server-game/src/app/metrics.rs"
                     }
@@ -149,7 +149,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
 
         tle.web -> tle.caddy "sends requests, receives GameEventDto, polls version.txt for a new bundle" "HTTPS, WebSocket"
         tle.desktop -> tle.caddy "sends requests, receives GameEventDto" "HTTPS, WebSocket"
-        tle.caddy -> tle.server "reverse-proxies the API paths its Caddyfile lists and /health" "HTTP"
+        tle.caddy -> tle.server "reverse-proxies the API paths its Caddyfile lists" "HTTP"
         tle.caddy -> tle.server.throttle "reverse-proxies the API paths its Caddyfile lists, except /health" "HTTP"
         tle.caddy -> tle.server.catalog "reverse-proxies /health" "HTTP"
         tle.cli -> tle.server.adminApi "sends admin requests" "HTTP, loopback"
