@@ -24,7 +24,9 @@ use super::*;
 /// watching expire. Persists and broadcasts every game it changes, and
 /// returns how many of those saves or lookups failed, for R5's health
 /// numbers; a failure is still logged at its own call site exactly as
-/// before.
+/// before. Then spawns `play_engine_turns_after_retirement` for each game
+/// that plays on, whose failures are logged but not counted here, since
+/// they happen after the pass has returned.
 pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
     // Named `retired` rather than `finished` because retiring a seat is not
     // the same as ending the game: `apply_move_timeout` returns true whenever

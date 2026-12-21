@@ -287,7 +287,8 @@ pub(crate) async fn withdraw_from_seat(
 /// The `Active`-game counterpart to remove/withdraw — creator-only, ends
 /// the game early on behalf of a seat that's gone unresponsive. See
 /// `GameSession::force_resign` for why this doesn't require it to be that
-/// seat's turn, unlike self-resign.
+/// seat's turn, unlike self-resign. Where the game plays on, runs the
+/// engines the resignation put on turn (`play_engine_turns_after_retirement`).
 pub(crate) async fn force_resign_seat(
     Path((game_id, seat_number)): Path<(String, u8)>,
     State(state): State<AppState>,
