@@ -80,13 +80,31 @@ pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
     // `roster::force_resign_seat`, which retires a seat the same way and
     // documents the pattern. Announcing a finish for a game still being
     // played tells the remaining players it is over.
+    let mut still_active = Vec::new();
     for dto in retired {
         let event = if dto.status == api::GameStatus::Finished {
             GameEventDto::GameFinished { game: dto }
         } else {
+            still_active.push(dto.id.clone());
             GameEventDto::StateUpdated { game: dto }
         };
         let _ = state.events.send(event);
+    }
+    // A game that plays on may now have an engine on turn. Spawned rather
+    // than awaited: `run_engine_turns` paces each engine turn, and a game
+    // left with only engines plays out to its end, which on this tier would
+    // hold up the next pass and every other game's timeout behind it.
+    for game_id in still_active {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = play_engine_turns_after_retirement(&state, &game_id).await {
+                tracing::error!(
+                    game_id,
+                    ?error,
+                    "failed to play engine turns after timeout retirement"
+                );
+            }
+        });
     }
     errored
 }
@@ -251,9 +269,25 @@ pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
     if let Err(error) = stats::attach_rating_deltas(&state.db, &mut finished).await {
         tracing::error!(game_id, %error, "failed to read rating deltas after timeout retirement");
     }
-    let _ = state
-        .events
-        .send(GameEventDto::GameFinished { game: finished });
+    // The same conditional as `expire_overdue_turns`: with three or more
+    // seats the others play on, and a finish announced for them would tell
+    // them the game is over.
+    let still_active = finished.status != api::GameStatus::Finished;
+    let event = if still_active {
+        GameEventDto::StateUpdated { game: finished }
+    } else {
+        GameEventDto::GameFinished { game: finished }
+    };
+    let _ = state.events.send(event);
+    // Awaited, unlike the sweep's: this runs inside a request, as every
+    // handler's own `run_engine_turns` does.
+    if still_active && let Err(error) = play_engine_turns_after_retirement(state, game_id).await {
+        tracing::error!(
+            game_id,
+            ?error,
+            "failed to play engine turns after timeout retirement"
+        );
+    }
 }
 
 // ========== Admin Handlers ==========
