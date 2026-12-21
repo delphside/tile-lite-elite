@@ -332,13 +332,25 @@ pub(crate) async fn force_resign_seat(
     // active seat remains (see `GameSession::handle_seat_exit`); mirroring
     // the conditional rather than hardcoding GameFinished handles both
     // that case and a multi-player game simply continuing.
-    let event = if dto.status == api::GameStatus::Finished {
+    let still_active = dto.status != api::GameStatus::Finished;
+    let event = if still_active {
+        GameEventDto::StateUpdated { game: dto.clone() }
+    } else {
         tracing::info!(game_id, seat_number, winner_seat = ?dto.winner_seat, "seat force-resigned by creator; game finished");
         GameEventDto::GameFinished { game: dto.clone() }
-    } else {
-        GameEventDto::StateUpdated { game: dto.clone() }
     };
     let _ = state.events.send(event);
+    // The turn may have passed to an engine. Logged rather than refused: the
+    // resignation itself is saved and announced, and the engines' moves
+    // reach the client as events of their own, at greater versions than
+    // this response.
+    if still_active && let Err(error) = play_engine_turns_after_retirement(&state, &game_id).await {
+        tracing::error!(
+            game_id,
+            ?error,
+            "failed to play engine turns after force-resign"
+        );
+    }
 
     Ok(Json(redact_game_state(dto, &access)))
 }

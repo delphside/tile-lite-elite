@@ -946,6 +946,32 @@ pub(crate) async fn suggest_move(
     Ok(Json(redact_game_state(dto, &access)))
 }
 
+/// Plays the engine seats that a retirement has put on turn, and saves the
+/// result. A timeout or a creator's force-resign moves the turn on outside
+/// any move, so nothing else triggers `run_engine_turns`: without this, an
+/// engine seat waits on turn until it too is retired for exceeding the move
+/// time limit, and every engine after it in turn the same way.
+///
+/// Saves only when an engine advanced, because `run_engine_turns` saves a
+/// finishing turn itself and leaves every other turn to its caller; the
+/// retirement before it was already saved and announced. Returns whether
+/// an engine advanced.
+pub(crate) async fn play_engine_turns_after_retirement(
+    state: &AppState,
+    game_id: &str,
+) -> Result<bool, ApiProblem> {
+    let outcome = run_engine_turns(state, game_id).await?;
+    if outcome.announced {
+        let games = state.games.read().await;
+        if let Some(game) = games.get(game_id) {
+            persistence::save_game(&state.db, game)
+                .await
+                .map_err(ApiProblem::from_sqlx)?;
+        }
+    }
+    Ok(outcome.announced)
+}
+
 /// How long an engine gets to choose an action before the seat auto-passes.
 /// Hobby-project default; not yet configurable per engine or per game.
 pub(crate) const ENGINE_TURN_TIMEOUT: Duration = Duration::from_secs(5);

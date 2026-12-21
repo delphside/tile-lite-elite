@@ -66,6 +66,8 @@ mod tests_hardening;
 #[cfg(test)]
 mod tests_metrics;
 #[cfg(test)]
+mod tests_retirement;
+#[cfg(test)]
 mod tests_routes;
 mod throttle;
 
