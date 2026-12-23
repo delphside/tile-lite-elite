@@ -134,7 +134,8 @@ pub fn use_invitation(client: Client, is_session_known: Signal<bool>) -> Invitat
 
 impl Invitation {
     /// Reads what the link is for this visitor, in place of any reading still
-    /// under way.
+    /// under way. A reading that fails says nothing against an offer already
+    /// shown, which can still be answered.
     fn read(mut self) {
         self.stop_reading();
         let Some(link) = self.id.peek().clone() else {
@@ -152,7 +153,10 @@ impl Invitation {
                     Ok(Destination::Page(shown)) => Ok(shown),
                     Err(failure) => Err(failure.sentence()),
                 };
-                self.found.set(Some(answer));
+                let is_offered = matches!(*self.found.peek(), Some(Ok(Found::Offer(_))));
+                if answer.is_ok() || !is_offered {
+                    self.found.set(Some(answer));
+                }
                 let Some(retry_ms) = retry_ms else { return };
                 sleep_ms(retry_ms).await;
             }
@@ -198,6 +202,7 @@ impl Invitation {
     fn sign_in(mut self, why: SigningIn) {
         self.signing_in.set(Some(why));
         self.client.error_message.set(None);
+        self.refused.set(None);
     }
 
     pub fn stop_signing_in(mut self) {
@@ -225,16 +230,23 @@ impl Invitation {
         if let Some(id) = self.id.peek().clone() {
             self.client.decline_link(
                 id,
-                move || self.found.set(Some(Ok(Found::Declined))),
+                move || {
+                    self.stop_reading();
+                    self.found.set(Some(Ok(Found::Declined)));
+                },
                 move |why| self.on_refused(why),
             );
         }
     }
 
-    /// A refusal means that the link is no longer what the page shows. Its
+    /// After a refusal the link may no longer be what the page shows. Its
     /// visitor may even hold the seat already: an accept whose answer was lost
     /// is refused when it is sent again after the start.
     fn on_refused(mut self, why: String) {
+        if self.id.peek().is_none() {
+            // The page is closed, so the main screen says it.
+            return self.client.error_message.set(Some(why));
+        }
         self.refused.set(Some(why));
         self.read();
     }

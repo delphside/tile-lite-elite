@@ -741,8 +741,9 @@ impl Client {
     }
 }
 
-/// Gives a refusal to `on_refused`, and any other failure back as its sentence:
-/// where the server was away or busy, the same request may be taken next time.
+/// Gives a refusal, or a failure inside the server, to `on_refused`, and any
+/// other failure back as its sentence: where the server was away or busy, the
+/// same request may be taken next time.
 fn unless_refused<T>(
     answer: Result<T, Failure>,
     on_refused: impl FnOnce(String),

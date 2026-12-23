@@ -629,11 +629,14 @@ test('an answer refused shows what was said, and then what the link has become',
   await stub.link(LINK);
   await stub.signIn(page, 'bob');
   await stub.followLink(page, 'link');
+  await expect(button(page, 'Accept as Bob')).toBeVisible();
   await stub.answer({
     on: 'accept',
     refuse: { status: 429, reason: 'TOO_MANY_REQUESTS', detail: 'Too many requests.' },
   });
+  const read_again = page.waitForResponse(/\/preview$/);
   await button(page, 'Accept as Bob').click();
+  await (await read_again).finished();
   await expect(card(page).locator('.error-banner')).toContainText('Too many requests.');
 
   const gone = {
@@ -658,6 +661,99 @@ test('an answer refused shows what was said, and then what the link has become',
   await expect(card(page)).toContainText(used);
   const answers = ['accept link', 'accept link', 'decline link'];
   expect(await stub.said()).toEqual(answers);
+});
+
+/// What the server says to a caller who has asked too often.
+const LIMITED = {
+  status: 429,
+  headers: { 'access-control-allow-origin': '*' },
+  json: { status: 429, reason: 'TOO_MANY_REQUESTS', detail: 'Too many requests.' },
+};
+
+test('an offer stays when reading it again after a refusal fails too', async ({ page, stub }) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  await expect(button(page, 'Accept as Bob')).toBeVisible();
+  let reads = 0;
+  await page.route(/\/accept$/, (route) => route.fulfill(LIMITED), { times: 1 });
+  await page.route(/\/preview$/, (route) => {
+    reads += 1;
+    return route.fulfill({ ...LIMITED, json: { ...LIMITED.json, detail: 'Not now.' } });
+  });
+  await button(page, 'Accept as Bob').click();
+  await expect.poll(() => reads).toBe(1);
+  await page.waitForTimeout(500);
+  await expect(card(page).locator('.error-banner')).toContainText('Too many requests.');
+  await stub.answer({ on: 'accept', then: accepted('bob') });
+  await button(page, 'Accept as Bob').click();
+  await expect(card(page)).toHaveCount(0);
+});
+
+test('a decline taken while the link is being read again stays declined', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  await expect(button(page, 'Decline')).toBeVisible();
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  let reads = 0;
+  await page.route(/\/accept$/, (route) => route.fulfill(LIMITED), { times: 1 });
+  await page.route(/\/preview$/, async (route) => {
+    reads += 1;
+    await held;
+    await route.continue().catch(() => {});
+  });
+  await button(page, 'Accept as Bob').click();
+  await expect.poll(() => reads).toBe(1);
+  await stub.answer({ on: 'decline' });
+  await button(page, 'Decline').click();
+  await expect(card(page)).toContainText('You have declined this invitation.');
+  go();
+  await page.waitForTimeout(500);
+  await expect(card(page)).toContainText('You have declined this invitation.');
+});
+
+test('a refused answer is not still shown after going to the login form and back', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.followLink(page, 'link');
+  await page.route(/\/decline$/, (route) => route.fulfill(LIMITED), { times: 1 });
+  await button(page, 'Decline').click();
+  await expect(card(page).locator('.error-banner')).toContainText('Too many requests.');
+  await button(page, 'Accept').click();
+  await button(page, 'Back to the invitation').click();
+  await expect(button(page, 'Decline')).toBeVisible();
+  await expect(page.locator('.error-banner')).toHaveCount(0);
+});
+
+test('an answer refused after its page is closed is said on the main screen', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  await page.route(/\/accept$/, async (route) => {
+    await held;
+    await route.fulfill(LIMITED);
+  });
+  await button(page, 'Accept as Bob').click();
+  await button(page, 'Decide later').click();
+  await expect(card(page)).toHaveCount(0);
+  go();
+  await expect(page.locator('.error-banner')).toContainText('Too many requests.');
 });
 
 test('an accept refused because it was taken before the start opens the game', async ({
