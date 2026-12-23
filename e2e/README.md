@@ -135,14 +135,51 @@ How it works:
 
 To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
 
-1. Import `test` from `./stub`, which gives each test a `stub` of its own.
-2. Put the game as it stands: `stub.put({ … })`. Putting it again with the
-   move added to `moves` and a higher `version` is a move arriving.
-3. Sign a player in: `stub.signIn(page, 'alice')`. Any name will do.
-4. Before each message the page is to send, say how it is answered:
-   `stub.answer({ on: 'place', then: … })`. `hold` keeps the answer back until
-   `stub.release('place')`, and `refuse` makes it an error.
-5. Check the page, and what it sent: `stub.said()`.
+1. Name the file `tests/stub-<subject>.spec.ts`: a file of any other name runs
+   against the real server. Import `test` from `./stub`, which gives each test a
+   `stub` of its own.
+2. Put the game as it stands. Putting it again with the move added to `moves`
+   and a higher `version` is a move arriving.
+3. Sign in one of its players.
+4. Before each message the page is to send, say how it is answered. `on` is the
+   message's `kind`, or `claim` for claiming a link. `then` is the game as the
+   message leaves it, which everybody watching is sent. `refuse` answers with
+   an error in its place, and `hold` keeps the answer back until
+   `stub.release` names the same `on`.
+5. Check the page, and what it sent.
+
+```ts
+import { expect } from '@playwright/test';
+import { Game, PLAYED, stage, test } from './stub';
+
+test('a word is played', async ({ page, stub }) => {
+  const game: Game = {
+    id: 'a',
+    status: 'active',
+    creator: 'alice',
+    current_seat: 0,
+    seats: [
+      { id: 1, state: 'playing', player: 'alice', rack: 'CAT' },
+      { id: 2, state: 'playing', player: 'bob', rack: 'E' },
+    ],
+  };
+  await stub.put(game);
+  await stub.signIn(page, 'alice');
+  await stage(page, 7, 7, 'CAT');
+  await stub.answer({
+    on: 'place',
+    then: {
+      ...game,
+      version: 2,
+      current_seat: 1,
+      moves: [{ seat: 0, kind: 'place', word: 'CAT', x: 7, y: 7, score: 10 }],
+    },
+  });
+  await page.getByRole('button', { name: 'Play', exact: true }).click();
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  expect(await stub.said()).toEqual(['place']);
+});
+```
 
 What the stub answers without a script:
 

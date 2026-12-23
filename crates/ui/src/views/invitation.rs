@@ -1,6 +1,7 @@
 //! The page behind an invitation's link, `/invite?id=…` (71-04).
 
 use api::game::InvitationPreviewDto;
+use dioxus::core::Task;
 use dioxus::prelude::*;
 use game_wire::{GameId, GameView, PlayerId, SeatId};
 
@@ -77,27 +78,28 @@ pub fn use_invitation(client: Client) -> Invitation {
     let mut found = use_held(|| None);
     let mut claimed = use_held(|| None);
     let token = use_memo(move || client.token());
+    let mut reading = use_hook(|| CopyValue::new(None::<Task>));
     use_effect(move || {
-        let (Some(link), token) = (id(), token()) else {
+        let (link, _) = (id(), token());
+        if let Some(previous) = reading.write().take() {
+            previous.cancel();
+        }
+        let Some(link) = link else {
             return;
         };
         // Whoever claimed it here may not be who is signed in now.
         claimed.set(None);
         found.set(None);
-        spawn(async move {
+        let task = spawn(async move {
             loop {
                 let answer = find(client, &link).await;
-                // What it is to somebody who has since signed in or out is not
-                // what it is to whoever is here now.
-                if client.token_now() != token || id.peek().as_ref() != Some(&link) {
-                    return;
-                }
                 let retry_ms = answer.as_ref().err().and_then(Failure::retry_ms);
                 found.set(Some(answer.map_err(|failure| failure.sentence())));
                 let Some(retry_ms) = retry_ms else { return };
                 sleep_ms(retry_ms).await;
             }
         });
+        reading.set(Some(task));
     });
     Invitation { id, found, claimed }
 }

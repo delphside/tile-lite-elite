@@ -261,6 +261,34 @@ test('a link read while the server is away, then busy, is read again', async ({
   await expect(page.locator('body')).toContainText('Alice invited you to play');
 });
 
+test('one page reads a waiting link at a time', async ({ page, stub }) => {
+  await stub.put(
+    waiting({
+      seats: [
+        { id: 1, state: 'claimed', player: 'alice' },
+        { id: 2, state: 'by_email', address: 'x@example.test' },
+      ],
+    }),
+  );
+  await stub.link({ id: 'link', inviter: 'alice', game: 'a', seat: 2 });
+  let reads = 0;
+  const wait = { ...BUSY, headers: { ...BUSY.headers, 'retry-after': '3' } };
+  await page.route(/\/preview$/, (route) => {
+    reads += 1;
+    return route.fulfill(wait);
+  });
+  await stub.followLink(page, 'link');
+  await expect(page.locator('body')).toContainText('The server is busy');
+  await stub.signInHere(page, 'bob');
+  await expect(card(page)).toContainText('The server is busy');
+  await button(page, 'Dismiss').click();
+  await expect(card(page)).toHaveCount(0);
+  // The visit signed out, and Bob's, which was put away, are both over.
+  const before = reads;
+  await page.waitForTimeout(4000);
+  expect(reads).toBe(before);
+});
+
 test('a Start refused late is not shown over another game', async ({ page, stub }) => {
   const seats = [
     { id: 1, state: 'claimed' as const, player: 'alice' },

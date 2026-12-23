@@ -21,8 +21,6 @@ pub fn OpenGame(
     /// What the list knows of it, shown until its own state is here.
     game: GameRow,
     screen: Option<Screen>,
-    /// Held by the panel, so that a message part typed outlives this.
-    chat_draft: Signal<String>,
 ) -> Element {
     let mut confirming_abort = use_signal(|| false);
     let viewer = client.viewer();
@@ -120,7 +118,7 @@ pub fn OpenGame(
                 }
             }
             if let Some(view) = chat {
-                Chat { client, view, chat_draft }
+                Chat { client, view }
             }
         }
     }
@@ -128,10 +126,11 @@ pub fn OpenGame(
 
 /// The game's messages, and the field for another.
 #[component]
-fn Chat(client: Client, view: GameView, chat_draft: Signal<String>) -> Element {
+fn Chat(client: Client, view: GameView) -> Element {
     let viewer = client.viewer();
     let messages = &view.messages;
-    let mut chat_draft = chat_draft;
+    let game = view.game_id.clone();
+    let draft = client.chat_draft(&game);
     rsx! {
         // No unread banner above the messages. It appeared and disappeared in
         // the flow of the panel, so the message list and everything under it
@@ -205,29 +204,19 @@ fn Chat(client: Client, view: GameView, chat_draft: Signal<String>) -> Element {
                     class: "chat-input",
                     r#type: "text",
                     placeholder: "Say something...",
-                    value: "{chat_draft}",
-                    oninput: move |event| chat_draft.set(event.value()),
+                    value: "{draft}",
+                    oninput: move |event| client.set_chat_draft(&game, event.value()),
                     onkeydown: move |event| {
                         if event.key() == Key::Enter {
                             event.prevent_default();
-                            let body = chat_draft().trim().to_string();
-                            if !body.is_empty() {
-                                chat_draft.set(String::new());
-                                client.chat(body);
-                            }
+                            client.chat();
                         }
                     },
                 }
                 button {
                     class: "toggle-button",
-                    disabled: chat_draft().trim().is_empty(),
-                    onclick: move |_| {
-                        let body = chat_draft().trim().to_string();
-                        if !body.is_empty() {
-                            chat_draft.set(String::new());
-                            client.chat(body);
-                        }
-                    },
+                    disabled: draft.trim().is_empty(),
+                    onclick: move |_| client.chat(),
                     "Send"
                 }
             }

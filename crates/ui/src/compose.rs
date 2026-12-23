@@ -5,6 +5,8 @@
 //! composition it is given. Whether the player may compose at all is the
 //! caller's question.
 
+use std::collections::BTreeSet;
+
 use rules_shared::{
     Alphabet, BoardCell, BoardState, Direction, Letter, MoveCandidate, Position, Rack,
     TieredDictionary, Tile, TilePlacement, VariantRules,
@@ -76,31 +78,52 @@ pub fn rack_tiles(rack: &Rack, staged: &[StagedTile]) -> Vec<RackTile> {
         .collect()
 }
 
-/// Each tile of a rack in alphabet order, with the square it is staged on.
-fn placed(rack: &Rack, staged: &[StagedTile]) -> Vec<(Tile, Option<usize>)> {
+/// The tiles of a rack, in alphabet order.
+fn in_alphabet_order(rack: &Rack) -> Vec<Tile> {
     let letters = rack.counts.iter().enumerate().flat_map(|(index, count)| {
         std::iter::repeat_n(Tile::Letter(Letter(index as u8)), usize::from(*count))
     });
     let blanks = std::iter::repeat_n(Tile::Blank { acting_as: None }, usize::from(rack.blanks));
-    let mut tiles: Vec<(Tile, Option<usize>)> =
-        letters.chain(blanks).map(|tile| (tile, None)).collect();
-    // By place first, then by what it is: the rack may have changed since the
-    // tile was staged, which moves the places along.
-    let mut unplaced = Vec::new();
-    for staged in staged {
-        match tiles.get_mut(staged.rack_tile_id) {
-            Some((tile, cell)) if cell.is_none() && same_tile(*tile, staged.tile) => {
-                *cell = Some(staged.cell);
+    letters.chain(blanks).collect()
+}
+
+/// Which of a rack's tiles each pick is, by its place when it was picked and
+/// what it was. The rack may have changed since, which moves the places along,
+/// so it is by place first and then by what it is.
+fn find_picked(tiles: &[Tile], picks: &[(usize, Tile)]) -> Vec<Option<usize>> {
+    let mut is_taken = vec![false; tiles.len()];
+    let mut places: Vec<Option<usize>> = picks
+        .iter()
+        .map(|(place, tile)| {
+            let is_there = tiles
+                .get(*place)
+                .is_some_and(|held| same_tile(*held, *tile));
+            (is_there && !std::mem::replace(&mut is_taken[*place], true)).then_some(*place)
+        })
+        .collect();
+    for (found, (_, tile)) in places.iter_mut().zip(picks) {
+        if found.is_none() {
+            *found = (0..tiles.len()).find(|at| !is_taken[*at] && same_tile(tiles[*at], *tile));
+            if let Some(at) = *found {
+                is_taken[at] = true;
             }
-            _ => unplaced.push(staged),
         }
     }
-    for staged in unplaced {
-        if let Some((_, cell)) = tiles
-            .iter_mut()
-            .find(|(tile, cell)| cell.is_none() && same_tile(*tile, staged.tile))
-        {
-            *cell = Some(staged.cell);
+    places
+}
+
+/// Each tile of a rack in alphabet order, with the square it is staged on.
+fn placed(rack: &Rack, staged: &[StagedTile]) -> Vec<(Tile, Option<usize>)> {
+    let tiles = in_alphabet_order(rack);
+    let picks: Vec<_> = staged
+        .iter()
+        .map(|staged| (staged.rack_tile_id, staged.tile))
+        .collect();
+    let places = find_picked(&tiles, &picks);
+    let mut tiles: Vec<_> = tiles.into_iter().map(|tile| (tile, None)).collect();
+    for (place, staged) in places.into_iter().zip(staged) {
+        if let Some(place) = place {
+            tiles[place].1 = Some(staged.cell);
         }
     }
     tiles
@@ -292,14 +315,26 @@ impl Composition {
         self.exchange = Some(Default::default());
     }
 
+    /// The places in the rack of the tiles chosen to exchange.
+    pub fn chosen(&self, rack: &Rack) -> BTreeSet<usize> {
+        let picks: Vec<_> = self.exchange.iter().flatten().copied().collect();
+        find_picked(&in_alphabet_order(rack), &picks)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     /// Adds a rack tile to those to exchange, or takes it out again.
     pub fn toggle_exchange(&mut self, rack: &Rack, id: usize) {
-        let tiles = rack_tiles(rack, &[]);
-        if let (Some(chosen), Some(tile)) = (&mut self.exchange, tiles.get(id))
-            && chosen.remove(&id).is_none()
-        {
-            chosen.insert(id, tile.tile);
+        if !self.is_exchanging() {
+            return;
         }
+        let tiles = in_alphabet_order(rack);
+        let mut chosen = self.chosen(rack);
+        if id < tiles.len() && !chosen.remove(&id) {
+            chosen.insert(id);
+        }
+        self.exchange = Some(chosen.into_iter().map(|id| (id, tiles[id])).collect());
     }
 
     /// Whether the player is choosing tiles to exchange.
@@ -903,8 +938,19 @@ mod tests {
         composition.toggle_exchange(&rack, 2);
         composition.toggle_exchange(&rack, 0);
         composition.toggle_exchange(&rack, 9);
-        let chosen: Vec<_> = composition.exchange.unwrap().into_iter().collect();
-        assert_eq!(chosen, vec![(2, Tile::Blank { acting_as: None })]);
+        assert_eq!(
+            composition.exchange,
+            Some(vec![(2, Tile::Blank { acting_as: None })])
+        );
+
+        // Chosen from AABC, C is the tile marked once the rack is BCXY, and
+        // the one a click takes back.
+        composition.start_exchange();
+        composition.toggle_exchange(&super::tests::rack("AABC", 0), 3);
+        let now = super::tests::rack("BCXY", 0);
+        assert_eq!(composition.chosen(&now), BTreeSet::from([1]));
+        composition.toggle_exchange(&now, 1);
+        assert_eq!(composition.exchange, Some(vec![]));
     }
 
     #[test]

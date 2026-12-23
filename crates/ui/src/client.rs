@@ -27,7 +27,7 @@ use crate::link::{StreamEnd, WebLink, refusal_sentence, unreadable};
 use crate::seats::{GameList, hide_messages, is_member};
 use crate::state::{
     Composition, CompositionKey, Drawn, MOVE_HOLD_MS, Playback, Screen, SeatChoice, current_view,
-    drop_ended, seats_held_by, should_apply_update,
+    drop_ended, seats_held_by, seats_played_by, should_apply_update,
 };
 
 /// Delay between attempts to open a game's socket again.
@@ -64,6 +64,7 @@ pub struct Client {
     seat_choice: Signal<Option<SeatChoice>>,
     /// The order the player has put each rack in.
     rack_orders: Signal<HashMap<CompositionKey, Vec<usize>>>,
+    chat_drafts: Signal<HashMap<GameId, String>>,
     pub drag: Signal<Option<Drag>>,
     /// By language, once fetched.
     pub dictionaries: Signal<HashMap<String, &'static TieredDictionary>>,
@@ -96,6 +97,7 @@ pub fn use_client(server_url: impl FnOnce() -> String) -> Client {
         is_cut_off: use_held(|| true),
         seat_choice: use_held(|| None),
         rack_orders: use_held(HashMap::new),
+        chat_drafts: use_held(HashMap::new),
         drag: use_held(|| None),
         dictionaries: use_held(HashMap::new),
         dictionaries_asked_for: use_held(HashSet::new),
@@ -465,6 +467,7 @@ impl Client {
         self.playback.set(None);
         self.seat_choice.set(None);
         self.rack_orders.set(HashMap::new());
+        self.chat_drafts.set(HashMap::new());
         self.drag.set(None);
     }
 
@@ -493,7 +496,10 @@ impl Client {
             self.open(view);
             self.relist().await;
             if submission.start_immediately {
-                let started = self.submit(&game, GameMessage::Start).await?;
+                let started = match self.submit(&game, GameMessage::Start).await {
+                    Err(_) if self.has_left(&game) => return Ok(()),
+                    answer => answer?,
+                };
                 self.on_server_state(started);
                 self.relist().await;
             }
@@ -583,20 +589,48 @@ impl Client {
         });
     }
 
-    /// Chat is not held up by, and does not hold up, anything else.
-    pub fn chat(mut self, body: String) {
+    /// Sends what the player has typed about the open game. Chat is not held up
+    /// by, and does not hold up, anything else. What the server does not take
+    /// goes back to be sent again, before anything typed since.
+    pub fn chat(mut self) {
         let Some(game) = self.selected.peek().clone() else {
             return;
         };
+        let body = self.chat_draft(&game).trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        self.set_chat_draft(&game, String::new());
         spawn_forever(async move {
             self.error_message.set(None);
-            let sent = self.submit(&game, GameMessage::ChatPosted { body });
+            let sent = self.submit(&game, GameMessage::ChatPosted { body: body.clone() });
             match self.for_this_session(sent).await {
                 Some(Ok(view)) => self.on_server_state(view),
-                Some(Err(error)) if !self.has_left(&game) => self.error_message.set(Some(error)),
-                Some(Err(_)) | None => {}
+                Some(Err(error)) => {
+                    let since = self.chat_draft(&game);
+                    let unsent = [body, since].join(" ").trim_end().to_string();
+                    self.set_chat_draft(&game, unsent);
+                    if !self.has_left(&game) {
+                        self.error_message.set(Some(error));
+                    }
+                }
+                None => {}
             }
         });
+    }
+
+    /// What the player has typed to say about a game and not sent.
+    pub fn chat_draft(&self, game: &GameId) -> String {
+        self.chat_drafts
+            .read()
+            .get(game)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_chat_draft(mut self, game: &GameId, draft: String) {
+        self.chat_drafts
+            .with_mut(|drafts| drafts.insert(game.clone(), draft));
     }
 
     /// Takes a seat, and opens its game.
@@ -766,10 +800,11 @@ impl Client {
     pub fn choose_seat(mut self, seat: u8) {
         if let Some(view) = self.view() {
             self.seat_choice.set(Some(SeatChoice {
-                game: view.game_id,
+                game: view.game_id.clone(),
                 seat,
                 moves: view.moves.len(),
                 on_turn: view.current_seat,
+                own: seats_played_by(&view, self.viewer().as_ref()),
             }));
         }
     }

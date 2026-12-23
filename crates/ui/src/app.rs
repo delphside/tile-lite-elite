@@ -126,6 +126,8 @@ pub fn RootApp() -> Element {
     let mut chat_watermarks: Signal<HashMap<String, i64>> =
         use_signal(|| crate::local_storage::load_chat_watermarks().last_seen);
     let mut show_stats = use_signal(|| false);
+    // A stored session the server has not been able to answer for yet.
+    let mut is_checking_session = use_signal(|| false);
     let invitation = use_invitation(client);
 
     use_hook(|| {
@@ -142,6 +144,7 @@ pub fn RootApp() -> Element {
                 let answer = validate_session(&server_url, &token).await;
                 if client.token_now().is_some() {
                     // Somebody has signed in by hand meanwhile.
+                    is_checking_session.set(false);
                     return;
                 }
                 if crate::local_storage::load_token().as_deref() != Some(&token) {
@@ -166,13 +169,16 @@ pub fn RootApp() -> Element {
                     // stores, but keep any remembered display name.
                     Err(Failure::NotSignedIn | Failure::SessionEnded) => {
                         crate::local_storage::clear_tokens();
+                        break;
                     }
                     // Nothing was said about the token, so it is asked again.
                     Err(failure) => {
+                        is_checking_session.set(true);
                         sleep_ms(failure.retry_ms().unwrap_or(RECONNECT_POLL_SECS * 1000)).await;
                     }
                 }
             }
+            is_checking_session.set(false);
             client.reload();
         });
         // The live socket covers only the open game, so the list is read again
@@ -602,6 +608,7 @@ pub fn RootApp() -> Element {
                         server_url: server_url.clone(),
                         session: session(),
                         invite_notice: invitation.notice(),
+                        is_checking_session: is_checking_session(),
                         on_authenticated: move |(new_session, remember, stay): (api::PlayerSessionDto, bool, bool)| {
                             crate::local_storage::save_authenticated(
                                 remember.then(|| new_session.display_name.clone()),

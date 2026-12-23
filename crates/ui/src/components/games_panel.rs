@@ -296,7 +296,6 @@ pub fn GamesPanel(
     let server_url = (client.server_url)();
     let token = client.token();
     let mut drafting = use_held(|| false);
-    let chat_draft = use_signal(String::new);
     let mut include_creator = use_signal(|| true);
     let mut creator_position = use_signal(|| 0usize);
     let mut additional_seats = use_signal(Vec::<AdditionalSeatDraft>::new);
@@ -329,7 +328,6 @@ pub fn GamesPanel(
                                 has_unread: has_unread_chat(&game, &chat_watermarks),
                                 game,
                                 drafting,
-                                chat_draft,
                             }
                         }
                     }
@@ -672,13 +670,7 @@ pub fn GamesPanel(
 /// One game in the list, with its seats, chat and management below it while it
 /// is the one open.
 #[component]
-fn GameEntry(
-    client: Client,
-    game: GameRow,
-    has_unread: bool,
-    drafting: Signal<bool>,
-    chat_draft: Signal<String>,
-) -> Element {
+fn GameEntry(client: Client, game: GameRow, has_unread: bool, drafting: Signal<bool>) -> Element {
     let is_selected = client.selected().as_ref() == Some(&game.id);
     let viewer = client.viewer();
     let is_loading = client.is_loading();
@@ -754,7 +746,7 @@ fn GameEntry(
                 p { class: "game-row-variant", "{edition_label(&game.variant)}" }
             }
             if is_selected {
-                OpenGame { client, game: game.clone(), screen, chat_draft }
+                OpenGame { client, game: game.clone(), screen }
             }
             if let Some(seat) = invitation {
                 div { class: "game-row-invite-actions",

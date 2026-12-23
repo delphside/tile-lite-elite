@@ -689,6 +689,38 @@ test('a refusal that comes late is not shown over another game', async ({ page, 
   await expect(page.locator(STAGED)).toHaveCount(2);
 });
 
+test('chat the server refuses is there to send again, in its own game', async ({ page, stub }) => {
+  const other = { id: 2, state: 'playing' as const, player: 'carol', rack: 'EE' };
+  await stub.put(game());
+  await stub.put(game({ id: 'b', seats: [game().seats[0], other] }));
+  await stub.signIn(page, 'alice');
+  const row = (name: string) => page.locator('.game-row', { hasText: name });
+  const box = page.locator('.chat-input');
+  await row('Bob').click();
+  await box.fill('hello Bob');
+  await stub.answer({
+    on: 'chat_posted',
+    hold: true,
+    refuse: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
+  });
+  await box.press('Enter');
+  await expect(box).toHaveValue('');
+  await expect.poll(() => stub.said()).toEqual(['chat_posted']);
+  // What is typed about one game is not said in another.
+  await box.fill('and');
+  await row('Carol').click();
+  await expect(box).toHaveValue('');
+  await box.fill('hello Carol');
+
+  const refused = page.waitForResponse((response) => response.url().endsWith('.a/messages'));
+  await stub.release('chat_posted');
+  await (await refused).finished();
+  await row('Bob').click();
+  await expect(box).toHaveValue('hello Bob and');
+  await row('Carol').click();
+  await expect(box).toHaveValue('hello Carol');
+});
+
 test('the Resign dialog goes when the game ends', async ({ page, stub }) => {
   await stub.put(game());
   await stub.signIn(page, 'alice');
@@ -764,6 +796,9 @@ test('a stored session outlasts a server that is away, then busy', async ({ page
     return route.continue();
   });
   await page.reload();
+  const checking = page.locator('.auth-panel', { hasText: 'Still checking whether you are' });
+  await expect(checking).toBeVisible();
   await expect(page.locator('body')).toContainText('Logged in as Alice', { timeout: 15_000 });
+  await expect(checking).toHaveCount(0);
   expect(said).toEqual(['away', 'busy']);
 });

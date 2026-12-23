@@ -17,12 +17,10 @@ pub fn RackView(client: Client, screen: Screen) -> Element {
     let can_take_back = screen.can_compose();
     let is_exchanging = composition.is_exchanging();
     let tiles = client.rack_in_order(&key, &rack_tiles(rack, &composition.staged));
+    let chosen = composition.chosen(rack);
 
     let faces = tiles.into_iter().map(|RackTile { id, tile, is_used }| {
-        let is_chosen = composition
-            .exchange
-            .as_ref()
-            .is_some_and(|chosen| chosen.contains_key(&id));
+        let is_chosen = chosen.contains(&id);
         let mut class_name = "rack-tile".to_string();
         if is_used {
             class_name.push_str(" rack-tile-used");

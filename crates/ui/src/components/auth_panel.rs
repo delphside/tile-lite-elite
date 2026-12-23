@@ -123,6 +123,9 @@ pub fn AuthPanel(
     /// shown above the tabs so a first-time visitor knows what they are
     /// signing up for.
     invite_notice: Option<String>,
+    /// The server has not yet been able to say whether a stored session is
+    /// still good.
+    is_checking_session: bool,
     on_authenticated: EventHandler<(api::PlayerSessionDto, bool, bool)>,
     on_logout: EventHandler<()>,
     on_password_changed: EventHandler<()>,
@@ -412,6 +415,11 @@ pub fn AuthPanel(
             h2 { class: "modal-title", "Welcome to Tile Lite Elite" }
             if let Some(notice) = &invite_notice {
                 p { class: "modal-copy invite-banner", "{notice}" }
+            }
+            if is_checking_session {
+                p { class: "modal-copy invite-banner",
+                    "Still checking whether you are signed in. Wait for the server, or log in below."
+                }
             }
             p { class: "modal-copy", "Log in or register to create and play games." }
             div { class: "auth-panel-tabs",

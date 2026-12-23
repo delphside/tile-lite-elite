@@ -263,7 +263,8 @@ fn RackPanel(
     let exchange_tiles: Vec<Tile> = composition
         .exchange
         .iter()
-        .flat_map(|chosen| chosen.values().copied())
+        .flatten()
+        .map(|(_, tile)| *tile)
         .collect();
 
     rsx! {

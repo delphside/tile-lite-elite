@@ -10,7 +10,7 @@
 //!
 //! Every function here is pure, so each rule has a table of cases below.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use game_wire::{
     GameId, GameStatus, GameView, MoveKind, MoveRecord, PlayerId, SeatRack, SeatState,
@@ -106,6 +106,8 @@ pub struct SeatChoice {
     /// How many moves the game had when it was made, and the seat on turn.
     pub moves: usize,
     pub on_turn: u8,
+    /// The seats they had then: one that has resigned since still ended it.
+    pub own: Vec<u8>,
 }
 
 impl SeatChoice {
@@ -122,7 +124,7 @@ impl SeatChoice {
             .chain([view.current_seat])
             .skip_while(|seat| *seat != self.on_turn)
             .skip(1);
-        !later.any(|seat| own.contains(&seat))
+        !later.any(|seat| self.own.contains(&seat))
     }
 }
 
@@ -174,8 +176,8 @@ pub struct Composition {
     /// Set by the direction button, and read only while one tile is staged.
     pub direction: Option<Direction>,
     /// `Some` while choosing tiles to exchange: each by its place in the
-    /// rack, with what it is.
-    pub exchange: Option<BTreeMap<usize, Tile>>,
+    /// rack when it was chosen, with what it is.
+    pub exchange: Option<Vec<(usize, Tile)>>,
 }
 
 /// The key of what the player is composing: the game open, and the seat they
@@ -218,7 +220,7 @@ pub fn composition_fits(
         && composition
             .exchange
             .as_ref()
-            .is_none_or(|chosen| rack_holds(rack, chosen.values().copied()))
+            .is_none_or(|chosen| rack_holds(rack, chosen.iter().map(|(_, tile)| *tile)))
 }
 
 /// The composition to show for `key`, or none. A cursor left on a square that
@@ -792,6 +794,7 @@ mod tests {
             seat: 0,
             moves: 0,
             on_turn: 1,
+            own: vec![0, 2],
         };
         assert_eq!(acting(&game, Some(&picked)), Some(0));
         // The bot plays and the turn reaches seat 2: the pick is over.
@@ -816,6 +819,7 @@ mod tests {
         let picked = SeatChoice {
             seat: 3,
             on_turn: 0,
+            own: vec![2, 3],
             ..picked
         };
         waiting.moves.push(record(0, MoveKind::Pass, 0));
@@ -837,6 +841,26 @@ mod tests {
         own_turn.moves.push(record(3, MoveKind::Pass, 0));
         own_turn.current_seat = 0;
         assert_eq!(acting(&own_turn, Some(&on_her_turn)), Some(2));
+        // A seat of hers that ended the pick by resigning ended it for good.
+        let mut resigned = waiting.clone();
+        resigned.seats[0] = playing(0, ALICE, SeatRack::Visible(rack("CAT", 0)));
+        resigned.seats.push(playing(4, "dave", SeatRack::Hidden(7)));
+        let before = SeatChoice {
+            moves: 1,
+            on_turn: 4,
+            own: vec![0, 2, 3],
+            ..picked.clone()
+        };
+        resigned.moves.push(record(4, MoveKind::Pass, 0));
+        resigned.current_seat = 0;
+        assert_eq!(acting(&resigned, Some(&before)), Some(0));
+        resigned.moves.push(record(0, MoveKind::Resign, 0));
+        resigned.seats[0].state = SeatState::Departed {
+            score: 0,
+            how: game_wire::Departure::Resigned,
+        };
+        resigned.current_seat = 1;
+        assert_eq!(acting(&resigned, Some(&before)), Some(2));
         // Neither another game's pick nor a seat that has left counts.
         let elsewhere = SeatChoice {
             game: id("b"),
@@ -916,7 +940,7 @@ mod tests {
             ..Composition::default()
         };
         let exchanging = Composition {
-            exchange: Some(BTreeMap::from([(0, Tile::Letter(letter('A')))])),
+            exchange: Some(vec![(0, Tile::Letter(letter('A')))]),
             ..Composition::default()
         };
         let two_es = word(&[(112, 'E'), (113, 'E')]);
@@ -1163,7 +1187,7 @@ mod tests {
         let mut waiting = view("a", 1);
         waiting.status = GameStatus::Waiting;
         let exchanging = Composition {
-            exchange: Some(BTreeMap::new()),
+            exchange: Some(vec![]),
             ..Composition::default()
         };
         let none = Composition::default();
