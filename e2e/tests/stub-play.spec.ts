@@ -555,11 +555,21 @@ test('Enter presses the button it is on rather than playing the word', async ({ 
   const dialog = page.locator('.modal-card');
   // The dialog opens with Cancel ready, so Enter alone does no harm.
   await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  // Nor do the keys reach the word behind it from anywhere else in the dialog.
+  await dialog.locator('.modal-copy').click();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Backspace');
+  await dialog.getByRole('button', { name: 'Cancel' }).focus();
   await page.keyboard.press('Enter');
   await expect(dialog).toHaveCount(0);
   expect(await stub.said()).toEqual([]);
   await expect(page.locator(STAGED)).toHaveCount(2);
 
+  await page.getByRole('button', { name: 'Clear', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator(STAGED)).toHaveCount(0);
+
+  await stage(page, 7, 7, 'DO');
   await stub.answer({ on: 'pass', hold: true });
   await page.getByRole('button', { name: 'Pass', exact: true }).focus();
   await page.keyboard.press('Enter');

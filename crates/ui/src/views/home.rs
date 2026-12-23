@@ -33,13 +33,16 @@ pub fn Home(
     // turn-action button is otherwise a dead end — nothing else would
     // naturally hand focus back.
     let mut keyboard_focus: Signal<Option<Rc<MountedData>>> = use_signal(|| None);
+    // Resigning cannot be undone, so it asks first, about the seat it was asked
+    // for: the one being acted for may change while the question stands.
+    let confirming_resign = use_signal(|| None::<CompositionKey>);
 
     rsx! {
         section {
             class: "workspace-main",
             tabindex: "0",
             onmounted: move |event| keyboard_focus.set(Some(event.data())),
-            onkeydown: move |event| on_key(client, &event),
+            onkeydown: move |event| on_key(client, confirming_resign, &event),
             StatusStrip { client, screen: screen.clone() }
             if !has_rack {
                 if let Some(error) = (client.error_message)() {
@@ -62,7 +65,7 @@ pub fn Home(
                 }
             }
             if let Some(screen) = screen.filter(|_| has_rack) {
-                RackPanel { client, screen, on_show_unread }
+                RackPanel { client, screen, confirming_resign, on_show_unread }
             }
         }
     }
@@ -150,10 +153,13 @@ fn rating_change(points: &[RatingPointDto], game: &GameId) -> Option<(f64, f64)>
 
 /// The scores, the message for the player, their racks and their actions.
 #[component]
-fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -> Element {
-    // Resigning cannot be undone, so it asks first, about the seat it was asked
-    // for: the one being acted for may change while the question stands.
-    let mut confirming_resign = use_signal(|| None::<CompositionKey>);
+fn RackPanel(
+    client: Client,
+    screen: Screen,
+    confirming_resign: Signal<Option<CompositionKey>>,
+    on_show_unread: EventHandler<()>,
+) -> Element {
+    let mut confirming_resign = confirming_resign;
     let Some(key) = screen.key.clone() else {
         return rsx! {};
     };
@@ -258,8 +264,7 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
     let seat = key.seat;
     let own_name = name_of(&names, seat);
     let (pass_key, exchange_key, resign_key) = (key.clone(), key.clone(), key.clone());
-    let resigning =
-        confirming_resign().filter(|asked| asked.game == view.game_id && own.contains(&asked.seat));
+    let asked = resigning(confirming_resign, &screen);
     let exchange_tiles: Vec<Tile> = composition
         .exchange
         .iter()
@@ -341,6 +346,7 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
                     if !composition.staged.is_empty() {
                         button {
                             class: "direction-button direction-button-muted",
+                            onkeydown: move |event| leave_to_button(&event),
                             onclick: move |_| client.compose(|move_, _, _| move_.clear()),
                             "Clear"
                         }
@@ -418,10 +424,8 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
             }
         }
 
-        if let Some(resigning) = resigning {
-            div {
-                class: "modal-backdrop",
-                onkeydown: move |event| event.stop_propagation(),
+        if let Some(resigning) = asked {
+            div { class: "modal-backdrop",
                 div { class: "modal-card",
                     h2 { class: "modal-title", "Resign this game?" }
                     p { class: "modal-copy",
@@ -496,10 +500,29 @@ fn leave_to_button(event: &KeyboardEvent) {
     }
 }
 
-fn on_key(client: Client, event: &KeyboardEvent) {
+/// The seat whose resigning is being asked about, while the player still has it
+/// in the open game.
+fn resigning(
+    confirming_resign: Signal<Option<CompositionKey>>,
+    screen: &Screen,
+) -> Option<CompositionKey> {
+    confirming_resign().filter(|asked| {
+        asked.game == screen.view.game_id && screen.own_seats().contains(&asked.seat)
+    })
+}
+
+fn on_key(
+    client: Client,
+    confirming_resign: Signal<Option<CompositionKey>>,
+    event: &KeyboardEvent,
+) {
     let Some(screen) = client.screen() else {
         return;
     };
+    // The word waits behind the question, wherever in it the player clicks.
+    if resigning(confirming_resign, &screen).is_some() {
+        return;
+    }
     // Wherever the cursor is: once tiles are staged, Enter plays them as the
     // Play button does.
     if event.key() == Key::Enter {
