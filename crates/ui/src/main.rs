@@ -8,6 +8,8 @@ mod edition_label;
 mod game_adapter;
 mod local_storage;
 mod seen_clock;
+#[allow(dead_code)] // until the screens move onto it, the next change on this branch
+mod state;
 mod tile_value;
 mod time_format;
 mod views;

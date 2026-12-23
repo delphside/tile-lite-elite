@@ -6147,6 +6147,7 @@ dependencies = [
  "dioxus-web",
  "dirs 5.0.1",
  "futures-util",
+ "game-wire",
  "gloo-net",
  "gloo-storage",
  "gloo-timers",
