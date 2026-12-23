@@ -128,7 +128,9 @@ pub fn RootApp() -> Element {
     let mut show_stats = use_signal(|| false);
     // A stored session the server has not been able to answer for yet.
     let mut is_checking_session = use_signal(|| false);
-    let invitation = use_invitation(client);
+    // Whether anybody is signed in, once a stored session has been asked about.
+    let mut is_session_known = use_signal(|| crate::local_storage::load_token().is_none());
+    let invitation = use_invitation(client, is_session_known);
 
     use_hook(|| {
         let server_url = server_url.clone();
@@ -138,6 +140,7 @@ pub fn RootApp() -> Element {
                 info_message,
                 error_message,
             ) {
+                is_session_known.set(true);
                 return;
             }
             while let Some(token) = crate::local_storage::load_token() {
@@ -145,6 +148,7 @@ pub fn RootApp() -> Element {
                 if client.token_now().is_some() {
                     // Somebody has signed in by hand meanwhile.
                     is_checking_session.set(false);
+                    is_session_known.set(true);
                     return;
                 }
                 if crate::local_storage::load_token().as_deref() != Some(&token) {
@@ -179,6 +183,7 @@ pub fn RootApp() -> Element {
                 }
             }
             is_checking_session.set(false);
+            is_session_known.set(true);
             client.reload();
         });
         // The live socket covers only the open game, so the list is read again
@@ -571,6 +576,25 @@ pub fn RootApp() -> Element {
 
     let stats_server_url = server_url.clone();
 
+    let log_out = {
+        let server_url = server_url.clone();
+        use_callback(move |()| {
+            // Delete the session server-side now: the precise "logged out"
+            // signal (idle expiry is only the fallback for sessions never
+            // explicitly closed). Best-effort: local state is cleared below
+            // whether or not this reaches the server.
+            if let Some(token) = client.token() {
+                let server_url = server_url.clone();
+                spawn(async move {
+                    logout(&server_url, &token).await;
+                });
+            }
+            crate::local_storage::clear_tokens();
+            client.sign_out();
+            info_message.set(Some("Logged out".to_string()));
+        })
+    };
+
     rsx! {
         document::Link { rel: "stylesheet", href: MAIN_CSS }
         document::Link { rel: "icon", href: FAVICON }
@@ -607,7 +631,11 @@ pub fn RootApp() -> Element {
                     AuthPanel {
                         server_url: server_url.clone(),
                         session: session(),
+                        is_behind_invitation: invitation.comes_before_signing_in(),
                         invite_notice: invitation.notice(),
+                        on_back_to_invitation: invitation
+                            .is_signing_in()
+                            .then(|| EventHandler::new(move |()| invitation.stop_signing_in())),
                         is_checking_session: is_checking_session(),
                         on_authenticated: move |(new_session, remember, stay): (api::PlayerSessionDto, bool, bool)| {
                             crate::local_storage::save_authenticated(
@@ -619,23 +647,9 @@ pub fn RootApp() -> Element {
                             *SESSION_INVALID.write() = false;
                             session.set(Some(new_session));
                             client.reload();
+                            invitation.on_signed_in();
                         },
-                        on_logout: move |_| {
-                            // Delete the session server-side now — the precise
-                            // "logged out" signal (idle expiry is only the
-                            // fallback for sessions never explicitly closed).
-                            // Best-effort: local state is cleared below whether
-                            // or not this reaches the server.
-                            if let Some(token) = client.token() {
-                                let server_url = server_url.clone();
-                                spawn(async move {
-                                    logout(&server_url, &token).await;
-                                });
-                            }
-                            crate::local_storage::clear_tokens();
-                            client.sign_out();
-                            info_message.set(Some("Logged out".to_string()));
-                        },
+                        on_logout: log_out,
                         on_password_changed: move |_| {
                             // The server invalidates every session for this
                             // player on a password change, including the one
@@ -672,7 +686,11 @@ pub fn RootApp() -> Element {
                     }
                 }
 
-                InvitationPage { client, invitation }
+                InvitationPage {
+                    invitation,
+                    is_checking_session: is_checking_session(),
+                    on_log_out: log_out,
+                }
 
                 div { class: "workspace-shell",
                     // Keyed by account, so that what one has half written in
@@ -1262,7 +1280,11 @@ where
 
 /// For endpoints that respond `204 No Content` (nothing to deserialize):
 /// `post_json::<_, ()>` would fail trying to parse an empty body as JSON.
-async fn post_no_content<T>(url: &str, token: Option<&str>, payload: &T) -> Result<(), String>
+pub(crate) async fn post_no_content<T>(
+    url: &str,
+    token: Option<&str>,
+    payload: &T,
+) -> Result<(), String>
 where
     T: serde::Serialize + ?Sized,
 {

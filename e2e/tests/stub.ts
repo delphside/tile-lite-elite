@@ -50,7 +50,7 @@ export type Game = {
 };
 
 type Answer = {
-  /// The message's `kind`, or `claim`.
+  /// The message's `kind`, or `accept` or `decline` for an invitation's link.
   on: string;
   hold?: boolean;
   refuse?: { status: number; reason: string; detail: string };
@@ -59,7 +59,13 @@ type Answer = {
 };
 
 type Log = {
-  messages: { player: string; game?: string; claim?: string; message?: Record<string, unknown> }[];
+  messages: {
+    player: string | null;
+    game?: string;
+    accept?: string;
+    decline?: string;
+    message?: Record<string, unknown>;
+  }[];
   unexpected: string[];
   unused: string[];
   sockets: number;
@@ -104,11 +110,14 @@ export class Stub {
     return (await fetch(`${STUB_URL}/stub/${this.world}`)).json();
   }
 
-  /// Every message sent so far, as its kind, or `claim` and the link.
+  /// Every message sent so far, as its kind, or `accept` or `decline` and the
+  /// link.
   async said(): Promise<string[]> {
-    return (await this.log()).messages.map((said) =>
-      said.claim ? `claim ${said.claim}` : String(said.message?.kind),
-    );
+    return (await this.log()).messages.map(({ accept, decline, message }) => {
+      if (accept) return `accept ${accept}`;
+      if (decline) return `decline ${decline}`;
+      return String(message?.kind);
+    });
   }
 
   async signIn(page: Page, player: string) {

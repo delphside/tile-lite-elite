@@ -12,7 +12,9 @@ use std::pin::pin;
 use std::task::Poll;
 
 use api::PlayerSessionDto;
-use api::game::{AcceptedDto, GameStateDto, GameSummaryDto, InvitationPreviewDto, OpenSeatDto};
+use api::game::{
+    GameStateDto, GameSummaryDto, InvitationAcceptedDto, InvitationPreviewDto, OpenSeatDto,
+};
 use dioxus::core::{ScopeId, Task, spawn_forever};
 use dioxus::prelude::*;
 use game_wire::{
@@ -20,7 +22,7 @@ use game_wire::{
 };
 use rules_shared::{Alphabet, BoardState, Rack, TieredDictionary, VariantRules};
 
-use crate::app::{Failure, get, mark_offline, post, sleep_ms};
+use crate::app::{Failure, get, mark_offline, post, post_no_content, sleep_ms};
 use crate::components::games_panel::CustomGameSubmission;
 use crate::compose::{RackTile, in_order, move_in_order, rack_tiles, shuffle};
 use crate::link::{StreamEnd, WebLink, refusal_sentence, unreadable};
@@ -682,28 +684,6 @@ impl Client {
         });
     }
 
-    /// Claims an invitation's link, which makes the seat the visitor's to
-    /// answer and answers nothing (INV-5). Says which seat of which game, which
-    /// the link's preview knows and the claimed game does not: another of its
-    /// seats may be waiting for the same player.
-    async fn claim(self, invitation: &str) -> Result<(GameId, SeatId), String> {
-        let _: AcceptedDto = post(
-            &self.url(&format!("/invitations/{invitation}/claim")),
-            self.token().as_deref(),
-            &(),
-        )
-        .await
-        .map_err(|failure| failure.sentence())?;
-        match self
-            .preview(invitation)
-            .await
-            .map_err(|failure| failure.sentence())?
-        {
-            InvitationPreviewDto::Yours { game_id, seat } => Ok((GameId(game_id), SeatId(seat))),
-            _ => Err("This invitation is no longer available.".to_string()),
-        }
-    }
-
     /// What an invitation's link is for this visitor, signed in or not.
     pub async fn preview(self, invitation: &str) -> Result<InvitationPreviewDto, Failure> {
         get(
@@ -713,67 +693,37 @@ impl Client {
         .await
     }
 
-    /// A game's state, for something other than the open game.
-    pub async fn read_game(self, game: &GameId) -> Result<GameView, Failure> {
-        let answer: Result<GameStateDto, Failure> = get(
-            &self.url(&format!("/games/{}", game.0)),
-            self.token_now().as_deref(),
-        )
-        .await;
-        answer.and_then(|dto| game_from_dto(&dto).map_err(|error| unreadable(&error)))
+    /// Accepts the invitation behind a link for the account signed in, and opens
+    /// its game. `on_accepted` runs once the seat is theirs.
+    pub fn accept_link(self, invitation: String, on_accepted: impl FnOnce() + 'static) {
+        self.run(async move {
+            let accepted: InvitationAcceptedDto = post(
+                &self.url(&format!("/invitations/{invitation}/accept")),
+                self.token_now().as_deref(),
+                &(),
+            )
+            .await
+            .map_err(|failure: Failure| failure.sentence())?;
+            on_accepted();
+            let view = game_from_dto(&accepted.game).map_err(|error| unreadable(&error).sentence());
+            if let Ok(view) = &view {
+                self.open(view.clone());
+            }
+            self.relist().await;
+            view.map(|_| ())
+        });
     }
 
-    /// Answers the invitation behind a link, claiming the link first if it is
-    /// not yet the player's. `on_claimed` is told the seat once it is theirs,
-    /// so that an answer which then fails can be given again; `on_done` runs
-    /// once the whole answer is in.
-    pub fn answer_link(
-        self,
-        link: Link,
-        answer: LinkAnswer,
-        on_claimed: impl FnOnce(GameId, SeatId) + 'static,
-        on_done: impl FnOnce() + 'static,
-    ) {
+    /// Declines the invitation behind a link, which takes no account: whoever
+    /// is signed in here is not said to have declined it.
+    pub fn decline_link(self, invitation: String, on_declined: impl FnOnce() + 'static) {
         self.run(async move {
-            let (game, seat) = match link {
-                Link::Claimed(game, seat) => (game, seat),
-                Link::Unclaimed(invitation) => {
-                    let (game, seat) = self.claim(&invitation).await?;
-                    on_claimed(game.clone(), seat);
-                    (game, seat)
-                }
-            };
-            match answer {
-                LinkAnswer::Accept => self.accepted(&game, seat).await?,
-                LinkAnswer::Decline => {
-                    let view = self
-                        .submit(&game, GameMessage::InvitationDeclined { seat })
-                        .await?;
-                    self.answered(view);
-                    self.relist().await;
-                }
-                LinkAnswer::Later => self.relist().await,
-            }
-            on_done();
+            let url = self.url(&format!("/invitations/{invitation}/decline"));
+            post_no_content(&url, None, &()).await?;
+            on_declined();
             Ok(())
         });
     }
-}
-
-/// The invitation behind a link, before and after it is the player's.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Link {
-    Unclaimed(String),
-    Claimed(GameId, SeatId),
-}
-
-/// What a visitor says to the invitation behind a link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkAnswer {
-    Accept,
-    Decline,
-    /// It waits in their list of invitations.
-    Later,
 }
 
 // ----- composing --------------------------------------------------------------

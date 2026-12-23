@@ -147,7 +147,7 @@ To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
 
    | Field | Holds |
    | --- | --- |
-   | `on` | the message's `kind`, or `claim` for claiming a link |
+   | `on` | the message's `kind`, or `accept` or `decline` for the answer to a link |
    | `then` | the game as the message leaves it, which everybody watching is sent |
    | `unlist` | `true` to take the game off the games list, as `hide` does |
    | `refuse` | in place of `then`, an error's `status`, `reason` and `detail` |

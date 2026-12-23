@@ -1811,6 +1811,13 @@ button:disabled {
     flex: 1;
 }
 
+.modal-choices {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 6px;
+}
+
 .modal-card .auth-panel-tabs {
     justify-content: center;
 }

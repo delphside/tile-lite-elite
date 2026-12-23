@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use api::game::{
-    AcceptedDto, GameRelationship, GameStateDto, GameSummaryDto, InvitationPreviewDto, OpenSeatDto,
-    PlayerRefDto, SeatStateDto, ServerMessageDto,
+    AcceptedDto, GameRelationship, GameStateDto, GameSummaryDto, InvitationAcceptedDto,
+    InvitationPreviewDto, OpenSeatDto, PlayerRefDto, SeatStateDto, ServerMessageDto,
 };
 use axum::extract::ws::{CloseFrame, Message as Frame, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State as Shared};
@@ -55,7 +55,8 @@ const DICTIONARY: &str = "AT CAT CATS COAT DO DOG DOGS GO GOAT OAT OATS SO TO TO
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
-    /// The message's `kind`, or `claim` for an invitation's link.
+    /// The message's `kind`, or `accept` or `decline` for an invitation's
+    /// link.
     on: String,
     /// Keep the caller waiting until the test releases this kind.
     #[serde(default)]
@@ -272,13 +273,25 @@ async fn login(
     Shared(stub): Shared<Stub>,
     Json(request): Json<api::LoginPlayerRequest>,
 ) -> Response {
-    let Some((world, player)) = split(&request.display_name) else {
+    signed_in(&stub, request.display_name)
+}
+
+async fn register(
+    Shared(stub): Shared<Stub>,
+    Json(request): Json<api::RegisterPlayerRequest>,
+) -> Response {
+    signed_in(&stub, request.display_name)
+}
+
+/// Every account a test names is there already.
+fn signed_in(stub: &Stub, name: String) -> Response {
+    let Some((world, player)) = split(&name) else {
         return refuse(401, api::Reason::SignInFailed, "Sign in as world.account.");
     };
     let display_name = stub.with(&world, |world| display_name(&player, &world.names));
     Json(api::PlayerSessionDto {
         email: format!("{player}@example.test"),
-        session_token: request.display_name,
+        session_token: name,
         display_name,
         player_id: player,
     })
@@ -510,34 +523,82 @@ async fn message(
     let kind = message["kind"].as_str().unwrap_or_default().to_string();
     let game = split(&id).map(|(_, game)| game).unwrap_or_default();
     let said = json!({ "player": caller.player, "game": game, "message": message });
-    answer(&stub, &caller, &kind, &game, said).await
+    match answer(&stub, &caller, &kind, &game, said).await {
+        Ok(game) => Json(AcceptedDto { game, reason: None }).into_response(),
+        Err(refusal) => *refusal,
+    }
 }
 
-async fn claim(Shared(stub): Shared<Stub>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+async fn accept_link(
+    Shared(stub): Shared<Stub>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
     let Some(caller) = caller(&headers) else {
         return sign_in();
     };
-    let link = split(&id).map(|(_, link)| link).unwrap_or_default();
-    let game = stub.with(&caller.world, |world| {
-        world
-            .links
-            .iter()
-            .find(|known| known.id == link)
-            .map(|known| known.game.clone())
+    let (link, game, seat) = linked(&stub, &caller.world, &id);
+    let said = json!({ "player": caller.player, "accept": link });
+    match answer(&stub, &caller, "accept", &game, said).await {
+        Ok(game) => Json(InvitationAcceptedDto { game, seat }).into_response(),
+        Err(refusal) => *refusal,
+    }
+}
+
+/// Answered whoever is asking, and says so if they need not have said.
+async fn decline_link(
+    Shared(stub): Shared<Stub>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some((world, _)) = split(&id) else {
+        return refuse(
+            404,
+            api::Reason::InvitationNotFound,
+            "There is no such invitation.",
+        );
+    };
+    let player = caller(&headers).map(|caller| caller.player);
+    let (link, game, _) = linked(&stub, &world, &id);
+    let said = json!({ "player": player, "decline": link });
+    // The answer names no game, so whose view of it is made does not matter.
+    let caller = Caller {
+        world,
+        player: String::new(),
+    };
+    match answer(&stub, &caller, "decline", &game, said).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(refusal) => *refusal,
+    }
+}
+
+/// A link's own name, its game and its seat.
+fn linked(stub: &Stub, world: &str, id: &str) -> (String, String, u32) {
+    let link = split(id).map(|(_, link)| link).unwrap_or_default();
+    let (game, seat) = stub.with(world, |world| {
+        let known = world.links.iter().find(|known| known.id == link);
+        known
+            .map(|known| (known.game.clone(), known.seat))
+            .unwrap_or_default()
     });
-    let said = json!({ "player": caller.player, "claim": link });
-    answer(&stub, &caller, "claim", &game.unwrap_or_default(), said).await
+    (link, game, seat)
 }
 
 /// Answers a message as the test scripted the next one of its kind.
-async fn answer(stub: &Stub, caller: &Caller, kind: &str, game: &str, said: Value) -> Response {
+async fn answer(
+    stub: &Stub,
+    caller: &Caller,
+    kind: &str,
+    game: &str,
+    said: Value,
+) -> Result<GameStateDto, Box<Response>> {
     let scripted = stub.with(&caller.world, |world| {
         world.log.push(said.clone());
         let place = world.answers.iter().position(|answer| answer.on == kind)?;
         Some((world.answers.remove(place)?, world.releases(kind)))
     });
     let Some((answer, release)) = scripted else {
-        return unexpected(stub, &caller.world, said.to_string());
+        return Err(Box::new(unexpected(stub, &caller.world, said.to_string())));
     };
     if answer.hold {
         release.notified().await;
@@ -548,7 +609,7 @@ async fn answer(stub: &Stub, caller: &Caller, kind: &str, game: &str, said: Valu
         detail,
     }) = answer.refuse
     {
-        return refuse(status, reason, &detail);
+        return Err(Box::new(refuse(status, reason, &detail)));
     }
     let held = stub.with(&caller.world, |world| {
         if answer.unlist {
@@ -561,12 +622,13 @@ async fn answer(stub: &Stub, caller: &Caller, kind: &str, game: &str, said: Valu
         world.game(game).cloned()
     });
     let Some(state) = held else {
-        return unexpected(stub, &caller.world, format!("{kind} in no game"));
+        return Err(Box::new(unexpected(
+            stub,
+            &caller.world,
+            format!("{kind} in no game"),
+        )));
     };
-    match state_of(stub, caller, &state) {
-        Ok(game) => Json(AcceptedDto { game, reason: None }).into_response(),
-        Err(why) => unexpected(stub, &caller.world, why),
-    }
+    state_of(stub, caller, &state).map_err(|why| Box::new(unexpected(stub, &caller.world, why)))
 }
 
 async fn preview(
@@ -599,11 +661,10 @@ async fn preview(
                     variant: game.variant.clone(),
                     seats_filled,
                     seats_total,
+                    invited_email: seat.address.clone(),
                 }
             }
-            (_, State::ByEmail | State::Claimed, player)
-                if player.is_some() && *player == caller =>
-            {
+            (_, State::Claimed, player) if player.is_some() && *player == caller => {
                 InvitationPreviewDto::Yours {
                     game_id,
                     seat: link.seat,
@@ -852,6 +913,7 @@ fn router(stub: Stub) -> Router {
         .route("/health", get(health))
         .route("/auth/login", post(login))
         .route("/auth/validate", post(validate))
+        .route("/auth/register", post(register))
         .route("/auth/logout", post(|| async { StatusCode::NO_CONTENT }))
         .route("/dictionaries/{name}", get(dictionary))
         .route("/games", get(games))
@@ -862,7 +924,8 @@ fn router(stub: Stub) -> Router {
         .route("/players/search", get(search))
         .route("/players/{id}/rating-history", get(rating_history))
         .route("/invitations/{id}/preview", get(preview))
-        .route("/invitations/{id}/claim", post(claim))
+        .route("/invitations/{id}/accept", post(accept_link))
+        .route("/invitations/{id}/decline", post(decline_link))
         .route("/stub/{world}", get(log).post(step))
         .fallback(web)
         .layer(tower_http::cors::CorsLayer::permissive())

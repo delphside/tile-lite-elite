@@ -1,5 +1,5 @@
 import { expect, Page } from '@playwright/test';
-import { logOut } from './helpers';
+import { authTab, logOut } from './helpers';
 import { BUSY, Game, PLAYED, test } from './stub';
 
 /// Seats, invitations and the games list against a scripted server (#71 WP B),
@@ -118,19 +118,18 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
   ]);
 });
 
-/// Alice's game with a seat whose invitation was emailed, and is one account's
-/// once that has claimed its link.
-const emailed = (player?: string): Game =>
+/// Alice's game with a seat whose invitation was emailed.
+const ADDRESS = 'somebody@example.test';
+const emailed = (): Game =>
   waiting({
-    version: player ? 2 : 1,
     seats: [
       { id: 1, state: 'claimed', player: 'alice' },
-      { id: 2, state: 'by_email', player, address: 'somebody@example.test' },
+      { id: 2, state: 'by_email', address: ADDRESS },
     ],
   });
 const accepted = (player: string): Game =>
   waiting({
-    version: 3,
+    version: 2,
     seats: [
       { id: 1, state: 'claimed', player: 'alice' },
       { id: 2, state: 'claimed', player },
@@ -139,40 +138,38 @@ const accepted = (player: string): Game =>
 const LINK = { id: 'link', inviter: 'alice', game: 'a', seat: 2 };
 const card = (page: Page) => page.locator('.modal-card', { has: page.locator('.modal-title') });
 
-test('a used link is unavailable to others and opens for its own account', async ({
+const loginForm = (page: Page) => page.locator('form.auth-form');
+const CLOSE = 'Close the invitation';
+
+test('a used link says so at once, and opens for the account that accepted it', async ({
   page,
   stub,
 }) => {
-  await stub.put(emailed('bob'));
+  await stub.put(accepted('bob'));
   await stub.link(LINK);
-  await stub.signIn(page, 'carol');
   await stub.followLink(page, 'link');
   await expect(card(page)).toContainText('This invitation from Alice is no longer available');
   await expect(card(page)).not.toContainText('Bob');
-  await expect(button(page, 'Accept')).toHaveCount(0);
-  await button(page, 'Dismiss').click();
-  expect(await stub.said()).toEqual([]);
+  await expect(card(page)).not.toContainText(ADDRESS);
+  await expect(loginForm(page)).toHaveCount(0);
+  await expect(card(page).getByRole('button', { name: /Accept|Decline/ })).toHaveCount(0);
 
-  await logOut(page);
-  await stub.followLink(page, 'link');
+  await button(page, 'Log in').click();
   await stub.signInHere(page, 'bob');
-  await expect(card(page)).toContainText('Alice invited you to play');
-  await expect(card(page)).toContainText('1 of 2 seats taken');
-  // It is his already, so there is nothing to put off.
-  await expect(button(page, 'Decide later')).toHaveCount(0);
-  await stub.answer({ on: 'invitation_accepted', then: accepted('bob') });
-  await card(page).getByRole('button', { name: 'Accept' }).click();
-  await expect(card(page)).toHaveCount(0);
-  await expect(row(page, 'Bob')).toContainText('(you)');
-  expect(await stub.said()).toEqual(['invitation_accepted']);
-
-  // The email clicked again, once he has the seat, opens the game.
-  await stub.followLink(page, 'link');
   await expect(card(page)).toContainText('You have already accepted this invitation.');
-  await expect(button(page, 'Accept')).toHaveCount(0);
   await button(page, 'Open the game').click();
   await expect(card(page)).toHaveCount(0);
   await expect(row(page, 'Bob')).toContainText('(you)');
+
+  await logOut(page);
+  await stub.signInHere(page, 'carol');
+  await stub.followLink(page, 'link');
+  await expect(card(page)).toContainText('This invitation from Alice is no longer available');
+  await expect(card(page)).not.toContainText('Bob');
+  await expect(button(page, 'Log in')).toHaveCount(0);
+  await button(page, 'Close').click();
+  await expect(card(page)).toHaveCount(0);
+  expect(await stub.said()).toEqual([]);
 });
 
 for (const { status, why } of [
@@ -183,55 +180,14 @@ for (const { status, why } of [
     await stub.put({ ...emailed(), status });
     await stub.link(LINK);
     await stub.followLink(page, 'link');
-    await expect(page.locator('.auth-panel')).toContainText(why);
-    await stub.signInHere(page, 'bob');
     await expect(card(page)).toContainText(why);
-    await button(page, 'Dismiss').click();
-    await expect(card(page)).toHaveCount(0);
+    await expect(card(page)).not.toContainText(ADDRESS);
+    await expect(card(page).getByRole('button', { name: /Accept|Decline/ })).toHaveCount(0);
+    await expect(loginForm(page)).toHaveCount(0);
+    await button(page, 'Close').click();
+    await expect(loginForm(page)).toBeVisible();
   });
 }
-
-test('a link answers its own seat, and answers again where the first try failed', async ({
-  page,
-  stub,
-}) => {
-  // Bob is asked twice into one game: by name, and by the link he follows.
-  const twice = (player?: string): Game =>
-    waiting({
-      version: player ? 2 : 1,
-      seats: [
-        { id: 1, state: 'claimed', player: 'alice' },
-        { id: 2, state: 'by_name', player: 'bob' },
-        { id: 3, state: 'by_email', player },
-      ],
-    });
-  await stub.put(twice());
-  await stub.link({ ...LINK, seat: 3 });
-  await stub.followLink(page, 'link');
-  await stub.signInHere(page, 'bob');
-  await stub.answer({ on: 'claim', then: twice('bob') });
-  await stub.answer({
-    on: 'invitation_declined',
-    refuse: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
-  });
-  await button(page, 'Decline').click();
-  await expect(card(page).locator('.error-banner')).toContainText('The server is busy');
-  await expect(button(page, 'Decide later')).toHaveCount(0);
-  const [alice, named, linked] = twice('bob').seats;
-  const spent = { ...linked, state: 'declined' as const };
-  await stub.answer({
-    on: 'invitation_declined',
-    then: { ...twice('bob'), version: 3, seats: [alice, named, spent] },
-  });
-  await button(page, 'Decline').click();
-  await expect(card(page)).toHaveCount(0);
-  const { messages } = await stub.log();
-  expect(messages.map(({ claim, message }) => claim ?? message)).toEqual([
-    'link',
-    { kind: 'invitation_declined', seat: 3 },
-    { kind: 'invitation_declined', seat: 3 },
-  ]);
-});
 
 test('a link read while the server is away, then busy, is read again', async ({
   page,
@@ -253,12 +209,12 @@ test('a link read while the server is away, then busy, is read again', async ({
     return server === 'busy' && is_preview ? route.fulfill(BUSY) : route.continue();
   });
   await stub.followLink(page, 'link');
-  await expect(page.locator('.auth-form')).toBeVisible();
-  await expect(page.locator('body')).not.toContainText('Alice invited you');
+  await expect(card(page)).toContainText('Game invitation');
+  await expect(page.locator('body')).not.toContainText('Alice invited');
   server = 'busy';
   await expect(page.locator('body')).toContainText('The server is busy', { timeout: 15_000 });
   server = 'back';
-  await expect(page.locator('body')).toContainText('Alice invited you to play');
+  await expect(page.locator('body')).toContainText('Alice invited x@example.test to play');
 });
 
 test('one page reads a waiting link at a time', async ({ page, stub }) => {
@@ -278,12 +234,9 @@ test('one page reads a waiting link at a time', async ({ page, stub }) => {
     return route.fulfill(wait);
   });
   await stub.followLink(page, 'link');
-  await expect(page.locator('body')).toContainText('The server is busy');
-  await stub.signInHere(page, 'bob');
   await expect(card(page)).toContainText('The server is busy');
-  await button(page, 'Dismiss').click();
-  await expect(card(page)).toHaveCount(0);
-  // The visit signed out, and Bob's, which was put away, are both over.
+  await button(page, 'Close').click();
+  await expect(card(page)).not.toContainText('Game invitation');
   const before = reads;
   await page.waitForTimeout(4000);
   expect(reads).toBe(before);
@@ -383,66 +336,158 @@ test('a player who has left a game may take it off their list', async ({ page, s
   await expect(page.locator('.game-row')).toHaveCount(0);
 });
 
-for (const { answer, sends } of [
-  { answer: 'Accept', sends: ['claim link', 'invitation_accepted'] },
-  { answer: 'Decline', sends: ['claim link', 'invitation_declined'] },
-  { answer: 'Decide later', sends: ['claim link'] },
-  { answer: 'Close without answering', sends: [] },
-]) {
-  test(`a link is claimed only by an answer: ${answer}`, async ({ page, stub }) => {
+for (const player of [undefined, 'bob']) {
+  const as = player ? 'signed in' : 'signed out';
+
+  test(`a link is declined with no account named, ${as}`, async ({ page, stub }) => {
+    await stub.put(emailed());
+    await stub.link(LINK);
+    if (player) await stub.signIn(page, player);
+    await stub.followLink(page, 'link');
+    await expect(card(page)).toContainText(`Alice invited ${ADDRESS} to play`);
+    await stub.answer({
+      on: 'decline',
+      refuse: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
+    });
+    await button(page, 'Decline').click();
+    await expect(card(page).locator('.error-banner')).toContainText('The server is busy');
+
+    const spent = emailed();
+    spent.seats[1].state = 'declined';
+    await stub.answer({ on: 'decline', then: { ...spent, version: 2 } });
+    await button(page, 'Decline').click();
+    await expect(card(page)).toContainText('You have declined this invitation.');
+    await button(page, 'Close').click();
+    await expect(card(page)).toHaveCount(player ? 0 : 1);
+    await expect(loginForm(page)).toHaveCount(player ? 0 : 1);
+    const said = { player: null, decline: 'link' };
+    expect((await stub.log()).messages).toEqual([said, said]);
+  });
+
+  for (const close of ['Decide later', CLOSE]) {
+    test(`${close} sends nothing and leaves the link as it was, ${as}`, async ({ page, stub }) => {
+      await stub.put(emailed());
+      await stub.link(LINK);
+      if (player) await stub.signIn(page, player);
+      await stub.followLink(page, 'link');
+      await expect(card(page)).toContainText(`Alice invited ${ADDRESS} to play`);
+      await button(page, close).click();
+      await expect(page.locator('body')).not.toContainText('Game invitation');
+      expect(new URL(page.url()).search).toBe('');
+      if (player) {
+        await button(page, 'Refresh').click();
+        await expect(page.locator('.game-row')).toHaveCount(0);
+      } else {
+        await expect(loginForm(page)).toBeVisible();
+      }
+
+      await stub.followLink(page, 'link');
+      await expect(card(page)).toContainText(`Alice invited ${ADDRESS} to play`);
+      expect(await stub.said()).toEqual([]);
+    });
+  }
+}
+
+for (const how of ['Log in', 'Register']) {
+  test(`a link opens before any login, and accepts on: ${how}`, async ({ page, stub }) => {
     await stub.put(emailed());
     await stub.link(LINK);
     await stub.followLink(page, 'link');
-    // What it is, before anybody has signed in.
-    await expect(page.locator('.auth-panel')).toContainText('Alice invited you');
-    await stub.signInHere(page, 'bob');
-    await expect(card(page)).toContainText('Alice invited you to play');
+    await expect(card(page)).toContainText(`Alice invited ${ADDRESS} to play`);
     await expect(card(page)).toContainText('1 of 2 seats taken');
+    await expect(loginForm(page)).toHaveCount(0);
+
+    await button(page, 'Accept').click();
+    await expect(card(page)).toContainText(`Alice invited ${ADDRESS} to play`);
+    await expect(loginForm(page)).toBeVisible();
     expect(await stub.said()).toEqual([]);
-
-    if (sends.length > 0) await stub.answer({ on: 'claim', then: emailed('bob') });
-    if (answer === 'Accept') {
-      await stub.answer({ on: 'invitation_accepted', then: accepted('bob') });
-    } else if (answer === 'Decline') {
-      const spent = accepted('bob');
-      spent.seats[1].state = 'declined';
-      await stub.answer({ on: 'invitation_declined', then: spent });
-    }
-    await card(page).getByRole('button', { name: answer }).click();
-    await expect(card(page)).toHaveCount(0);
-    expect(await stub.said()).toEqual(sends);
-    expect(new URL(page.url()).search).toBe('');
-
-    if (answer === 'Accept') {
-      await expect(row(page, 'Bob')).toContainText('(you)');
+    await stub.answer({ on: 'accept', then: accepted('bob') });
+    if (how === 'Log in') {
+      await stub.signInHere(page, 'bob');
     } else {
-      // Put off, it waits in the list; otherwise nothing does.
-      await button(page, 'Refresh').click();
-      await expect(page.locator('.game-row-invite-actions')).toHaveCount(
-        answer === 'Decide later' ? 1 : 0,
-      );
+      await authTab(page, 'Register').click();
+      await loginForm(page).getByPlaceholder('User ID').fill(`${stub.world}.bob`);
+      await loginForm(page).getByPlaceholder('Email').fill('other@example.test');
+      await loginForm(page).getByPlaceholder('Password', { exact: true }).fill('a password');
+      await loginForm(page).getByRole('button', { name: 'Register', exact: true }).click();
     }
+    await expect(row(page, 'Bob')).toContainText('(you)');
+    await expect(card(page)).toHaveCount(0);
+    expect((await stub.log()).messages).toEqual([{ player: 'bob', accept: 'link' }]);
+    expect(new URL(page.url()).search).toBe('');
   });
 }
 
-test('a link somebody else claims first is refused in words', async ({ page, stub }) => {
+test('a link is accepted as the player signed in', async ({ page, stub }) => {
   await stub.put(emailed());
   await stub.link(LINK);
+  await stub.signIn(page, 'bob');
   await stub.followLink(page, 'link');
-  await stub.signInHere(page, 'bob');
+  await stub.answer({ on: 'accept', then: accepted('bob') });
+  await button(page, 'Accept as Bob').click();
+  await expect(card(page)).toHaveCount(0);
+  await expect(row(page, 'Bob')).toContainText('(you)');
+  expect((await stub.log()).messages).toEqual([{ player: 'bob', accept: 'link' }]);
+});
+
+test('a link is accepted as another account, once that has signed in', async ({ page, stub }) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  await button(page, 'Accept as another account').click();
+  await expect(loginForm(page)).toBeVisible();
+  await expect(page.locator('body')).not.toContainText('Logged in as');
+
+  // Going back finds the invitation as it is for nobody signed in.
+  await button(page, 'Back to the invitation').click();
+  await expect(loginForm(page)).toHaveCount(0);
+  await expect(button(page, 'Decline')).toBeVisible();
+  await button(page, 'Accept').click();
+  expect(await stub.said()).toEqual([]);
+
+  await stub.answer({ on: 'accept', then: accepted('carol') });
+  await stub.signInHere(page, 'carol');
+  await expect(row(page, 'Carol')).toContainText('(you)');
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.locator('body')).toContainText('Logged in as Carol');
+  expect((await stub.log()).messages).toEqual([{ player: 'carol', accept: 'link' }]);
+});
+
+test('a link waits to know who is signed in before it offers an answer', async ({ page, stub }) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  let is_busy = true;
+  await page.route(/\/auth\/validate$/, (route) =>
+    is_busy && route.request().method() === 'POST' ? route.fulfill(BUSY) : route.continue(),
+  );
+  await stub.followLink(page, 'link');
+  await expect(card(page)).toContainText('Still checking whether you are signed in');
+  await expect(card(page).getByRole('button', { name: /Accept|Decline/ })).toHaveCount(0);
+  await expect(loginForm(page)).toHaveCount(0);
+  is_busy = false;
+  await expect(button(page, 'Accept as Bob')).toBeVisible();
+});
+
+test('a link somebody else answers first is refused in words', async ({ page, stub }) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
   await stub.answer({
-    on: 'claim',
+    on: 'accept',
     refuse: {
       status: 400,
       reason: 'INVITATION_NOT_AVAILABLE',
       detail: 'This invitation is no longer available.',
     },
   });
-  await card(page).getByRole('button', { name: 'Accept' }).click();
+  await button(page, 'Accept as Bob').click();
   await expect(card(page).locator('.error-banner')).toHaveText(
     'This invitation is no longer available.',
   );
-  expect(await stub.said()).toEqual(['claim link']);
+  expect(await stub.said()).toEqual(['accept link']);
 });
 
 test('an open seat can be taken once and leaves the list', async ({ page, stub }) => {
