@@ -29,7 +29,7 @@ must know to avoid breaking something on its first change.
 - **`docs/4.1.6-document-map.md` is generated, so do not edit it by hand**:
   run `programme/scripts/docs/document-map.py --write` after changing a
   heading, a document's opening paragraph or a document's name, and after a
-  rebase, then commit the result.
+  merge of `main`, then commit the result.
 - **Programme documents change by your own pull request straight to `main`**,
   never on a project branch.
   `programme/scripts/board/documents.py` classes these, among others, as
