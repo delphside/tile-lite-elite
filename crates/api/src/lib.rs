@@ -1017,8 +1017,8 @@ pub struct RatingPointDto {
     /// history route returns every edition's points together.
     #[serde(default)]
     pub edition: String,
-    /// The rating the game changed. `None` only in an answer from a server
-    /// older than the field.
+    /// The subject's rating just before the game. `None` only in an answer
+    /// from a server older than the field.
     #[serde(default)]
     pub rating_before: Option<f64>,
     pub rating_after: f64,
