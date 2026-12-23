@@ -41,10 +41,10 @@ use script::{Game, State, Status, display_name, now};
 #[command(about = "A scripted stand-in for the game server, for the browser tests")]
 struct Args {
     /// The port to listen on, on this machine alone.
-    #[arg(long, env = "STUB_SERVER_PORT", default_value_t = 3100)]
+    #[arg(long, default_value_t = 3100)]
     port: u16,
     /// Where the client's own files are, for what is not the server's.
-    #[arg(long, env = "STUB_SERVER_WEB", default_value = "http://localhost:8080")]
+    #[arg(long, default_value = "http://localhost:8080")]
     web: String,
 }
 

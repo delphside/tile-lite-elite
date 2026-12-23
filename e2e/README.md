@@ -10,7 +10,7 @@ What each file holds:
 
 | File | Holds |
 | --- | --- |
-| [`playwright.config.ts`](playwright.config.ts) | Chromium, `baseURL`, the two projects ([*Running*](#running)), the rehearsal access cookie |
+| [`playwright.config.ts`](playwright.config.ts) | Chromium, `baseURL`, the projects ([*Running*](#running)), the rehearsal access cookie, starting the stub server |
 | [`global-setup.ts`](global-setup.ts) | the run ID ([*Test data and cleanup*](#test-data-and-cleanup)) |
 | [`global-teardown.ts`](global-teardown.ts) | best-effort call to [`scripts/develop/e2e-clean.sh`](../scripts/develop/e2e-clean.sh) for this run's accounts |
 | [`naming.ts`](naming.ts) | the one definition of a test account's name |
@@ -21,6 +21,9 @@ What each file holds:
 | [`tests/add-seat.spec.ts`](tests/add-seat.spec.ts) | the add-seat form on a waiting game adds a seat without reloading the page |
 | [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
 | [`tests/bundle.spec.ts`](tests/bundle.spec.ts) | an idle tab notices a new bundle after a deploy |
+| [`tests/stub.ts`](tests/stub.ts) | what a test says to the stub server, and helpers that read the board ([*The stub server*](#the-stub-server)) |
+| [`tests/stub-play.spec.ts`](tests/stub-play.spec.ts) | the board, the rack and playback when states arrive late, together, twice or not at all |
+| [`tests/stub-seats.spec.ts`](tests/stub-seats.spec.ts) | seats, invitation links, open seats, chat after the end, the brand mark and a deleted game |
 | [`tests/naming.spec.ts`](tests/naming.spec.ts) | the account-name format, with no browser or server |
 
 ## Running
@@ -70,6 +73,7 @@ Every run:
 
 - **Projects**: every spec runs in two, `chromium` (Desktop Chrome) and
   `mobile` (Pixel 5), because layout regressions show only at phone width.
+  The `stub-*` specs' two are `stub` and `stub-mobile`.
   - A test that builds its own browser contexts runs in `chromium` only.
   - The rack-width tests, which set their own viewport, run in `mobile` only.
 - **Workers and retries**: one worker and two retries in CI; Playwright's
@@ -88,6 +92,29 @@ To run `bundle.spec.ts`:
    `turpin deploy rehearsal SHA`
    ([4.3.3 §1.5.1](../docs/4.3.3-testing-ci-and-release.md#151-test-deployment-on-rehearsal)).
    The spec polls `/version.txt` for up to 20 minutes for it to change.
+
+## The stub server
+
+The `stub-*` specs run the same web client against
+[`crates/stub-server`](../crates/stub-server/src/main.rs), which answers and
+sends only what the test scripts. Playwright starts it on port 3100 and stops
+it at the end of the run; the first run compiles it.
+
+- **The client is the one that ships.** It keeps the server address it was
+  built with, and `--host-resolver-rules` tells Chromium that the address is
+  the stub's. Where one host serves both the client and the API, the stub
+  fetches the client's files from it.
+- **Each test has its own *world*.** Its name begins every account, game and
+  link ID, so tests run side by side against one stub.
+- **A test fails on what it did not foresee**: a request nobody scripted, or
+  an answer scripted and never asked for.
+- **Against an `https` address**, such as rehearsal's, the two projects do not
+  run: the stub has no certificate for the name.
+
+```bash
+npx playwright test --project=stub                     # desktop
+npx playwright test --project=stub-mobile -g reconnect # one scenario, phone
+```
 
 ## Test data and cleanup
 

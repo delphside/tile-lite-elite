@@ -60,12 +60,15 @@ test('a half-built word waits in its own game while another is open', async ({ p
   expect(await rack(page)).toBe('EOT');
 
   // The answer about the first game comes while the second is open.
+  await record(page);
   const answered = page.waitForResponse((response) => response.url().endsWith('.a/messages'));
   await stub.release('chat_posted');
   await (await answered).finished();
   await stub.put({ ...b, version: 2, messages: [{ player: 'carol', body: 'still here' }] });
   await expect(page.locator('.chat-message-body')).toHaveText(['still here']);
-  await expect(page.locator(PLAYED)).toHaveCount(0);
+  expect((await drawn(page)).map(({ played, rack }) => ({ played, rack }))).toEqual([
+    { played: 0, rack: 3 },
+  ]);
 
   await row('Bob').click();
   await expect(square(page, 9, 8)).toHaveClass(/board-cell-staged/);
@@ -235,6 +238,9 @@ test('a reconnect shows every missed move at once and ignores a late older state
   await stub.put(missed);
   await stub.down(false);
   await expect(page.locator(PLAYED)).toHaveCount(8, { timeout: 15_000 });
+  // The game may have been read again before the socket was opened again, and
+  // the late state is to come down the socket.
+  await expect.poll(async () => (await stub.log()).sockets, { timeout: 15_000 }).toBe(2);
 
   await stub.frame({ ...start, version: 3, moves: [CAT, CATS] });
   await stub.put({ ...missed, version: 6, messages: [{ player: 'bob', body: 'back?' }] });
@@ -263,10 +269,10 @@ test('moves arriving together are shown one at a time before staging is allowed'
   await expect(page.locator('.board-cell-clickable').first()).toBeVisible();
 
   expect(await drawn(page)).toEqual([
-    { played: 4, marked: 1, canStage: true, scores: '10 6' },
-    { played: 7, marked: 3, canStage: false, scores: '10 14' },
-    { played: 8, marked: 1, canStage: false, scores: '10 16' },
-    { played: 11, marked: 3, canStage: true, scores: '10 21' },
+    { played: 4, marked: 1, rack: 7, canStage: true, scores: '10 6' },
+    { played: 7, marked: 3, rack: 7, canStage: false, scores: '10 14' },
+    { played: 8, marked: 1, rack: 7, canStage: false, scores: '10 16' },
+    { played: 11, marked: 3, rack: 7, canStage: true, scores: '10 21' },
   ]);
   await stage(page, 9, 8, 'O');
   await expect(page.locator(STAGED)).toHaveCount(1);

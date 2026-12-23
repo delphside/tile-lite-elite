@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 api = { path = "../api" }
 axum = { version = "0.8", features = ["ws", "macros"] }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 game-wire = { path = "../game-wire" }
 reqwest = { version = "0.12", default-features = false }
 rules-shared = { path = "../rules-shared" }

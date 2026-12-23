@@ -161,18 +161,19 @@ export async function rack(page: Page): Promise<string> {
 }
 
 /// Records every different picture of the board from now on: what is played,
-/// what is marked as just played, whether a tile may be staged, and the
-/// scores. A playback is over in a second or two, so asking from here would
+/// what is marked as just played, how many tiles the rack shows, whether a
+/// tile may be staged, and the scores. A playback is over in a second or two, so asking from here would
 /// miss some of it.
 export async function record(page: Page) {
   await page.evaluate(() => {
-    const seen: { played: number; marked: number; canStage: boolean; scores: string }[] = [];
+    const seen: unknown[] = [];
     (window as any).__drawn = seen;
     const look = () => {
       const count = (selector: string) => document.querySelectorAll(selector).length;
       const now = {
         played: count('.board-cell-filled'),
         marked: count('.board-cell-last-move'),
+        rack: count('.rack-tile'),
         canStage: count('.board-cell-clickable') > 0,
         scores: [...document.querySelectorAll('.rack-score-value')]
           .map((score) => score.textContent)
@@ -196,6 +197,7 @@ export async function drawn(page: Page) {
       (window as any).__drawn as {
         played: number;
         marked: number;
+        rack: number;
         canStage: boolean;
         scores: string;
       }[],
