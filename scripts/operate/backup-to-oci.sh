@@ -52,10 +52,11 @@ Refuses (exit 1) when:
 
 Exits 75 (a blip: try again later) when the lock is not free within the wait.
 
-Only warns (exit 0) when the backup uploaded but the JobSucceeded
-metric did not post (post-metric.sh) — the alarm then fires on that
-absence:
-  -> "warning: backup uploaded but the metric did not post; the alarm will fire"
+On success, records the time in ~/.tile-lite-elite-last-backup, which
+the disk timer posts as JobAgeHours job=backup, and posts JobSucceeded.
+Only warns (exit 0) when the backup uploaded but either step failed:
+  -> "warning: backup uploaded but its time was not recorded in <file>; the alarm will fire"
+  -> "warning: backup uploaded but JobSucceeded did not post"
 EOF
   exit 0
 fi
@@ -123,10 +124,17 @@ echo "uploaded db-$STAMP.sqlite3.gz ($SIZE bytes)"
 
 # --- 4. say that it worked ------------------------------------------------------
 #
-# A metric posted only on success, so the alarm watches for **absence of
-# success** rather than for a failure message. That also catches this script
-# crashing, the timer never being enabled, the host being down, or the credential
-# expiring -- none of which would ever send a failure. Every earlier exit above
-# is a failure and posts nothing.
+# The time of this success goes in ~/.tile-lite-elite-last-backup, and the disk
+# timer posts its age as `JobAgeHours job=backup` (post-disk-metrics.sh). The
+# alarm is that age over a threshold, so it watches for **absence of success**
+# rather than for a failure message: this script crashing, the timer never being
+# enabled or the host being down all leave the age growing, and none of them
+# would ever send a failure. Every earlier exit above is a failure and records
+# nothing. `JobSucceeded` is still posted, as the history of each run in Metrics
+# Explorer; no alarm reads it.
+LAST="$HOME/.tile-lite-elite-last-backup"
+# Written beside and renamed, so the disk timer never reads half a number.
+{ date -u +%s > "$LAST.new" && mv "$LAST.new" "$LAST"; } \
+  || echo "warning: backup uploaded but its time was not recorded in $LAST; the alarm will fire" >&2
 "$HERE/post-metric.sh" JobSucceeded 1 job=backup \
-  || echo "warning: backup uploaded but the metric did not post; the alarm will fire" >&2
+  || echo "warning: backup uploaded but JobSucceeded did not post" >&2
