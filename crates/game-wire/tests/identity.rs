@@ -72,7 +72,8 @@ fn seat_state() -> impl Strategy<Value = SeatState> {
     prop_oneof![
         invitation.prop_map(SeatState::Invited),
         Just(SeatState::Claimed),
-        Just(SeatState::Declined),
+        proptest::option::of("[a-z]{1,8}@example\\.org")
+            .prop_map(|address| SeatState::Declined { address }),
         Just(SeatState::Withdrawn),
         (seat_rack, -200i32..900).prop_map(|(rack, score)| SeatState::Playing { rack, score }),
         (-200i32..900, departure).prop_map(|(score, how)| SeatState::Departed { score, how }),

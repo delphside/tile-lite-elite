@@ -113,6 +113,15 @@ pub struct AcceptedDto {
     pub reason: Option<InfoReason>,
 }
 
+/// The answer to accepting an invitation by its link
+/// (`POST /invitations/{invitation_id}/accept`): the game, and the id of the
+/// seat taken, since an account may hold several.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct InvitationAcceptedDto {
+    pub game: GameStateDto,
+    pub seat: u32,
+}
+
 /// A reason that informs on a success, its `outcome` `ok`. It is no error,
 /// so it has no error type, status or blip and is not a [`Reason`]
 /// (docs/1.10, *The severity of an error*). Stable and never reused, as a
@@ -145,6 +154,11 @@ pub enum InvitationPreviewDto {
     /// open to anybody.
     Open {
         inviter: String,
+        /// The address the link was sent to, for an emailed seat; `None` for
+        /// an open one. Whoever holds a link that can still be answered may see
+        /// it (INV-6), so no other kind carries it, and it is never logged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invited_email: Option<String>,
         game_id: String,
         variant: String,
         seats_filled: u8,
@@ -203,7 +217,13 @@ pub enum SeatStateDto {
         invitation: InvitationDto,
     },
     Claimed,
-    Declined,
+    /// `address`: the email the creator typed, for a seat by email, shown to
+    /// the creator alone (INV-6). A link's decline names nobody, so it is what
+    /// says who was asked.
+    Declined {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<String>,
+    },
     Withdrawn,
     Playing,
     Departed {
@@ -616,7 +636,8 @@ mod tests {
             E::UserDetailsUpdated { .. } | E::ChatPosted { .. } | E::Unknown => {}
         }
         match s {
-            SeatStateDto::Invited { .. } | SeatStateDto::Claimed | SeatStateDto::Declined => {}
+            SeatStateDto::Invited { .. } | SeatStateDto::Claimed => {}
+            SeatStateDto::Declined { .. } => {}
             SeatStateDto::Withdrawn | SeatStateDto::Playing | SeatStateDto::Departed { .. } => {}
         }
         match n {
@@ -707,7 +728,7 @@ mod tests {
                     "invited",
                 ),
                 (SeatStateDto::Claimed, "claimed"),
-                (SeatStateDto::Declined, "declined"),
+                (SeatStateDto::Declined { address: None }, "declined"),
                 (SeatStateDto::Withdrawn, "withdrawn"),
                 (SeatStateDto::Playing, "playing"),
                 (
@@ -724,6 +745,7 @@ mod tests {
                 (
                     InvitationPreviewDto::Open {
                         inviter: "i".into(),
+                        invited_email: None,
                         game_id: "g".into(),
                         variant: "official".into(),
                         seats_filled: 1,

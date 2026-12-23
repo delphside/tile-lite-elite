@@ -6640,7 +6640,10 @@ async fn rejecting_a_named_invitation_removes_it_without_claiming_the_seat() {
         .await,
     )
     .await;
-    assert_eq!(fetched.seats[1].state, SeatStateDto::Declined);
+    assert_eq!(
+        fetched.seats[1].state,
+        SeatStateDto::Declined { address: None }
+    );
 }
 
 /// R1 (#400): a job runs with no request having arrived, proven without
@@ -8341,7 +8344,10 @@ async fn an_answer_to_an_invitation_moves_the_games_version_once() {
     )
     .await;
     assert_eq!(game.version, before + 1);
-    assert_eq!(game.seats[2].state, SeatStateDto::Declined);
+    assert_eq!(
+        game.seats[2].state,
+        SeatStateDto::Declined { address: None }
+    );
     // The row records it, and the answer is final.
     let again = send_decline(app, &bob.session_token, &created.id, 2).await;
     assert_eq!(again.status(), StatusCode::BAD_REQUEST);
@@ -8615,5 +8621,8 @@ async fn the_games_list_marks_a_spent_seat_and_not_a_pending_one() {
         },
         "the open seat is still pending"
     );
-    assert_eq!(summary.seats[2].state, SeatStateDto::Declined);
+    assert_eq!(
+        summary.seats[2].state,
+        SeatStateDto::Declined { address: None }
+    );
 }

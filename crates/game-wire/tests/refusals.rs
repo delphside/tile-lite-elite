@@ -55,7 +55,7 @@ fn a_seat_whose_rack_or_score_does_not_fit_its_state_is_refused() {
         seat(SeatStateDto::Playing, hidden.clone(), None),
         seat(SeatStateDto::Claimed, hidden.clone(), None),
         seat(SeatStateDto::Claimed, None, Some(3)),
-        seat(SeatStateDto::Declined, None, Some(3)),
+        seat(SeatStateDto::Declined { address: None }, None, Some(3)),
         seat(SeatStateDto::Withdrawn, None, Some(3)),
         seat(
             SeatStateDto::Invited {

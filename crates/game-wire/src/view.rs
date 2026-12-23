@@ -126,8 +126,11 @@ pub enum SeatState {
     /// Pending. Never the invitation's id, which a link claims with.
     Invited(Invitation),
     Claimed,
-    /// Terminal.
-    Declined,
+    /// Terminal. `address`: the typed email of a seat by email, for the
+    /// creator alone (INV-6).
+    Declined {
+        address: Option<String>,
+    },
     /// Terminal.
     Withdrawn,
     Playing {

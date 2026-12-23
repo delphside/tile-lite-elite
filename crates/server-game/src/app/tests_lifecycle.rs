@@ -1151,7 +1151,7 @@ async fn a_player_holding_two_seats_is_told_which_is_on_turn_and_answers_each_in
     ));
     assert!(matches!(
         seat(&answer.game, second).state,
-        SeatStateDto::Declined
+        SeatStateDto::Declined { address: None }
     ));
     let rows = persistence::get_invitations_for_game(&state.db, &game_id)
         .await

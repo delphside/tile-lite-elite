@@ -163,7 +163,8 @@ fn seat_of(seat: &SeatView, people: &People) -> SeatRow {
         }
         SeatState::Invited(Invitation::Open) => (Standing::Open, None),
         SeatState::Claimed => (Standing::Claimed, None),
-        SeatState::Declined | SeatState::Withdrawn => (Standing::Spent, None),
+        SeatState::Declined { address } => (Standing::Spent, address.clone()),
+        SeatState::Withdrawn => (Standing::Spent, None),
         SeatState::Playing { .. } => (Standing::Playing, None),
         SeatState::Departed { .. } => (Standing::Departed, None),
     };
@@ -205,7 +206,8 @@ fn seat_of_dto(seat: &SeatDto, people: &People) -> SeatRow {
             InvitationDto::Open => (Standing::Open, None),
         },
         SeatStateDto::Claimed => (Standing::Claimed, None),
-        SeatStateDto::Declined | SeatStateDto::Withdrawn => (Standing::Spent, None),
+        SeatStateDto::Declined { address } => (Standing::Spent, address.clone()),
+        SeatStateDto::Withdrawn => (Standing::Spent, None),
         SeatStateDto::Playing => (Standing::Playing, None),
         SeatStateDto::Departed { .. } => (Standing::Departed, None),
     };
@@ -478,8 +480,16 @@ mod tests {
                 }),
             ),
             seat(5, None, invited(Invitation::Open)),
-            seat(6, Some("bob"), SeatState::Declined),
+            seat(6, Some("bob"), SeatState::Declined { address: None }),
             seat(7, None, SeatState::Withdrawn),
+            // By its link, which names nobody.
+            seat(
+                8,
+                None,
+                SeatState::Declined {
+                    address: Some("c@example.test".to_string()),
+                },
+            ),
         ];
         game.players = [
             (ALICE, "Alice"),
@@ -517,6 +527,7 @@ mod tests {
                 ("Bob", false, false),
                 // Nor is anybody told whose a closed seat was.
                 ("Closed seat", false, false),
+                ("c@example.test", false, false),
             ]
         );
         assert_eq!(rows[5].standing, Standing::Open);

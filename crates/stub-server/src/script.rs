@@ -273,7 +273,9 @@ impl Seat {
             }),
             State::Open => SeatState::Invited(Invitation::Open),
             State::Claimed => SeatState::Claimed,
-            State::Declined => SeatState::Declined,
+            State::Declined => SeatState::Declined {
+                address: self.address.clone().filter(|_| is_creator),
+            },
             State::Withdrawn => SeatState::Withdrawn,
             State::Playing => {
                 let rack = rack(&self.rack, rules)?;

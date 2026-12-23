@@ -1327,7 +1327,7 @@ async fn an_invitation_is_accepted_or_declined_by_its_addressee_and_an_open_seat
     .await;
     assert!(matches!(
         seat(&answer.game, carol_seat).state,
-        SeatStateDto::Declined
+        SeatStateDto::Declined { address: None }
     ));
     // Any signed-in player takes an open seat, whoever else holds one.
     let answer = accepted(
@@ -1639,6 +1639,7 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
             read(preview(&state, token, &link).await).await,
             Preview::Open {
                 inviter: "Alice".to_string(),
+                invited_email: Some("carol@example.com".to_string()),
                 game_id: game_id.clone(),
                 variant: "official".to_string(),
                 seats_filled: 1,
