@@ -10,6 +10,7 @@ repository.workspace=true
 
 [dependencies]
 api = { path = "../api" }
+game-wire = { path = "../game-wire" }
 rules-shared = { path = "../rules-shared" }
 dioxus = { version = "0.7", features = ["web"] }
 dioxus-web = "0.7"

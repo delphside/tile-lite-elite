@@ -1,14 +1,16 @@
 use dioxus::prelude::*;
 mod app;
-mod client_rules;
+mod client;
 mod components;
+mod compose;
 #[cfg(not(target_arch = "wasm32"))]
 mod config;
 mod edition_label;
-mod game_adapter;
+mod link;
 mod local_storage;
+mod seats;
 mod seen_clock;
-mod tile_value;
+mod state;
 mod time_format;
 mod views;
 

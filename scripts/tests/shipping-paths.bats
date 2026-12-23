@@ -325,8 +325,8 @@ profile_edit_range() {   # <sed expression> -> the status of `board-shipping.py 
   assert_output "crates/rules-shared/src/wordlists/maturelist.txt"
 }
 
-@test "under the real profile, the test client does not reach the image" {
-  run real_paths crates/test-client/src/link.rs \
+@test "under the real profile, the test client and the stub server do not reach the image" {
+  run real_paths crates/test-client/src/link.rs crates/stub-server/src/main.rs \
     crates/server-game/src/app/games.rs
   assert_success
   assert_output "crates/server-game/src/app/games.rs"

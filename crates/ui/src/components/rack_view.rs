@@ -1,94 +1,125 @@
-use crate::app::RackTileView;
 use dioxus::prelude::*;
-use std::collections::HashSet;
+use rules_shared::Rack;
 
+use crate::client::{Client, Drag};
+use crate::compose::{RackTile, rack_tiles, tile_text, tile_value};
+use crate::state::{CompositionKey, Screen};
+
+/// The rack the player composes from, in the order they have put it in.
 #[component]
-#[allow(clippy::too_many_arguments)]
-pub fn RackView(
-    tiles: Vec<RackTileView>,
-    can_stage_moves: bool,
-    exchange_mode: bool,
-    exchange_selected: HashSet<usize>,
-    /// The active game's letter values/alphabet, for tile-face point
-    /// values — see `BoardView`'s identical props.
-    letter_values: [u8; rules_shared::MAX_ALPHABET_SIZE],
-    alphabet: rules_shared::Alphabet,
-    on_drag_start: EventHandler<usize>,
-    on_drag_end: EventHandler<()>,
-    on_drop_tile: EventHandler<usize>,
-    on_click_tile: EventHandler<usize>,
-    on_toggle_exchange_tile: EventHandler<usize>,
-) -> Element {
-    let tile_els = tiles.into_iter().map(|tile| {
-        let is_marked_for_exchange = exchange_selected.contains(&tile.id);
-        let mut class_name = if tile.is_used {
-            "rack-tile rack-tile-used".to_string()
-        } else {
-            "rack-tile".to_string()
-        };
-        if is_marked_for_exchange {
+pub fn RackView(client: Client, screen: Screen) -> Element {
+    let (Some(key), Some(rack)) = (screen.key.clone(), screen.rack()) else {
+        return rsx! {};
+    };
+    let rules = screen.view.variant.rules();
+    let composition = &screen.composition;
+    let can_stage = screen.can_stage();
+    let can_take_back = screen.can_compose();
+    let is_exchanging = composition.is_exchanging();
+    let tiles = client.rack_in_order(&key, &rack_tiles(rack, &composition.staged));
+    let chosen = composition.chosen(rack);
+
+    let faces = tiles.into_iter().map(|RackTile { id, tile, is_used }| {
+        let is_chosen = chosen.contains(&id);
+        let mut class_name = "rack-tile".to_string();
+        if is_used {
+            class_name.push_str(" rack-tile-used");
+        }
+        if is_chosen {
             class_name.push_str(" rack-tile-selected");
         }
-        let draggable = can_stage_moves && !exchange_mode && !tile.is_used;
-        // In exchange mode only unused tiles are selectable. When staging,
-        // both are clickable: an unused tile places onto the selected cell, a
-        // used (already-placed) tile's greyed slot returns it to the rack —
-        // `on_click_tile` in app.rs decides which by looking at the placements.
-        let clickable = if exchange_mode {
-            !tile.is_used
-        } else {
-            can_stage_moves
-        };
+        // Not only when the player may stage: a rack may be put in order on
+        // anybody's turn.
+        let is_draggable = !is_exchanging && !is_used;
 
         rsx! {
             div {
-                key: "{tile.id}",
+                key: "{id}",
                 class: "{class_name}",
-                draggable: "{draggable}",
+                draggable: "{is_draggable}",
                 ondragstart: move |_| {
-                    if draggable {
-                        on_drag_start.call(tile.id);
+                    if is_draggable {
+                        let mut drag = client.drag;
+                        drag.set(Some(Drag::Rack(id)));
                     }
                 },
-                ondragend: move |_| on_drag_end.call(()),
-                // Accepts drops so tiles dragged within the rack can reorder
-                // it (see on_drop_tile in app.rs) — same "always call
-                // prevent_default" reasoning as the board cells, otherwise
-                // the browser never treats this as a valid drop target at
-                // all and `ondrop` would never fire here.
-                ondragover: move |event| {
-                    event.prevent_default();
+                ondragend: move |_| {
+                    let mut drag = client.drag;
+                    drag.set(None);
                 },
+                // Asks for the drop, as a board square does.
+                ondragover: move |event| event.prevent_default(),
                 ondrop: move |event| {
                     event.prevent_default();
-                    on_drop_tile.call(tile.id);
+                    // A staged tile dropped here is left to the square it came
+                    // from, which takes it back when the drag ends.
+                    let mut drag = client.drag;
+                    let dragged = *drag.peek();
+                    if let Some(Drag::Rack(dragged)) = dragged {
+                        client.move_rack_tile(dragged, id);
+                        drag.set(None);
+                    }
                 },
                 onclick: move |_| {
-                    if !clickable {
-                        return;
-                    }
-                    if exchange_mode {
-                        on_toggle_exchange_tile.call(tile.id);
-                    } else {
-                        on_click_tile.call(tile.id);
+                    if is_exchanging {
+                        client.compose(|move_, _, rack| move_.toggle_exchange(rack, id));
+                    } else if can_stage || (is_used && can_take_back) {
+                        client.compose(|move_, board, rack| move_.click_rack_tile(board, rack, id));
                     }
                 },
-                // Mirrors `BoardView`'s `.tile-face` wrapper exactly — the
-                // point value is positioned absolutely within it, and its
-                // containing block needs to be this inner, padding-respecting
-                // box (not `.rack-tile` itself) for the offset to land in the
-                // same place relative to the rounded corner as it does on the
-                // board. See `.rack-tile .tile-face` in main.css for why a
-                // direct child wouldn't have worked.
+                // The point value is placed within this inner box, which has
+                // the padding, as it is on the board: see
+                // `.rack-tile .tile-face` in main.css.
                 div { class: "tile-face",
-                    span { class: "tile-letter", "{tile.display}" }
-                    span { class: "tile-value", "{crate::tile_value::tile_point_value(&tile.tile, &letter_values, &alphabet)}" }
+                    span { class: "tile-letter", "{tile_text(tile, &rules.alphabet)}" }
+                    span { class: "tile-value", "{tile_value(tile, &rules)}" }
                 }
             }
         }
     });
 
     rsx! {
-        div { class: "rack-strip", {tile_els} }
+        div { class: "rack-strip", {faces} }
+    }
+}
+
+/// The rack of another seat the player holds. A click makes it the one they
+/// compose from.
+#[component]
+pub fn OtherRack(client: Client, screen: Screen, seat: u8, name: String) -> Element {
+    let Some(rack): Option<Rack> = crate::state::visible_rack(&screen.view, seat).copied() else {
+        return rsx! {};
+    };
+    let key = CompositionKey {
+        game: screen.view.game_id.clone(),
+        seat,
+    };
+    let rules = screen.view.variant.rules();
+    let faces = client
+        .rack_in_order(&key, &rack_tiles(&rack, &[]))
+        .into_iter()
+        .map(|tile| {
+            rsx! {
+                span { key: "{tile.id}", class: "other-rack-tile", "{tile_text(tile.tile, &rules.alphabet)}" }
+            }
+        });
+    rsx! {
+        button {
+            class: "other-rack",
+            r#type: "button",
+            title: "Play for {name}",
+            onkeydown: move |event| leave_to_button(&event),
+            onclick: move |_| client.choose_seat(seat),
+            span { class: "other-rack-name", "{name}" }
+            span { class: "other-rack-tiles", {faces} }
+        }
+    }
+}
+
+/// Enter and space press the button that has the focus, so they go no further:
+/// the workspace's own keys would play or turn the word instead.
+pub fn leave_to_button(event: &KeyboardEvent) {
+    if event.key() == Key::Enter || event.key() == Key::Character(" ".to_string()) {
+        event.stop_propagation();
     }
 }

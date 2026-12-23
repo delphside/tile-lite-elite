@@ -127,6 +127,7 @@ jobs:
           cargo fmt
           -p api -p engine-core -p rules-shared -p game-wire
           -p server-game -p admin-cli -p tile-lite-elite-ui -p test-client
+          -p stub-server
           --check
 
       # This repository's own Python tests, on the standard library's runner
@@ -439,6 +440,16 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chromium
+
+      # The suite's own stub server, which Playwright starts for the `stub-*`
+      # specs. Built here so that compiling it is no part of a test run.
+      - name: Cache the stub server's build
+        if: env.E2E_RUN == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the stub server
+        if: env.E2E_RUN == 'true'
+        run: cargo build --locked -p stub-server
 
       - name: Run Playwright suite
         if: env.E2E_RUN == 'true'

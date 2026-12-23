@@ -119,11 +119,17 @@ fn submit_login_or_register(
 pub fn AuthPanel(
     server_url: String,
     session: Option<api::PlayerSessionDto>,
-    /// Set once the emailed join link's invitation preview has loaded — see
-    /// `RootApp`'s `invite_preview` — shown as a banner above the tabs so a
-    /// first-time visitor following that link knows what they're signing up
-    /// for before they register.
-    invite_inviter_name: Option<String>,
+    /// An invitation's page is showing, and asks for an account only if it
+    /// needs one.
+    is_behind_invitation: bool,
+    /// The invitation that signing in accepts, if there is one, shown above
+    /// the tabs so a first-time visitor knows what they are signing up for.
+    invite_notice: Option<String>,
+    /// Goes back to the invitation the visitor came from, if they did.
+    on_back_to_invitation: Option<EventHandler<()>>,
+    /// The server has not yet been able to say whether a stored session is
+    /// still good.
+    is_checking_session: bool,
     on_authenticated: EventHandler<(api::PlayerSessionDto, bool, bool)>,
     on_logout: EventHandler<()>,
     on_password_changed: EventHandler<()>,
@@ -391,8 +397,12 @@ pub fn AuthPanel(
         };
     }
 
-    // Nothing in the app works while signed out (every action needs a
-    // player), so this is a blocking modal rather than a dismissable
+    if is_behind_invitation {
+        return rsx! {};
+    }
+
+    // Nothing else in the app works while signed out (every other action needs
+    // a player), so this is a blocking modal rather than a dismissable
     // widget — no "Cancel", no collapsed state. It's the first thing you
     // see on open.
     let submit_label = if mode() == AuthMode::Login {
@@ -411,12 +421,16 @@ pub fn AuthPanel(
         div { class: "modal-backdrop",
         div { class: "auth-panel modal-card",
             h2 { class: "modal-title", "Welcome to Tile Lite Elite" }
-            if let Some(inviter_name) = &invite_inviter_name {
+            if let Some(notice) = &invite_notice {
+                p { class: "modal-copy invite-banner", "{notice}" }
+            } else {
+                p { class: "modal-copy", "Log in or register to create and play games." }
+            }
+            if is_checking_session {
                 p { class: "modal-copy invite-banner",
-                    "{inviter_name} invited you to play — log in or register below to accept."
+                    "Still checking whether you are signed in. Wait for the server, or log in below."
                 }
             }
-            p { class: "modal-copy", "Log in or register to create and play games." }
             div { class: "auth-panel-tabs",
                 button {
                     r#type: "button",
@@ -587,16 +601,25 @@ pub fn AuthPanel(
                                     // already doesn't distinguish the two
                                     // cases (see RequestPasswordResetRequest's
                                     // doc comment), so neither should this UI.
-                                    let _ = crate::app::request_password_reset(&server_url, &email_value).await;
-                                    forgot_password_message.set(Some(
-                                        "If that email is registered, a reset link is on its way.".to_string(),
-                                    ));
+                                    let asked = crate::app::request_password_reset(&server_url, &email_value).await;
+                                    forgot_password_message.set(Some(match asked {
+                                        Ok(()) => "If that email is registered, a reset link is on its way.".to_string(),
+                                        Err(error) => error,
+                                    }));
                                     is_requesting_reset.set(false);
                                 });
                             },
                             "Send reset link"
                         }
                     }
+                }
+            }
+            if let Some(go_back) = on_back_to_invitation {
+                button {
+                    r#type: "button",
+                    class: "toggle-button toggle-button-muted",
+                    onclick: move |_| go_back.call(()),
+                    "Back to the invitation"
                 }
             }
         }
