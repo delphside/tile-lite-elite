@@ -629,7 +629,7 @@ fn run_users(
                     .map_err(fmt_err)?,
             )?;
             output.confirm(
-                &format!("Password reset for {player_id}, and every session it had ended.\nNew password: {new_password}"),
+                &format!("Password reset for {player_id}; every session it had is ended.\nNew password: {new_password}"),
                 serde_json::json!({ "player_id": player_id, "new_password": new_password }),
             );
         }
