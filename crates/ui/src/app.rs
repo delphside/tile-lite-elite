@@ -24,8 +24,9 @@ const MAIN_CSS: Asset = asset!("/assets/styling/main.css");
 const FAVICON: Asset = asset!("/assets/favicon.ico");
 // Drawn by the same script as the favicon (#313).
 const BRAND_MARK: Asset = asset!("/assets/brand-mark.png");
-/// How often the background reconnect loop pings `/health` while the
-/// server is unreachable.
+/// How often the background reconnect loop pings `/health` while the server is
+/// unreachable, and the wait before a request is made again where the server
+/// gives none (`Failure::retry_ms`).
 const RECONNECT_POLL_SECS: u64 = 3;
 /// How long "retrying..." stays up after a failed probe, before the
 /// countdown to the next one starts.

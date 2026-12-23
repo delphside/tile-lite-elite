@@ -23,7 +23,7 @@ What each file holds:
 | [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
 | [`tests/bundle.spec.ts`](tests/bundle.spec.ts) | an idle tab notices a new bundle after a deploy |
 | [`tests/stub.ts`](tests/stub.ts) | what a test says to the stub server, and helpers that read the board ([*The stub server*](#the-stub-server)) |
-| [`tests/stub-play.spec.ts`](tests/stub-play.spec.ts) | the board, the rack and playback when states arrive late, together, twice or not at all |
+| [`tests/stub-play.spec.ts`](tests/stub-play.spec.ts) | the board, the rack and playback when states arrive late, together, twice or not at all; a stored session, and a change of account |
 | [`tests/stub-seats.spec.ts`](tests/stub-seats.spec.ts) | seats, invitation links, open seats, chat after the end, the brand mark and a deleted game |
 | [`tests/naming.spec.ts`](tests/naming.spec.ts) | the account-name format, with no browser or server |
 
