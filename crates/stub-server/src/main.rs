@@ -651,6 +651,15 @@ async fn preview(
         let seat = game.seats.iter().find(|seat| seat.id == link.seat)?;
         let game_id = format!("{world}.{}", link.game);
         Some(match (game.status, seat.state, &seat.player) {
+            // Whatever has become of the game (INV-8).
+            (_, State::Claimed | State::Playing | State::Departed, player)
+                if player.is_some() && *player == caller =>
+            {
+                InvitationPreviewDto::Yours {
+                    game_id,
+                    seat: link.seat,
+                }
+            }
             (Status::Aborted, ..) => InvitationPreviewDto::Aborted { inviter },
             (Status::Active | Status::Finished, ..) => InvitationPreviewDto::Started { inviter },
             (_, State::ByEmail, None) => {
@@ -662,12 +671,6 @@ async fn preview(
                     seats_filled,
                     seats_total,
                     invited_email: seat.address.clone(),
-                }
-            }
-            (_, State::Claimed, player) if player.is_some() && *player == caller => {
-                InvitationPreviewDto::Yours {
-                    game_id,
-                    seat: link.seat,
                 }
             }
             _ => InvitationPreviewDto::Spent { inviter },

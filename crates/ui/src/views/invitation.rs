@@ -237,7 +237,7 @@ pub fn InvitationPage(
         Some(Ok(Found::Unavailable(why))) => rsx! {
             p { class: "modal-copy", "{why}" }
             if account.is_none() {
-                p { class: "modal-copy", "If you accepted the invitation, log in to find the game in your list." }
+                p { class: "modal-copy", "If you accepted the invitation, log in to open the game." }
                 div { class: "modal-choices",
                     button {
                         class: "toggle-button",

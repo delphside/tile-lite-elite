@@ -189,6 +189,28 @@ for (const { status, why } of [
   });
 }
 
+test('a link opens the game for the account that accepted it, once started', async ({
+  page,
+  stub,
+}) => {
+  const [alice, bob] = accepted('bob').seats;
+  await stub.put({
+    ...accepted('bob'),
+    status: 'active',
+    seats: [
+      { ...alice, state: 'playing', rack: 'EEEE' },
+      { ...bob, state: 'playing', rack: 'CATS' },
+    ],
+  });
+  await stub.link(LINK);
+  await stub.followLink(page, 'link');
+  await expect(card(page)).toContainText("Alice's game has already started.");
+  await button(page, 'Log in').click();
+  await stub.signInHere(page, 'bob');
+  await button(page, 'Open the game').click();
+  await expect(page.locator('.rack-tile')).toHaveCount(4);
+});
+
 test('a link read while the server is away, then busy, is read again', async ({
   page,
   stub,
