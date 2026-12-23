@@ -71,7 +71,7 @@ type Log = {
   sockets: number;
 };
 
-const STUB_URL = 'http://127.0.0.1:3100';
+export const STUB_URL = 'http://127.0.0.1:3100';
 
 /// One test's part of the stub. Accounts, games and links are named without
 /// it here, and the stub puts it in front of every id it sends.

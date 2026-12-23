@@ -1,6 +1,6 @@
 import { expect, Page } from '@playwright/test';
 import { authTab, logOut } from './helpers';
-import { BUSY, Game, PLAYED, test } from './stub';
+import { BUSY, Game, PLAYED, STUB_URL, test } from './stub';
 
 /// Seats, invitations and the games list against a scripted server (#71 WP B),
 /// where the answer depends on who else has been there first. The rules are
@@ -231,6 +231,38 @@ test('a link opens its game, and not the latest, for the player who accepted it'
   expect(new URL(page.url()).search).toBe('');
   await expect(row(page, 'Carol')).toHaveCount(0);
   expect(await stub.said()).toEqual([]);
+});
+
+test('a link whose accept is taken but not answered can be accepted again', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  await stub.answer({ on: 'accept', then: accepted('bob') });
+  await page.route(
+    /\/accept$/,
+    async (route) => {
+      // Only the browser takes the server's address for the stub's.
+      const { pathname } = new URL(route.request().url());
+      const taken = await route.fetch({ url: `${STUB_URL}${pathname}` });
+      expect(taken.status()).toBe(200);
+      await route.abort();
+    },
+    { times: 1 },
+  );
+  await button(page, 'Accept as Bob').click();
+  await expect(card(page).locator('.error-banner')).toBeVisible();
+
+  // The server says the same again to whoever holds the seat.
+  await stub.answer({ on: 'accept', then: accepted('bob') });
+  await button(page, 'Accept as Bob').click();
+  await expect(card(page)).toHaveCount(0);
+  await expect(row(page, 'Bob')).toContainText('(you)');
+  const said = { player: 'bob', accept: 'link' };
+  expect((await stub.log()).messages).toEqual([said, said]);
 });
 
 for (const player of ['bob', undefined]) {
