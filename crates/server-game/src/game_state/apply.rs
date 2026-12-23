@@ -81,10 +81,16 @@ pub struct Resolved {
 /// What only the server issues, in `server-game` so no client can build one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemMessage {
-    /// A followed link or a verified address names the account an invitation
-    /// is for (71-04, *Who may accept*): the seat stays `Invited`, now with an
-    /// addressee. It accepts nothing for them (INV-5).
-    InvitationPassed { seat: SeatId, to: PlayerId },
+    /// The emailed link's holder, signed in as `by`, accepts (INV-2): the
+    /// seat goes to `by`. `display_name` is their name now, which a game holds
+    /// no accounts to look up.
+    LinkAccepted {
+        seat: SeatId,
+        by: PlayerId,
+        display_name: String,
+    },
+    /// The emailed link's holder declines, which names nobody (INV-2).
+    LinkDeclined { seat: SeatId },
     /// An administrator deleted the account: its seats are unclaimed and a
     /// game it created is left with no creator. A change the server issues,
     /// because no player does.
@@ -156,11 +162,6 @@ pub enum GameEvent {
     ReminderSent {
         seat: u8,
     },
-    /// A link or a verified address named the seat's addressee. Names the seat
-    /// and nobody else (71-04, *Who may accept*).
-    InvitationPassed {
-        seat: SeatId,
-    },
     InvitationAccepted {
         seat: SeatId,
     },
@@ -181,8 +182,8 @@ pub enum GameEvent {
 impl GameEvent {
     /// Whether the change is RET-3's activity, which the save records in
     /// `games.last_activity_at`: a seat added, withdrawn, reordered, accepted,
-    /// declined or claimed (`InvitationPassed`), or a keep on a waiting game
-    /// (`KeepRequested` is only made of one). Never a chat, a hide, a rename or
+    /// or declined, or a keep on a waiting game (`KeepRequested` is only made
+    /// of one). Never a chat, a hide, a rename or
     /// a reminder; and a move or the start belong to the games' own reading of
     /// activity, which is the latest move.
     pub fn is_activity(&self) -> bool {
@@ -193,7 +194,6 @@ impl GameEvent {
                 | Self::SeatsSwapped { .. }
                 | Self::InvitationAccepted { .. }
                 | Self::InvitationDeclined { .. }
-                | Self::InvitationPassed { .. }
                 | Self::KeepRequested
         )
     }
@@ -217,7 +217,6 @@ impl GameEvent {
             Self::SeatHidden { .. } => "seat_hidden",
             Self::ChatPosted { .. } => "chat_posted",
             Self::ReminderSent { .. } => "reminder_sent",
-            Self::InvitationPassed { .. } => "invitation_passed",
             Self::InvitationAccepted { .. } => "invitation_accepted",
             Self::InvitationDeclined { .. } => "invitation_declined",
             Self::KeepRequested => "keep_requested",
@@ -275,7 +274,6 @@ impl GameEvent {
                 player: player.0.clone(),
             },
             Self::ReminderSent { seat } => Dto::ReminderSent { seat: *seat },
-            Self::InvitationPassed { seat } => Dto::InvitationPassed { seat: seat.0 },
             Self::InvitationAccepted { seat } => Dto::InvitationAccepted { seat: seat.0 },
             Self::InvitationDeclined { seat } => Dto::InvitationDeclined { seat: seat.0 },
             Self::KeepRequested => Dto::KeepRequested,
@@ -346,7 +344,7 @@ pub enum SeatChange {
     Add,
     Withdraw,
     Reorder,
-    /// Accepting, declining or claiming an invitation.
+    /// Accepting or declining an invitation.
     Invitation,
 }
 
@@ -372,17 +370,17 @@ pub enum ApplyError {
     GameNotActiveToForceResign,
     /// An abort of a game already `Finished` or `Aborted`.
     GameOver,
-    /// A start, a keep, an accept, a decline or a claim on an aborted game: the
+    /// A start, a keep, an accept or a decline on an aborted game: the
     /// player is told why. Checked before anything else about an invitation
     /// (71-04, *Who may accept*); only an `Active` or `Finished` game answers a
     /// start or a keep with `InfoReason::GameAlreadyStarted`.
     GameAborted,
     /// An accept or decline by somebody the invitation was not sent to: the
-    /// seat's addressee is another, or an emailed link has not been claimed.
+    /// seat's addressee is another, or an emailed seat names no addressee.
     NotYourInvitation,
-    /// The invitation's seat is no longer there to be had: it has another
-    /// addressee (a link claimed after its seat found one, INV-2), or it is
-    /// held or spent.
+    /// The invitation's seat is no longer there to be had: it is held or in
+    /// play, or an emailed link's seat is no longer an emailed one still
+    /// `Invited` for whoever answers it (INV-3).
     InvitationNotAvailable,
     /// A change of the roster after the start.
     SeatChangeAfterStart(SeatChange),
@@ -629,14 +627,16 @@ impl GameSession {
                 }
             },
             GameCommand::System(message) => match message {
-                SystemMessage::InvitationPassed { seat, to } => {
-                    match self.pass_invitation(seat, &to)? {
-                        Some(event) => event,
-                        // Already its addressee's: a link followed again, or a
-                        // verification that came second.
-                        None => return Ok(Applied::nothing(self.version)),
-                    }
-                }
+                SystemMessage::LinkAccepted {
+                    seat,
+                    by,
+                    display_name,
+                } => match self.accept_by_link(seat, &by, display_name)? {
+                    Some(event) => event,
+                    // The seat is already theirs: the link followed again.
+                    None => return Ok(Applied::nothing(self.version)),
+                },
+                SystemMessage::LinkDeclined { seat } => self.decline_by_link(seat)?,
                 SystemMessage::AccountDeleted { player } => {
                     if !self.release_player(&player.0) {
                         return Ok(Applied::nothing(self.version));
@@ -1637,6 +1637,14 @@ mod tests {
         game
     }
 
+    fn accepted_by_link(seat: SeatId, who: &str) -> GameCommand {
+        GameCommand::System(SystemMessage::LinkAccepted {
+            seat,
+            by: PlayerId(who.to_string()),
+            display_name: who.to_string(),
+        })
+    }
+
     fn by(sender: &str, message: GameMessage) -> GameCommand {
         GameCommand::sent_by(PlayerId(sender.to_string()), message)
     }
@@ -1828,12 +1836,15 @@ mod tests {
                 0,
             ),
             (
-                "System InvitationPassed",
+                "System LinkAccepted",
                 waiting_with_a_third("email"),
-                GameCommand::System(SystemMessage::InvitationPassed {
-                    seat: SeatId(2),
-                    to: PlayerId("carol".into()),
-                }),
+                accepted_by_link(SeatId(2), "carol"),
+                1,
+            ),
+            (
+                "System LinkDeclined",
+                waiting_with_a_third("email"),
+                GameCommand::System(SystemMessage::LinkDeclined { seat: SeatId(2) }),
                 1,
             ),
             (
@@ -1919,7 +1930,8 @@ mod tests {
                     GameMessage::Hide { .. } => "Hide",
                 },
                 GameCommand::System(message) => match message {
-                    SystemMessage::InvitationPassed { .. } => "System InvitationPassed",
+                    SystemMessage::LinkAccepted { .. } => "System LinkAccepted",
+                    SystemMessage::LinkDeclined { .. } => "System LinkDeclined",
                     SystemMessage::AccountDeleted { .. } => "System AccountDeleted",
                     SystemMessage::TimeOut { .. } => "System TimeOut",
                     SystemMessage::AdminAbort => "System AdminAbort",
@@ -1942,8 +1954,8 @@ mod tests {
                 assert_eq!(applied.event, None, "{name}: nothing is logged");
             }
         }
-        // 15 messages a player sends, 6 the server issues, and every one a row.
-        assert_eq!(arms_seen.len(), 15 + 6, "{arms_seen:?}");
+        // 15 messages a player sends, 7 the server issues, and every one a row.
+        assert_eq!(arms_seen.len(), 15 + 7, "{arms_seen:?}");
     }
 
     /// The other half of the table: a refused message of each arm changes
@@ -2069,12 +2081,14 @@ mod tests {
                 ),
             ),
             (
-                "System InvitationPassed to an unknown seat",
+                "System LinkAccepted to an unknown seat",
                 waiting(2),
-                GameCommand::System(SystemMessage::InvitationPassed {
-                    seat: SeatId(9),
-                    to: PlayerId("carol".into()),
-                }),
+                accepted_by_link(SeatId(9), "carol"),
+            ),
+            (
+                "System LinkDeclined of an open seat",
+                waiting_with_a_third("open"),
+                GameCommand::System(SystemMessage::LinkDeclined { seat: SeatId(2) }),
             ),
             (
                 "System TimeOut that is not overdue",
@@ -2269,12 +2283,15 @@ mod tests {
                 0,
             ),
             (
-                "an invitation passed",
+                "an invitation accepted by its link",
                 waiting_with_a_third("email"),
-                GameCommand::System(SystemMessage::InvitationPassed {
-                    seat: SeatId(2),
-                    to: PlayerId("carol".into()),
-                }),
+                accepted_by_link(SeatId(2), "carol"),
+                0,
+            ),
+            (
+                "an invitation declined by its link",
+                waiting_with_a_third("email"),
+                GameCommand::System(SystemMessage::LinkDeclined { seat: SeatId(2) }),
                 0,
             ),
             (
@@ -2588,12 +2605,10 @@ mod tests {
                         },
                     ),
                 ),
+                ("System LinkAccepted", accepted_by_link(SeatId(2), "dave")),
                 (
-                    "System InvitationPassed",
-                    GameCommand::System(SystemMessage::InvitationPassed {
-                        seat: SeatId(2),
-                        to: PlayerId("dave".into()),
-                    }),
+                    "System LinkDeclined",
+                    GameCommand::System(SystemMessage::LinkDeclined { seat: SeatId(2) }),
                 ),
             ]
         };

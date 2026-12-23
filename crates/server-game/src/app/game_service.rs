@@ -355,13 +355,16 @@ fn log_lifecycle(game: &GameSession, applied: &Applied, was_over: bool) {
 
 /// Who made the change, for the log's `actor_id`: the account that sent the
 /// message, the administrator for an administrator's, the renamed player for a
-/// rename, nobody for the server's own.
+/// rename, the accepter of an emailed link, nobody for the server's own and
+/// for a link's decline.
 fn actor_of(command: &GameCommand) -> Option<String> {
     match command {
         GameCommand::Player { sender, .. } => Some(sender.0.clone()),
         GameCommand::System(SystemMessage::AdminAbort) => Some(ADMINISTRATOR.to_string()),
         // The renamed player made the change, though no message of theirs did.
         GameCommand::System(SystemMessage::UpdateUserDetails { player }) => Some(player.0.clone()),
+        // They accepted, though by the link and not by a message of theirs.
+        GameCommand::System(SystemMessage::LinkAccepted { by, .. }) => Some(by.0.clone()),
         GameCommand::System(_) => None,
     }
 }

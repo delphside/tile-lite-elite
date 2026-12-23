@@ -165,12 +165,31 @@ pub(super) async fn send_hide(
     send_message(app, Some(token), game_id, M::Hide { seat }).await
 }
 
-/// The claim route, where a link is followed.
-pub(super) async fn send_claim(app: Router, token: Option<&str>, invitation: &str) -> Answer {
+/// An emailed link's accept.
+pub(super) async fn send_accept_by_link(
+    app: Router,
+    token: Option<&str>,
+    invitation: &str,
+) -> Answer {
     send_empty_auth(
         app,
         Method::POST,
-        &format!("/invitations/{invitation}/claim"),
+        &format!("/invitations/{invitation}/accept"),
+        token,
+    )
+    .await
+}
+
+/// An emailed link's decline.
+pub(super) async fn send_decline_by_link(
+    app: Router,
+    token: Option<&str>,
+    invitation: &str,
+) -> Answer {
+    send_empty_auth(
+        app,
+        Method::POST,
+        &format!("/invitations/{invitation}/decline"),
         token,
     )
     .await

@@ -109,7 +109,7 @@ pub(crate) async fn record_answer_of_saved_change(
     game_id: &str,
     invitation_id: &str,
     status: &str,
-    answered_by: &str,
+    answered_by: Option<&str>,
 ) {
     if let Err(error) =
         persistence::record_invitation_answer(&state.db, invitation_id, status, answered_by).await
@@ -245,10 +245,11 @@ pub(crate) fn invitation_status_from_str(status: &str) -> InvitationStatus {
 /// What the page behind an invitation's link shows (71-04, *Who may accept*;
 /// INV-8): public, because the page an emailed link opens on is seen before the
 /// visitor has an account. It names the creator, and the seat's game only to
-/// its addressee and for a seat anybody may take, and **never who took a
-/// seat**: a seat the visitor cannot have is `spent`, whoever has it. A visitor
-/// who is signed in as the seat's addressee, or already holds it, sees
-/// `yours`. A `GET` passes nothing: the claim is its own `POST`.
+/// its holder or addressee and for a seat anybody may take, and **never who
+/// took a seat**: a seat the visitor cannot have is `spent`, whoever has it. A
+/// visitor signed in as the seat's holder sees `yours` whatever the game's
+/// status, and one signed in as its addressee while the game is waiting. A
+/// `GET` answers nothing: each answer is its own `POST`.
 pub(crate) async fn preview_invitation(
     Path(invitation_id): Path<String>,
     State(state): State<AppState>,
@@ -256,27 +257,34 @@ pub(crate) async fn preview_invitation(
 ) -> Result<Json<api::game::InvitationPreviewDto>, ApiProblem> {
     use api::game::InvitationPreviewDto as Preview;
 
-    let not_found = || ApiProblem::new(Reason::InvitationNotFound, "Invitation not found");
-    let record = persistence::get_invitation_by_id(&state.db, &invitation_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .ok_or_else(not_found)?;
+    let record = linked_invitation(&state, &invitation_id).await?;
     let inviter = persistence::get_player_by_id(&state.db, &record.inviting_player_id)
         .await
         .map_err(ApiProblem::from_sqlx)?
-        .ok_or_else(not_found)?
+        .ok_or_else(invitation_not_found)?
         .display_name;
     let visitor = authenticated_player_id(&state, &headers).await;
     let game = state
         .read_saved_game(&record.game_id)
         .await?
-        .ok_or_else(not_found)?;
+        .ok_or_else(invitation_not_found)?;
+
+    let seat = game.seat(record.seat_id);
+    if let Some(seat) = seat
+        && visitor.is_some()
+        && seat.holder() == visitor.as_deref()
+    {
+        return Ok(Json(Preview::Yours {
+            game_id: game.id.clone(),
+            seat: seat.id.0,
+        }));
+    }
 
     Ok(Json(match game.status {
         api::GameStatus::Aborted => Preview::Aborted { inviter },
         api::GameStatus::Active | api::GameStatus::Finished => Preview::Started { inviter },
-        api::GameStatus::Waiting => match game.seat(record.seat_id) {
-            Some(seat) if is_visitors(seat, visitor.as_deref()) => Preview::Yours {
+        api::GameStatus::Waiting => match seat {
+            Some(seat) if is_addressee(seat, visitor.as_deref()) => Preview::Yours {
                 game_id: game.id.clone(),
                 seat: seat.id.0,
             },
@@ -304,66 +312,117 @@ pub(crate) async fn preview_invitation(
     }))
 }
 
-/// Whether the seat is the visitor's: they are its addressee, or hold it.
-fn is_visitors(seat: &Seat, visitor: Option<&str>) -> bool {
-    let Some(visitor) = visitor else {
-        return false;
-    };
-    match &seat.state {
-        SeatState::Invited { addressee, .. } => addressee
-            .as_ref()
-            .is_some_and(|addressee| addressee.0 == visitor),
-        _ => seat.holder() == Some(visitor),
-    }
+/// Whether the seat is still waiting on the visitor: they are its addressee.
+fn is_addressee(seat: &Seat, visitor: Option<&str>) -> bool {
+    matches!(
+        &seat.state,
+        SeatState::Invited { addressee: Some(addressee), .. }
+            if visitor == Some(addressee.0.as_str())
+    )
 }
 
-/// Claims an invitation's link for the caller (INV-2, INV-3): the seat stays
-/// `Invited`, now with the caller as its addressee, who may then accept or
-/// decline it as a message. It accepts nothing for them (INV-5), and the log's
-/// row for it names no account: it is the server's own change, issued on the
-/// link's authority, so the log names only accounts that hold or held a seat or
-/// posted chat. Refused in `apply`'s order: an aborted game, a game that has
-/// started, a seat with another addressee or spent; the caller already being
-/// its addressee is a success that changes nothing (INV-8). Never a `GET`.
-pub(crate) async fn claim_invitation(
+/// Accepts by the emailed link, for the signed-in caller (INV-2, INV-3): they
+/// take the seat, in one change. The caller already holding it is a success
+/// that changes nothing. Refused in this order: no session, no such link, an
+/// aborted game, a game that has started, a seat the link cannot give. Never a `GET`.
+pub(crate) async fn accept_invitation_by_link(
     Path(invitation_id): Path<String>,
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<api::game::AcceptedDto>, ApiProblem> {
-    let caller = require_session(&state, &headers, "Sign in to claim an invitation").await?;
-    let not_found = || ApiProblem::new(Reason::InvitationNotFound, "Invitation not found");
-    let record = persistence::get_invitation_by_id(&state.db, &invitation_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .ok_or_else(not_found)?;
-
-    let to = PlayerId(caller);
-    // A seat the game no longer has (the start dropped it) is answered by the
-    // game's own state first, as `apply` checks it first; a game under way
-    // never reaches the seat.
-    let accepted = submit_with(&state, &record.game_id, |_| {
-        Ok(
-            Submission::new(GameCommand::System(SystemMessage::InvitationPassed {
-                seat: record.seat_id,
-                to: to.clone(),
-            }))
-            .with_snapshot(),
-        )
-    })
-    .await
-    .map_err(|error| match error {
-        SubmitError::Refused(ApplyError::UnknownSeatId(_)) => not_found(),
-        other => ApiProblem::from(other),
-    })?;
+) -> Result<Json<api::game::InvitationAcceptedDto>, ApiProblem> {
+    let caller = require_session(&state, &headers, "Sign in to accept an invitation").await?;
+    let record = linked_invitation(&state, &invitation_id).await?;
+    let by = PlayerId(caller.clone());
+    let display_name = callers_name(&state, &caller).await?;
+    let accepted = answer_by_link(
+        &state,
+        &record,
+        SystemMessage::LinkAccepted {
+            seat: record.seat_id,
+            by: by.clone(),
+            display_name,
+        },
+    )
+    .await?;
     if accepted.applied.event.is_some() {
+        record_answer_of_saved_change(
+            &state,
+            &record.game_id,
+            &invitation_id,
+            "accepted",
+            Some(&caller),
+        )
+        .await;
         tracing::info!(
             invitation_id,
             game_id = %record.game_id,
-            "invitation claimed"
+            "invitation accepted"
         );
     }
-    let told = accepted.told_to(&state, &Viewer::Account(to)).await?;
-    Ok(Json(game_wire::accepted_to_dto(&told)))
+    let told = accepted.told_to(&state, &Viewer::Account(by)).await?;
+    Ok(Json(api::game::InvitationAcceptedDto {
+        game: game_wire::accepted_to_dto(&told).game,
+        seat: record.seat_id.0,
+    }))
+}
+
+/// Declines by the emailed link, which takes no account and names nobody
+/// (INV-2): the request's headers are not read, so a token changes nothing.
+/// Refused as [`accept_invitation_by_link`] is, the session aside. Never a
+/// `GET`.
+pub(crate) async fn decline_invitation_by_link(
+    Path(invitation_id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiProblem> {
+    let record = linked_invitation(&state, &invitation_id).await?;
+    answer_by_link(
+        &state,
+        &record,
+        SystemMessage::LinkDeclined {
+            seat: record.seat_id,
+        },
+    )
+    .await?;
+    record_answer_of_saved_change(&state, &record.game_id, &invitation_id, "rejected", None).await;
+    tracing::info!(
+        invitation_id,
+        game_id = %record.game_id,
+        "invitation declined"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn invitation_not_found() -> ApiProblem {
+    ApiProblem::new(Reason::InvitationNotFound, "Invitation not found")
+}
+
+/// The row behind an emailed link.
+async fn linked_invitation(
+    state: &AppState,
+    invitation_id: &str,
+) -> Result<persistence::InvitationRecord, ApiProblem> {
+    persistence::get_invitation_by_id(&state.db, invitation_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?
+        .ok_or_else(invitation_not_found)
+}
+
+/// Applies an answer by link to the row's game. The start drops spent seats,
+/// and `apply` answers for the game's state first, so a waiting game without
+/// the link's seat is a fault in the data: the link leads nowhere, a 404.
+async fn answer_by_link(
+    state: &AppState,
+    record: &persistence::InvitationRecord,
+    answer: SystemMessage,
+) -> Result<Accepted, ApiProblem> {
+    submit_with(state, &record.game_id, |_| {
+        Ok(Submission::new(GameCommand::System(answer)).with_snapshot())
+    })
+    .await
+    .map_err(|error| match error {
+        SubmitError::Refused(ApplyError::UnknownSeatId(_)) => invitation_not_found(),
+        other => ApiProblem::from(other),
+    })
 }
 
 /// The seats anybody may take (GAME-10): `Invited` with an `Open` invitation, in

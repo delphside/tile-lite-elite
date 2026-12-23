@@ -57,8 +57,9 @@ pub enum Invitation {
 /// [`Seat`], not in each state, so one fact has one home.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeatState {
-    /// Pending: it might still be filled. `addressee` is `None` until a link
-    /// or a verified address names one.
+    /// Pending: it might still be filled. `addressee` is the account a seat
+    /// by name is for; a seat by email or open to anybody has `None`, until a
+    /// verified address names an emailed one's (#439).
     Invited {
         id: InvitationId,
         addressee: Option<PlayerId>,
@@ -232,8 +233,9 @@ impl Seat {
     /// (71-04, *Who may accept*; INV-6): a seat by name shows its player to
     /// everybody, a seat by email its addressee to that player alone and the
     /// address the creator typed to the creator alone, and an open seat shows
-    /// neither. **Never the invitation's ID**, which a link claims with: the
-    /// view type has no place for it. `None` for a seat that is not `Invited`.
+    /// neither. **Never the invitation's ID**: whoever has it may answer an
+    /// emailed invitation by its link, and the view type has no place for
+    /// it. `None` for a seat that is not `Invited`.
     pub fn invitation_seen_by(
         &self,
         viewer: Option<&PlayerId>,

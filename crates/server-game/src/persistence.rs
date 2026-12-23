@@ -1837,8 +1837,9 @@ pub struct InvitationRecord {
     pub id: String,
     pub game_id: String,
     /// `None` means an open/stranger invitation, or an email invitation not
-    /// yet accepted (see `invited_email`) — visible to any logged-in
-    /// player, first to accept claims the seat.
+    /// yet accepted, or declined by its link (see `invited_email`). An open
+    /// one is visible to any logged-in player, and the first to accept takes
+    /// the seat.
     pub invited_player_id: Option<String>,
     pub inviting_player_id: String,
     /// The seat's **id**, in the column that was the seat's number: a seat's
@@ -1853,7 +1854,7 @@ pub struct InvitationRecord {
     pub responded_at: Option<i64>,
     /// Set only for a `SeatClaim::Email` invitation — the address the join
     /// link was sent to. Distinguishes it from a plain open/stranger
-    /// invitation (both have `invited_player_id: None` until claimed), most
+    /// invitation (both have `invited_player_id: None` until accepted), most
     /// importantly in `get_open_invitations`, which excludes these: an
     /// email invite is only reachable via its mailed link, not general
     /// browsing.
@@ -1995,7 +1996,7 @@ pub async fn get_invitations_for_game(
 
 /// Pending open/stranger invitations — visible to every logged-in player,
 /// not just one specific invitee. Excludes email invitations (also
-/// `invited_player_id is null` until claimed): those are only reachable via
+/// `invited_player_id is null` until accepted): those are only reachable via
 /// their mailed link, not general browsing — see `InvitationRecord.
 /// invited_email`'s doc comment.
 pub async fn get_open_invitations(
@@ -2091,7 +2092,7 @@ pub async fn record_invitation_answer(
     pool: &Pool<Sqlite>,
     id: &str,
     status: &str,
-    answered_by: &str,
+    answered_by: Option<&str>,
 ) -> Result<(), sqlx::Error> {
     let now = now_unix_seconds();
     sqlx::query(

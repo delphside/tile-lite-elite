@@ -6238,7 +6238,7 @@ async fn invitation_preview_returns_the_inviter_and_status_without_auth() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let preview: api::game::InvitationPreviewDto = read_json(response).await;
-    // A link nobody has claimed: the seat can be had.
+    // A link nobody has answered: the seat can be had.
     match preview {
         api::game::InvitationPreviewDto::Open {
             inviter,
@@ -6249,7 +6249,7 @@ async fn invitation_preview_returns_the_inviter_and_status_without_auth() {
             assert_eq!(inviter, "Alice");
             assert_eq!((seats_filled, seats_total), (1, 2));
         }
-        other => panic!("an unclaimed link is open, not {other:?}"),
+        other => panic!("an unanswered link is open, not {other:?}"),
     }
 }
 
@@ -6264,7 +6264,7 @@ async fn invitation_preview_404s_for_an_unknown_id() {
 }
 
 #[tokio::test]
-async fn accepting_an_email_invitation_claims_the_seat_like_an_open_one() {
+async fn accepting_an_email_invitation_by_its_link_claims_the_seat() {
     let database_url = test_database_url();
     let state = create_test_state(&database_url).await;
     let db = state.db.clone();
@@ -6311,11 +6311,9 @@ async fn accepting_an_email_invitation_claims_the_seat_like_an_open_one() {
         .expect("invitations should load");
     let invitation_id = invitations.first().expect("one invitation").id.clone();
 
-    // The link is followed with the claim, which names Carol the seat's
-    // addressee; she then accepts the seat.
-    let claimed = send_claim(app.clone(), Some(&carol.session_token), &invitation_id).await;
-    assert_eq!(claimed.status(), StatusCode::OK);
-    let response = send_accept(app.clone(), &carol.session_token, &created.id, 1).await;
+    // Carol, who followed the link, accepts by it.
+    let response =
+        send_accept_by_link(app.clone(), Some(&carol.session_token), &invitation_id).await;
     assert_eq!(response.status(), StatusCode::OK);
     let joined = read_game_old(app, &carol.session_token, &created.id).await;
     assert_eq!(seat_name(&joined, 1), "Carol");

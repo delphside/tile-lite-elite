@@ -103,8 +103,9 @@ pub mod settings;
 // loopback-only, one client, ships in the same container. #609.
 // 3.0 — the game's wire becomes the one in `api::game` (#71, #268). A breaking
 // change, hence the major bump. It brings:
-//   - `POST /games/{game_id}/messages`, the one route that changes a game, and
-//     the invitation's `POST /invitations/{invitation_id}/claim`;
+//   - `POST /games/{game_id}/messages`, the one route a client changes a game
+//     with by message, and an emailed invitation's
+//     `POST /invitations/{invitation_id}/accept` and `/decline`;
 //   - `GET /open-seats`, the seats anybody may take;
 //   - `GET /invitations/{invitation_id}/preview` answering a tagged
 //     `InvitationPreviewDto` (open, yours, spent, aborted, started);
@@ -241,16 +242,13 @@ pub enum SeatClaim {
     Creator,
     /// Pending until the named player accepts the invitation.
     Named { display_name: String },
-    /// Pending until any logged-in player accepts — first to accept claims
+    /// Pending until any logged-in player accepts — the first to accept takes
     /// the seat.
     Open,
-    /// Pending until whoever holds the emailed join link registers or logs
-    /// in and confirms — no account is required to exist yet. Accepting
-    /// works exactly like `Open` (first to confirm claims the seat; there's
-    /// no cryptographic proof the confirmer is really the emailed person),
-    /// it's just reached via a mailed link instead of general browsing —
-    /// see `SeatInvitationStatus` and `get_open_invitations`'s doc comment
-    /// for why this doesn't show up as a generic open seat to everyone.
+    /// Pending until whoever holds the emailed link accepts it, signed in, or
+    /// declines it, which takes no account. No account need exist for the
+    /// address, and nothing proves the holder is the person emailed. The seat
+    /// is reached by that link alone, never listed as an open one.
     Email { email: String },
 }
 

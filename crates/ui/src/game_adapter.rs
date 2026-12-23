@@ -510,26 +510,6 @@ pub fn viewers_seat(
         .map(|participant| participant.seat_id)
 }
 
-/// The seat to accept once an invitation's link is claimed: the one that names
-/// the visitor, else the first anybody may take.
-pub fn seat_to_accept(game: &wire::GameStateDto, visitor: &str) -> Option<u32> {
-    use wire::{InvitationDto, SeatStateDto};
-    let invited = || {
-        game.seats.iter().filter_map(|seat| match &seat.state {
-            SeatStateDto::Invited { invitation } => Some((seat.id, invitation)),
-            _ => None,
-        })
-    };
-    invited()
-        .find(|(_, invitation)| match invitation {
-            InvitationDto::ByName { addressee_id } => addressee_id == visitor,
-            InvitationDto::Email { addressee_id, .. } => addressee_id.as_deref() == Some(visitor),
-            InvitationDto::Open => false,
-        })
-        .or_else(|| invited().find(|(_, invitation)| matches!(invitation, InvitationDto::Open)))
-        .map(|(id, _)| id)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,44 +764,5 @@ mod tests {
         let seats = frame_from_text(r#"{"kind":"seats","seats":[]}"#).unwrap();
         assert_eq!(seats, Frame::Other);
         assert!(frame_from_text("not json").is_err());
-    }
-
-    #[test]
-    fn the_seat_to_accept_after_a_claim_is_the_one_that_names_the_visitor() {
-        let open = SeatStateDto::Invited {
-            invitation: InvitationDto::Open,
-        };
-        let yours = SeatStateDto::Invited {
-            invitation: InvitationDto::Email {
-                addressee_id: Some("bob".to_string()),
-                address: None,
-            },
-        };
-        let mut game = wire::GameStateDto {
-            id: "g".to_string(),
-            version: 1,
-            turn: 0,
-            status: GameStatus::Waiting,
-            creator_player_id: "alice".to_string(),
-            variant: "official".to_string(),
-            language: "sowpods".to_string(),
-            board_layout: "official".to_string(),
-            current_seat: 0,
-            winner_seat: None,
-            final_bonus_seat: None,
-            final_bonus_points: None,
-            bag_count: 0,
-            move_time_limit_seconds: 0,
-            turn_started_at: 0,
-            seats: vec![seat(1, 1, None, open), seat(2, 2, None, yours)],
-            board: Vec::new(),
-            moves: Vec::new(),
-            messages: Vec::new(),
-            players: players(),
-        };
-        assert_eq!(seat_to_accept(&game, "bob"), Some(2));
-        assert_eq!(seat_to_accept(&game, "carol"), Some(1), "an open seat");
-        game.seats.clear();
-        assert_eq!(seat_to_accept(&game, "bob"), None);
     }
 }

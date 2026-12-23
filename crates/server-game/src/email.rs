@@ -157,7 +157,8 @@ pub async fn send_invitation(
 
 /// Unlike `send_invitation`, `to` has no known `Player` account behind it
 /// yet — this is what `SeatClaim::Email` sends instead (see its doc
-/// comment), a plain join link rather than "log in to accept".
+/// comment): the link that accepts or declines, rather than "log in to
+/// accept".
 pub async fn send_join_invitation(
     config: &EmailConfig,
     to: &str,

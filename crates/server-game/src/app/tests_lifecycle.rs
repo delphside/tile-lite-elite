@@ -16,7 +16,8 @@ use super::tests_game_service::{
     ALICE, BOB, from, log, started_game, subscribed, version_of, waiting_game,
 };
 use super::tests_messages::{
-    alices_open_game, claim, create, human, invitation_of, log_rows, rack_of, seat, seat_id, send,
+    accept_link, alices_open_game, create, decline_link, game_with_a_link, human, invitation_of,
+    log_rows, rack_of, seat, seat_id, send,
 };
 use super::tests_send::*;
 use super::*;
@@ -573,8 +574,8 @@ async fn a_seat_naming_an_account_that_does_not_exist_is_refused_and_leaves_noth
 /// Box 45, GAME-9, one invitation for each seat: for an `Invited` seat of each
 /// kind (by name, by email, open) no message changes its `Invitation` or its
 /// invitation ID or gives it a second invitation: it keeps one
-/// `game_invitations` row and one email is sent for it; a link claim sets only
-/// its addressee; `POST /games/{game_id}/invite` answers 404; and a new seat
+/// `game_invitations` row and one email is sent for it; an accept by link
+/// answers that row and no other; `POST /games/{game_id}/invite` answers 404; and a new seat
 /// for the same player or address, after a decline or alongside a seat still
 /// `Invited`, is added with a new invitation ID and a second invitation sent,
 /// while the first seat keeps its own.
@@ -669,9 +670,6 @@ async fn a_seat_keeps_its_one_invitation_and_a_new_seat_for_the_same_player_has_
         answer.game.seats.last().map(|seat| seat.id).unwrap()
     };
     accepted(send_withdraw(build_router(state.clone()), a, &game_id, extra).await).await;
-    // A link followed signs the link's seat to its claimant and nothing else.
-    let link = invitation_of(&state, &game_id, by_email).await;
-    accepted(claim(&state, Some(&dave.session_token), &link).await).await;
     // And a seat of the same player's, answered, is not the other's.
     for (seat, rows) in &first {
         assert_eq!(
@@ -689,17 +687,22 @@ async fn a_seat_keeps_its_one_invitation_and_a_new_seat_for_the_same_player_has_
     }
     assert_eq!(mails_to(&log, "bob@example.com"), 1, "no second email");
     assert_eq!(mails_to(&log, "carol@example.com"), 1, "no second email");
-    let game = state.read_game(&game_id).await.unwrap();
-    assert!(
-        matches!(
-            game.seats().iter().find(|held| held.id.0 == by_email).unwrap().state,
-            SeatState::Invited {
-                addressee: Some(ref who),
-                ..
-            } if who.0 == dave.player_id
-        ),
-        "the claim names its addressee"
+    // An answer by link fills its own seat, on the row it was sent under.
+    let link = invitation_of(&state, &game_id, by_email).await;
+    let answer = accept_link(&state, Some(&dave.session_token), &link).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        rows_of(by_email).await,
+        vec![(link.clone(), "accepted".to_string())]
     );
+    for (seat, rows) in &first {
+        if *seat != by_email {
+            assert_eq!(&rows_of(*seat).await, rows, "seat {seat}: untouched");
+        }
+    }
+    let game = state.read_game(&game_id).await.unwrap();
+    let filled = game.seats().iter().find(|held| held.id.0 == by_email);
+    assert_eq!(filled.unwrap().invitation, first_invitations[1].0);
     drop(game);
 
     // The old route is gone.
@@ -790,7 +793,7 @@ async fn a_seat_keeps_its_one_invitation_and_a_new_seat_for_the_same_player_has_
     assert_ne!(rows_of(again_email).await[0].0, first[1].1[0].0);
     assert_eq!(
         rows_of(by_email).await,
-        first[1].1,
+        vec![(link.clone(), "accepted".to_string())],
         "the first keeps its own"
     );
     assert_eq!(mails_to(&log, "carol@example.com"), 2);
@@ -966,9 +969,10 @@ async fn a_creator_holding_no_seat_runs_the_game_and_is_shown_to_the_players() {
     }
 }
 
-/// Box 49, GAME-10 and INV-3: two players claiming one open seat, or one link,
-/// at once, exactly one is seated and the other is told it is no longer
-/// available with nothing changed; a player already seated may take an open
+/// Box 49, GAME-10 and INV-3: two players taking one open seat, or accepting by
+/// one link, at once, exactly one is seated and the other is told it is no
+/// longer available with nothing changed; a link accepted and declined at once
+/// is answered once; a player already seated may take an open
 /// seat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_players_taking_one_seat_or_one_link_at_once_exactly_one_gets_it() {
@@ -1030,42 +1034,20 @@ async fn two_players_taking_one_seat_or_one_link_at_once_exactly_one_gets_it() {
     assert_eq!(log_rows(&state, &game_id).await.len(), rows + 1);
     drop(winner.1);
 
-    // One link, claimed by Bob and Cat at the same moment.
-    let (linked, seat_of_link, link) = {
-        let game_id = create(
-            &state,
-            &alice.session_token,
-            vec![
-                human("Alice", SeatClaim::Creator),
-                human(
-                    "dee@example.com",
-                    SeatClaim::Email {
-                        email: "dee@example.com".to_string(),
-                    },
-                ),
-            ],
-        )
-        .await;
-        let seat = seat_id(&state, &game_id, 1).await;
-        let link = invitation_of(&state, &game_id, seat).await;
-        (game_id, seat, link)
-    };
+    // One link, accepted by Bob and Cat at the same moment.
+    let (linked, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
     let before = version_of(&state, &linked).await;
-    let (one, two) = tokio::join!(
-        tokio::spawn({
-            let (state, token, link) = (state.clone(), bob.session_token.clone(), link.clone());
-            async move { claim(&state, Some(&token), &link).await }
-        }),
-        tokio::spawn({
-            let (state, token, link) = (state.clone(), cat.session_token.clone(), link.clone());
-            async move { claim(&state, Some(&token), &link).await }
-        })
-    );
+    let rows = log_rows(&state, &linked).await.len();
+    let accepting = |token: &str| {
+        let (state, token, link) = (state.clone(), token.to_string(), link.clone());
+        tokio::spawn(async move { accept_link(&state, Some(&token), &link).await })
+    };
+    let (one, two) = tokio::join!(accepting(&bob.session_token), accepting(&cat.session_token));
     let (one, two) = (one.unwrap(), two.unwrap());
     let (winner, loser) = match (one.status().as_u16(), two.status().as_u16()) {
         (200, 400) => (&bob, two),
         (400, 200) => (&cat, one),
-        other => panic!("one claims it, the other is refused: {other:?}"),
+        other => panic!("one takes it, the other is refused: {other:?}"),
     };
     let told: api::ApiError = read_json(loser).await;
     assert_eq!(told.reason, Some(Reason::InvitationNotAvailable));
@@ -1075,12 +1057,50 @@ async fn two_players_taking_one_seat_or_one_link_at_once_exactly_one_gets_it() {
         .iter()
         .find(|held| held.id.0 == seat_of_link)
         .unwrap();
-    assert!(
-        matches!(&held.state, SeatState::Invited { addressee: Some(who), .. } if who.0 == winner.player_id),
-        "the seat is the winner's alone"
-    );
+    assert_eq!(held.holder(), Some(winner.player_id.as_str()));
     assert_eq!(game.version(), before + 1);
     drop(game);
+    assert_eq!(log_rows(&state, &linked).await.len(), rows + 1);
+
+    // One link, accepted and declined at the same moment, over several games so
+    // that neither always arrives first.
+    for _ in 0..6 {
+        let (linked, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
+        let before = version_of(&state, &linked).await;
+        let rows = log_rows(&state, &linked).await.len();
+        let (one, two) = tokio::join!(
+            tokio::spawn({
+                let (state, token, link) = (state.clone(), bob.session_token.clone(), link.clone());
+                async move { accept_link(&state, Some(&token), &link).await }
+            }),
+            tokio::spawn({
+                let (state, link) = (state.clone(), link.clone());
+                async move { decline_link(&state, None, &link).await }
+            })
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        let (holder, loser, status) = match (one.status().as_u16(), two.status().as_u16()) {
+            (200, 400) => (Some(bob.player_id.as_str()), two, "accepted"),
+            (400, 204) => (None, one, "rejected"),
+            other => panic!("one answer wins, the other is refused: {other:?}"),
+        };
+        let told: api::ApiError = read_json(loser).await;
+        assert_eq!(told.reason, Some(Reason::InvitationNotAvailable));
+        let game = state.read_game(&linked).await.unwrap();
+        let held = game
+            .seats()
+            .iter()
+            .find(|held| held.id.0 == seat_of_link)
+            .unwrap();
+        assert_eq!(held.holder(), holder);
+        assert_eq!(game.version(), before + 1);
+        drop(game);
+        assert_eq!(log_rows(&state, &linked).await.len(), rows + 1);
+        let records = persistence::get_invitations_for_game(&state.db, &linked)
+            .await
+            .unwrap();
+        assert_eq!(records[0].status, status);
+    }
 
     // A player already seated in the game may take an open seat of it.
     let again = alices_open_game(&state, &alice.session_token).await;
@@ -2093,8 +2113,8 @@ async fn one_game_of_every_kind_of_seat_goes_through_resignation_timeout_abort_a
     // Everyone answers, and the game starts with five seats.
     accepted(send_accept(app(), &bob.session_token, &id, 2).await).await;
     let link = invitation_of(&state, &id, 3).await;
-    accepted(claim(&state, Some(&dave.session_token), &link).await).await;
-    accepted(send_accept(app(), &dave.session_token, &id, 3).await).await;
+    let by_link = accept_link(&state, Some(&dave.session_token), &link).await;
+    assert_eq!(by_link.status(), StatusCode::OK);
     accepted(send_accept(app(), &cat.session_token, &id, 4).await).await;
     accepted(send_start(app(), a, &id).await).await;
     assert_eq!(state.read_game(&id).await.unwrap().seats().len(), 5);

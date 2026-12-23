@@ -1095,11 +1095,10 @@ pub fn RootApp() -> Element {
                                             let server_url = server_url_for_invite_accept.clone();
                                             let token = session().map(|current| current.session_token.clone());
                                             let Some(invitation_id) = pending_invite_id() else { return; };
-                                            let visitor = session().map(|current| current.player_id.clone()).unwrap_or_default();
                                             spawn(async move {
                                                 is_loading.set(true);
                                                 error_message.set(None);
-                                                match accept_invitation_link(&server_url, &invitation_id, &visitor, token.as_deref()).await {
+                                                match accept_invitation_link(&server_url, &invitation_id, token.as_deref()).await {
                                                     Ok(joined) => {
                                                         info_message.set(None);
                                                         websocket_game_id.set(None);
@@ -2970,30 +2969,19 @@ async fn reject_invitation(
     .await
 }
 
-/// Follows an emailed invitation link: claims it, which names the visitor the
-/// seat's addressee, then takes the seat. The claim accepts nothing for them
-/// (INV-5), so the two are two calls.
+/// Accepts by an emailed invitation link, which seats the signed-in visitor.
 async fn accept_invitation_link(
     server_url: &str,
     invitation_id: &str,
-    visitor_player_id: &str,
     token: Option<&str>,
 ) -> Result<GameStateDto, String> {
-    let claimed: api::game::AcceptedDto = post_json(
-        &format!("{server_url}/invitations/{invitation_id}/claim"),
+    let accepted: api::game::InvitationAcceptedDto = post_json(
+        &format!("{server_url}/invitations/{invitation_id}/accept"),
         token,
         &(),
     )
     .await?;
-    let seat = game_adapter::seat_to_accept(&claimed.game, visitor_player_id)
-        .ok_or_else(|| "This invitation is no longer available.".to_string())?;
-    send_game_message(
-        server_url,
-        &claimed.game.id,
-        GameMessageDto::InvitationAccepted { seat },
-        token,
-    )
-    .await
+    Ok(game_adapter::game_from_dto(&accepted.game))
 }
 
 /// Hides a finished game from the caller's own games list — see
