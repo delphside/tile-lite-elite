@@ -22,7 +22,7 @@ use game_wire::{
 };
 use rules_shared::{Alphabet, BoardState, Rack, TieredDictionary, VariantRules};
 
-use crate::app::{Failure, get, mark_offline, post, post_no_content, sleep_ms};
+use crate::app::{Failure, get, mark_offline, post, post_for_text, sleep_ms};
 use crate::components::games_panel::CustomGameSubmission;
 use crate::compose::{RackTile, in_order, move_in_order, rack_tiles, shuffle};
 use crate::link::{StreamEnd, WebLink, refusal_sentence, unreadable};
@@ -694,16 +694,24 @@ impl Client {
     }
 
     /// Accepts the invitation behind a link for the account signed in, and opens
-    /// its game. `on_accepted` runs once the seat is theirs.
-    pub fn accept_link(self, invitation: String, on_accepted: impl FnOnce() + 'static) {
+    /// its game. `on_accepted` runs once the seat is theirs, and `on_refused`,
+    /// with what the server said, where it refuses them.
+    pub fn accept_link(
+        self,
+        invitation: String,
+        on_accepted: impl FnOnce() + 'static,
+        on_refused: impl FnOnce(String) + 'static,
+    ) {
         self.run(async move {
-            let accepted: InvitationAcceptedDto = post(
+            let answer: Result<InvitationAcceptedDto, Failure> = post(
                 &self.url(&format!("/invitations/{invitation}/accept")),
                 self.token_now().as_deref(),
                 &(),
             )
-            .await
-            .map_err(|failure: Failure| failure.sentence())?;
+            .await;
+            let Some(accepted) = unless_refused(answer, on_refused)? else {
+                return Ok(());
+            };
             on_accepted();
             let view = game_from_dto(&accepted.game).map_err(|error| unreadable(&error).sentence());
             if let Ok(view) = &view {
@@ -716,13 +724,36 @@ impl Client {
 
     /// Declines the invitation behind a link, which takes no account: whoever
     /// is signed in here is not said to have declined it.
-    pub fn decline_link(self, invitation: String, on_declined: impl FnOnce() + 'static) {
+    pub fn decline_link(
+        self,
+        invitation: String,
+        on_declined: impl FnOnce() + 'static,
+        on_refused: impl FnOnce(String) + 'static,
+    ) {
         self.run(async move {
             let url = self.url(&format!("/invitations/{invitation}/decline"));
-            post_no_content(&url, None, &()).await?;
-            on_declined();
+            let answer = post_for_text(&url, None, &()).await;
+            if unless_refused(answer, on_refused)?.is_some() {
+                on_declined();
+            }
             Ok(())
         });
+    }
+}
+
+/// Gives a refusal to `on_refused`, and any other failure back as its sentence:
+/// where the server was away or busy, the same request may be taken next time.
+fn unless_refused<T>(
+    answer: Result<T, Failure>,
+    on_refused: impl FnOnce(String),
+) -> Result<Option<T>, String> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(Failure::Refused { sentence } | Failure::NotTheirs { sentence }) => {
+            on_refused(sentence);
+            Ok(None)
+        }
+        Err(failure) => Err(failure.sentence()),
     }
 }
 

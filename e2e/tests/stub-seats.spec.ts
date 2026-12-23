@@ -621,23 +621,75 @@ test('a link waits to know who is signed in before it offers an answer', async (
   await expect(button(page, 'Accept as Bob')).toBeVisible();
 });
 
-test('a link somebody else answers first is refused in words', async ({ page, stub }) => {
+test('an answer refused shows what was said, and then what the link has become', async ({
+  page,
+  stub,
+}) => {
   await stub.put(emailed());
   await stub.link(LINK);
   await stub.signIn(page, 'bob');
   await stub.followLink(page, 'link');
   await stub.answer({
     on: 'accept',
+    refuse: { status: 429, reason: 'TOO_MANY_REQUESTS', detail: 'Too many requests.' },
+  });
+  await button(page, 'Accept as Bob').click();
+  await expect(card(page).locator('.error-banner')).toContainText('Too many requests.');
+
+  const gone = {
+    status: 400,
+    reason: 'INVITATION_NOT_AVAILABLE',
+    detail: 'This invitation is no longer available.',
+  };
+  await stub.put(accepted('dan'));
+  for (const answer of ['accept', 'decline']) await stub.answer({ on: answer, refuse: gone });
+  await button(page, 'Accept as Bob').click();
+  const used = 'This invitation from Alice is no longer available';
+  await expect(card(page)).toContainText(used);
+  await expect(card(page).getByRole('button', { name: /Accept|Decline/ })).toHaveCount(0);
+  await button(page, 'Close').click();
+  await expect(page.locator('.error-banner')).toHaveCount(0);
+
+  await stub.put({ ...emailed(), version: 3 });
+  await stub.followLink(page, 'link');
+  await expect(button(page, 'Decline')).toBeVisible();
+  await stub.put({ ...accepted('dan'), version: 4 });
+  await button(page, 'Decline').click();
+  await expect(card(page)).toContainText(used);
+  const answers = ['accept link', 'accept link', 'decline link'];
+  expect(await stub.said()).toEqual(answers);
+});
+
+test('an accept refused because it was taken before the start opens the game', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  await expect(button(page, 'Accept as Bob')).toBeVisible();
+  const [alice, bob] = accepted('bob').seats;
+  await stub.put({
+    ...accepted('bob'),
+    status: 'active',
+    seats: [
+      { ...alice, state: 'playing', rack: 'EEEE' },
+      { ...bob, state: 'playing', rack: 'CATS' },
+    ],
+  });
+  await stub.answer({
+    on: 'accept',
     refuse: {
       status: 400,
-      reason: 'INVITATION_NOT_AVAILABLE',
-      detail: 'This invitation is no longer available.',
+      reason: 'GAME_NOT_WAITING',
+      detail: 'An invitation can only be answered before the game starts.',
     },
   });
   await button(page, 'Accept as Bob').click();
-  await expect(card(page).locator('.error-banner')).toHaveText(
-    'This invitation is no longer available.',
-  );
+  await expect(page.locator('.rack-tile')).toHaveCount(4);
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.locator('.error-banner')).toHaveCount(0);
   expect(await stub.said()).toEqual(['accept link']);
 });
 

@@ -96,6 +96,9 @@ pub struct Invitation {
     client: Client,
     id: Signal<Option<String>>,
     found: Signal<Option<Result<Found, String>>>,
+    /// What the server said to the last answer, where it refused it.
+    refused: Signal<Option<String>>,
+    reading: CopyValue<Option<Task>>,
     signing_in: Signal<Option<SigningIn>>,
 }
 
@@ -105,51 +108,64 @@ pub struct Invitation {
 /// server is away or busy it is asked again.
 pub fn use_invitation(client: Client, is_session_known: Signal<bool>) -> Invitation {
     let id = use_held(invite_id_from_url);
-    let mut found = use_held(|| None);
-    let signing_in = use_held(|| None);
-    let invitation = Invitation {
+    let mut invitation = Invitation {
         client,
         id,
-        found,
-        signing_in,
+        found: use_held(|| None),
+        refused: use_held(|| None),
+        reading: use_hook(|| CopyValue::new(None)),
+        signing_in: use_held(|| None),
     };
     let token = use_memo(move || client.token());
     // Setting a signal to what it holds already wakes its readers; a memo does
     // not pass that on.
     let is_session_known = use_memo(move || *is_session_known.read());
-    let mut reading = use_hook(|| CopyValue::new(None::<Task>));
     use_effect(move || {
-        let (link, is_known, _) = (id(), is_session_known(), token());
-        if let Some(previous) = reading.write().take() {
-            previous.cancel();
+        let (_, is_known, _) = (id(), is_session_known(), token());
+        invitation.found.set(None);
+        invitation.refused.set(None);
+        invitation.stop_reading();
+        if is_known {
+            invitation.read();
         }
-        let Some(link) = link.filter(|_| is_known) else {
-            return;
-        };
-        found.set(None);
-        let task = spawn(async move {
-            loop {
-                let answer = client.preview(&link).await;
-                let retry_ms = answer.as_ref().err().and_then(Failure::retry_ms);
-                let answer = match answer.map(Destination::from) {
-                    Ok(Destination::Game(game)) => {
-                        client.select(game);
-                        return invitation.put_away();
-                    }
-                    Ok(Destination::Page(shown)) => Ok(shown),
-                    Err(failure) => Err(failure.sentence()),
-                };
-                found.set(Some(answer));
-                let Some(retry_ms) = retry_ms else { return };
-                sleep_ms(retry_ms).await;
-            }
-        });
-        reading.set(Some(task));
     });
     invitation
 }
 
 impl Invitation {
+    /// Reads what the link is for this visitor, in place of any reading still
+    /// under way.
+    fn read(mut self) {
+        self.stop_reading();
+        let Some(link) = self.id.peek().clone() else {
+            return;
+        };
+        let task = spawn(async move {
+            loop {
+                let answer = self.client.preview(&link).await;
+                let retry_ms = answer.as_ref().err().and_then(Failure::retry_ms);
+                let answer = match answer.map(Destination::from) {
+                    Ok(Destination::Game(game)) => {
+                        self.client.select(game);
+                        return self.put_away();
+                    }
+                    Ok(Destination::Page(shown)) => Ok(shown),
+                    Err(failure) => Err(failure.sentence()),
+                };
+                self.found.set(Some(answer));
+                let Some(retry_ms) = retry_ms else { return };
+                sleep_ms(retry_ms).await;
+            }
+        });
+        self.reading.set(Some(task));
+    }
+
+    fn stop_reading(mut self) {
+        if let Some(reading) = self.reading.write().take() {
+            reading.cancel();
+        }
+    }
+
     /// Whether the invitation is what a visitor who is not signed in should
     /// see, and not the sign-in form.
     pub fn comes_before_signing_in(&self) -> bool {
@@ -196,18 +212,31 @@ impl Invitation {
         }
     }
 
-    fn accept(self) {
+    fn accept(mut self) {
+        self.refused.set(None);
         if let Some(id) = self.id.peek().clone() {
-            self.client.accept_link(id, move || self.put_away());
+            self.client
+                .accept_link(id, move || self.put_away(), move |why| self.on_refused(why));
         }
     }
 
-    fn decline(self) {
-        let mut found = self.found;
+    fn decline(mut self) {
+        self.refused.set(None);
         if let Some(id) = self.id.peek().clone() {
-            self.client
-                .decline_link(id, move || found.set(Some(Ok(Found::Declined))));
+            self.client.decline_link(
+                id,
+                move || self.found.set(Some(Ok(Found::Declined))),
+                move |why| self.on_refused(why),
+            );
         }
+    }
+
+    /// A refusal means that the link is no longer what the page shows. Its
+    /// visitor may even hold the seat already: an accept whose answer was lost
+    /// is refused when it is sent again after the start.
+    fn on_refused(mut self, why: String) {
+        self.refused.set(Some(why));
+        self.read();
     }
 
     fn put_away(mut self) {
@@ -273,7 +302,7 @@ pub fn InvitationPage(
             p { class: "modal-copy",
                 "{edition_label(&offer.variant)}, {offer.seats_filled} of {offer.seats_total} seats taken."
             }
-            if let Some(error) = (client.error_message)() {
+            if let Some(error) = (invitation.refused)().or((client.error_message)()) {
                 p { class: "error-banner", "{error}" }
             }
             div { class: "modal-choices",

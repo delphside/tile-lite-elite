@@ -2003,7 +2003,11 @@ where
     parsed(&post_for_text(url, token, payload).await?)
 }
 
-async fn post_for_text<T>(url: &str, token: Option<&str>, payload: &T) -> Result<String, Failure>
+pub(crate) async fn post_for_text<T>(
+    url: &str,
+    token: Option<&str>,
+    payload: &T,
+) -> Result<String, Failure>
 where
     T: serde::Serialize + ?Sized,
 {
