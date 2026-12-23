@@ -18,7 +18,7 @@ flowchart TB
     %% 'Repository Change' means — the artefacts are compiled into nothing.
     %% .
     %% 1.9 is drawn as two arrows because it is two steps and the order
-    %% matters: step 1 rebases and re-stamps, so the SHA changes while it
+    %% matters: step 1 merges main in and folds, so the SHA changes while it
     %% still can, then step 3 merges --ff-only, which must not change it.
     DEV["Dev<br/>working tree"]
     LG["local git<br/>commit history"]
@@ -37,7 +37,7 @@ flowchart TB
     ACT -.->|"`1.2.3 · **$ ci-status.sh --wait**`"| LG
     BR -->|"`**$ gh pr create --reviewer**`"| PR
     PR -.->|"the owner ticks and approves"| BR
-    BR -->|"`1.9 · step 1: **$ git rebase** origin/main and re-stamp
+    BR -->|"`1.9 · step 1: **$ git merge** origin/main, then fold
 **$ git push --force-with-lease --force-if-includes**`"| BR
     BR -->|"`1.9 · step 3: **$ git merge --ff-only**`"| MAIN
     MAIN --> LIVE
