@@ -159,8 +159,9 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
     });
 
     // The one message slot, of one size whatever is in it, so that it never
-    // moves the tiles below. The arrangement on the board comes first, then
-    // what went wrong, then whose turn it is.
+    // moves the tiles below. What went wrong comes first: it is about the
+    // arrangement on the board, and goes as soon as that is changed. Then the
+    // arrangement, then whose turn it is.
     let preview = client
         .dictionaries
         .read()
@@ -168,7 +169,13 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
         .and_then(|dictionary| {
             composition.preview(&screen.drawn.board, screen.rack()?, &rules, dictionary)
         });
-    let message = if let Some(preview) = preview {
+    let message = if let Some(error) = (client.error_message)() {
+        rsx! {
+            div { class: "preview-banner preview-banner-error",
+                p { class: "composer-copy", "{error}" }
+            }
+        }
+    } else if let Some(preview) = preview {
         rsx! {
             div { class: if preview.is_legal { "preview-banner" } else { "preview-banner preview-banner-error" },
                 div { class: "preview-banner-top",
@@ -180,12 +187,6 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
                 if preview.is_legal && !preview.detail.is_empty() {
                     p { class: "composer-copy", "{preview.detail}" }
                 }
-            }
-        }
-    } else if let Some(error) = (client.error_message)() {
-        rsx! {
-            div { class: "preview-banner preview-banner-error",
-                p { class: "composer-copy", "{error}" }
             }
         }
     } else if is_active {

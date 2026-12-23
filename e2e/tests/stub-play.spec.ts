@@ -1,0 +1,360 @@
+import { expect } from '@playwright/test';
+import { drawn, Game, JUST_PLAYED, Move, PLAYED, rack, record, square, stage, STAGED, test } from './stub';
+
+/// The board, the rack and playback against a scripted server (#71 WP B): what
+/// the client draws when states arrive late, together, twice or not at all,
+/// which a real server cannot be made to do on cue. The rules are 71-07's.
+
+const CAT: Move = { seat: 0, kind: 'place', word: 'CAT', x: 6, y: 7, score: 10 };
+const CATS: Move = { seat: 1, kind: 'place', word: 'CATS', x: 6, y: 7, score: 6 };
+const DOGS: Move = { seat: 0, kind: 'place', word: 'DOGS', x: 9, y: 4, down: true, score: 8 };
+const TO: Move = { seat: 1, kind: 'place', word: 'TO', x: 8, y: 7, down: true, score: 2 };
+const FAR_DOG: Move = { seat: 1, kind: 'place', word: 'DOG', x: 1, y: 1, score: 5 };
+
+/// Alice against Bob, in play, with Alice on turn.
+function game(over: Partial<Game> = {}): Game {
+  return {
+    id: 'a',
+    status: 'active',
+    creator: 'alice',
+    current_seat: 0,
+    seats: [
+      { id: 1, state: 'playing', player: 'alice', rack: 'DOATSEG' },
+      { id: 2, state: 'playing', player: 'bob', rack: 'EEEEEEE' },
+    ],
+    moves: [],
+    ...over,
+  };
+}
+
+const play = (page: any) => page.getByRole('button', { name: 'Play', exact: true });
+const banner = (page: any) => page.locator('.preview-banner');
+
+test('a half-built word waits in its own game while another is open', async ({ page, stub }) => {
+  const a = game({ moves: [CAT, CATS] });
+  const b = game({
+    id: 'b',
+    seats: [
+      { id: 1, state: 'playing', player: 'alice', rack: 'TOE' },
+      { id: 2, state: 'playing', player: 'carol', rack: 'EE' },
+    ],
+  });
+  await stub.put(a);
+  await stub.put(b);
+  await stub.signIn(page, 'alice');
+  const row = (name: string) => page.locator('.game-row', { hasText: name });
+  await row('Bob').click();
+  await expect(page.locator(PLAYED)).toHaveCount(4);
+  await stage(page, 9, 8, 'O');
+  await expect(page.locator(STAGED)).toHaveCount(1);
+
+  const said = { ...a, version: 2, messages: [{ player: 'alice', body: 'hello' }] };
+  await stub.answer({ on: 'chat_posted', hold: true, then: said });
+  await page.locator('.chat-input').fill('hello');
+  await page.locator('.chat-input').press('Enter');
+  await expect.poll(() => stub.said()).toEqual(['chat_posted']);
+
+  await row('Carol').click();
+  await expect(page.locator(PLAYED)).toHaveCount(0);
+  await expect(page.locator(STAGED)).toHaveCount(0);
+  expect(await rack(page)).toBe('EOT');
+
+  // The answer about the first game comes while the second is open.
+  const answered = page.waitForResponse((response) => response.url().endsWith('.a/messages'));
+  await stub.release('chat_posted');
+  await (await answered).finished();
+  await stub.put({ ...b, version: 2, messages: [{ player: 'carol', body: 'still here' }] });
+  await expect(page.locator('.chat-message-body')).toHaveText(['still here']);
+  await expect(page.locator(PLAYED)).toHaveCount(0);
+
+  await row('Bob').click();
+  await expect(square(page, 9, 8)).toHaveClass(/board-cell-staged/);
+  await expect(page.locator('.chat-message-body')).toHaveText(['hello']);
+});
+
+test('a word staged while waiting survives other turns and can then be played', async ({
+  page,
+  stub,
+}) => {
+  const seats: Game['seats'] = [
+    { id: 1, state: 'playing', player: 'alice', rack: 'DOATSEG' },
+    { id: 2, state: 'playing', player: 'bob', rack: 'EEEEEEE' },
+    { id: 3, state: 'playing', player: 'carol', rack: 'EEEEEEE' },
+  ];
+  const waiting = game({ seats, moves: [CAT], current_seat: 1 });
+  await stub.put(waiting);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+
+  const before = await rack(page);
+  const tiles = page.locator('.rack-tile');
+  await tiles.first().dragTo(tiles.nth(4));
+  const order = await rack(page);
+  expect(order).not.toBe(before);
+  await stage(page, 9, 7, 'S');
+  await expect(banner(page)).toContainText('CATS for');
+  await expect(play(page)).toBeDisabled();
+
+  const chatted = { ...waiting, version: 2, messages: [{ player: 'bob', body: 'thinking' }] };
+  await stub.put(chatted);
+  await expect(page.locator('.chat-message-body')).toHaveText(['thinking']);
+  const passed: Game = {
+    ...chatted,
+    version: 3,
+    current_seat: 2,
+    moves: [CAT, { seat: 1, kind: 'pass' }],
+  };
+  await stub.put(passed);
+  await expect(page.locator('.rack-score-active')).toContainText('C');
+  const onTurn: Game = {
+    ...passed,
+    version: 4,
+    current_seat: 0,
+    moves: [...passed.moves!, { ...FAR_DOG, seat: 2 }],
+  };
+  await stub.put(onTurn);
+  await expect(page.locator(PLAYED)).toHaveCount(6);
+  await expect(square(page, 9, 7)).toHaveClass(/board-cell-staged/);
+  expect(await rack(page)).toBe(order);
+  await expect(play(page)).toBeEnabled();
+
+  const played: Game = {
+    ...onTurn,
+    version: 5,
+    current_seat: 1,
+    seats: [{ ...seats[0], rack: 'DOATEG' }, seats[1], seats[2]],
+    moves: [...onTurn.moves!, { ...CATS, seat: 0 }],
+  };
+  await stub.answer({ on: 'place', then: played });
+  await record(page);
+  await play(page).click();
+  await expect(page.locator(JUST_PLAYED)).toHaveCount(1);
+  // The socket says the same again, and then something else, so that the
+  // repeat is known to have been read.
+  await stub.frame(played);
+  await stub.put({
+    ...played,
+    version: 6,
+    messages: [...played.messages!, { player: 'bob', body: 'nice' }],
+  });
+  await expect(page.locator('.chat-message-body')).toHaveCount(2);
+  await expect(page.locator(PLAYED)).toHaveCount(7);
+  await expect(page.locator(STAGED)).toHaveCount(0);
+  await expect(square(page, 9, 7)).toHaveClass(/board-cell-last-move/);
+  const counts = (await drawn(page)).map((picture) => picture.played);
+  expect(counts.filter((count, i) => count !== counts[i - 1])).toEqual([6, 7]);
+});
+
+test('a staged word is marked when illegal and returned when its cell is taken', async ({
+  page,
+  stub,
+}) => {
+  const start = game({ moves: [CAT], current_seat: 1 });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  const order = await rack(page);
+  await stage(page, 9, 7, 'S');
+  await square(page, 9, 8).click();
+  await page.keyboard.press('O');
+  await expect(page.locator(STAGED)).toHaveCount(2);
+  await expect(page.locator('.preview-banner:not(.preview-banner-error)')).toContainText('SO for');
+
+  // Bob plays under it, and it now runs into his word.
+  const under: Game = {
+    ...start,
+    version: 2,
+    moves: [CAT, { seat: 1, kind: 'place', word: 'DOG', x: 9, y: 9, down: true, score: 5 }],
+  };
+  await stub.put(under);
+  await expect(page.locator('.preview-banner-error')).toBeVisible();
+  await expect(page.locator(STAGED)).toHaveCount(2);
+
+  // Then a play takes one of its squares.
+  await stub.put({ ...under, version: 3, moves: [...under.moves!, CATS] });
+  await expect(page.locator(PLAYED)).toHaveCount(7);
+  await expect(page.locator(STAGED)).toHaveCount(0);
+  await expect(page.locator('.rack-tile-used')).toHaveCount(0);
+  expect(await rack(page)).toBe(order);
+});
+
+test('a refused play keeps the word and is sent once', async ({ page, stub }) => {
+  const start = game({ moves: [CAT] });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await stage(page, 9, 7, 'S');
+  await stub.answer({
+    on: 'place',
+    hold: true,
+    refuse: { status: 400, reason: 'MOVE_REFUSED', detail: 'CATS is not to be played today.' },
+  });
+  await play(page).click();
+  await expect(play(page)).toBeDisabled();
+  await play(page).click({ force: true });
+  // Enter plays too, and by the same rule.
+  await page.locator('.workspace-main').press('Enter');
+  await stub.release('place');
+  await expect(banner(page)).toContainText('CATS is not to be played today.');
+  expect(await stub.said()).toEqual(['place']);
+  await expect(square(page, 9, 7)).toHaveClass(/board-cell-staged/);
+
+  // Changing the word puts the refusal away.
+  await square(page, 9, 8).click();
+  await page.keyboard.press('O');
+  await expect(banner(page)).toContainText('SO for');
+  await stub.answer({
+    on: 'place',
+    then: {
+      ...start,
+      version: 2,
+      current_seat: 1,
+      seats: [{ ...start.seats[0], rack: 'DATEG' }, start.seats[1]],
+      moves: [CAT, { seat: 0, kind: 'place', word: 'SO', x: 9, y: 7, down: true, score: 9 }],
+    },
+  });
+  await play(page).click();
+  await expect(page.locator(PLAYED)).toHaveCount(5);
+  await expect(page.locator(STAGED)).toHaveCount(0);
+  expect(await stub.said()).toEqual(['place', 'place']);
+});
+
+test('a reconnect shows every missed move at once and ignores a late older state', async ({
+  page,
+  stub,
+}) => {
+  const start = game({ moves: [CAT] });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await record(page);
+
+  await stub.down(true);
+  await stub.close('a', 1001);
+  const missed = { ...start, version: 5, moves: [CAT, CATS, DOGS, TO] };
+  await stub.put(missed);
+  await stub.down(false);
+  await expect(page.locator(PLAYED)).toHaveCount(8, { timeout: 15_000 });
+
+  await stub.frame({ ...start, version: 3, moves: [CAT, CATS] });
+  await stub.put({ ...missed, version: 6, messages: [{ player: 'bob', body: 'back?' }] });
+  await expect(page.locator('.chat-message-body')).toHaveText(['back?']);
+  await expect(page.locator(PLAYED)).toHaveCount(8);
+  const counts = (await drawn(page)).map((picture) => picture.played);
+  expect(counts.filter((count, i) => count !== counts[i - 1])).toEqual([3, 8]);
+});
+
+test('moves arriving together are shown one at a time before staging is allowed', async ({
+  page,
+  stub,
+}) => {
+  const start = game({ moves: [CAT, CATS] });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  // A game just opened is drawn whole.
+  await expect(page.locator(PLAYED)).toHaveCount(4);
+  await record(page);
+  await stub.put({
+    ...start,
+    version: 2,
+    moves: [CAT, CATS, { ...DOGS, seat: 1 }, TO, FAR_DOG],
+  });
+  await expect(page.locator(PLAYED)).toHaveCount(11);
+  await expect(page.locator('.board-cell-clickable').first()).toBeVisible();
+
+  expect(await drawn(page)).toEqual([
+    { played: 4, marked: 1, canStage: true, scores: '10 6' },
+    { played: 7, marked: 3, canStage: false, scores: '10 14' },
+    { played: 8, marked: 1, canStage: false, scores: '10 16' },
+    { played: 11, marked: 3, canStage: true, scores: '10 21' },
+  ]);
+  await stage(page, 9, 8, 'O');
+  await expect(page.locator(STAGED)).toHaveCount(1);
+});
+
+test('a game that ends is played out to its final scores', async ({ page, stub }) => {
+  const start = game({ moves: [CAT], current_seat: 1 });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await stage(page, 6, 8, 'O');
+  await expect(page.locator(STAGED)).toHaveCount(1);
+  await record(page);
+  await stub.put({
+    ...start,
+    status: 'finished',
+    version: 2,
+    winner_seat: 1,
+    final_bonus: [1, 9],
+    bag: 0,
+    seats: [start.seats[0], { ...start.seats[1], rack: '' }],
+    moves: [
+      CAT,
+      CATS,
+      { ...FAR_DOG, seat: 1 },
+      { seat: 0, kind: 'rack_adjustment', score: -9 },
+      { seat: 1, kind: 'rack_adjustment', score: 9 },
+    ],
+  });
+  await expect(page.locator('.game-over-banner')).toContainText('Bob won');
+  await expect(page.locator('.game-over-banner')).toContainText('9-point bonus');
+  await expect(page.locator(STAGED)).toHaveCount(0);
+
+  const pictures = await drawn(page);
+  const scores = pictures.map((picture) => picture.scores);
+  expect(scores.filter((score, i) => score !== scores[i - 1])).toEqual([
+    '10 0',
+    '10 6',
+    '10 11',
+    '1 11',
+    '1 20',
+  ]);
+  // The mark stays on the last play: counting tiles is not a turn.
+  expect(pictures.at(-1)).toMatchObject({ played: 7, marked: 3 });
+  await expect(square(page, 1, 1)).toHaveClass(/board-cell-last-move/);
+});
+
+test('a player with two seats sees both racks and which seat is on turn', async ({
+  page,
+  stub,
+}) => {
+  await stub.name('greedy', 'Greedy (bot)');
+  const start = game({
+    seats: [
+      { id: 1, state: 'playing', player: 'alice', rack: 'CATS' },
+      { id: 2, state: 'playing', player: 'greedy', rack: 'EEEEE' },
+      { id: 3, state: 'playing', player: 'alice', rack: 'DOG' },
+    ],
+  });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(banner(page)).toContainText('Your turn, as Alice 1');
+  await expect(page.locator('.rack-owner')).toHaveText('Alice 1');
+  expect((await rack(page)).split('').sort().join('')).toBe('ACST');
+  await expect(page.locator('.other-rack')).toHaveCount(1);
+  await expect(page.locator('.other-rack-name')).toHaveText('Alice 3');
+  await expect(page.locator('.other-rack-tile')).toHaveText(['D', 'G', 'O']);
+  await expect(page.locator('.player-table-tiles')).toHaveText(['4 tiles', '5 tiles', '3 tiles']);
+
+  await stage(page, 6, 7, 'CAT');
+  const played: Game = {
+    ...start,
+    version: 2,
+    current_seat: 1,
+    seats: [{ ...start.seats[0], rack: 'S' }, start.seats[1], start.seats[2]],
+    moves: [CAT],
+  };
+  await stub.answer({ on: 'place', then: played });
+  await play(page).click();
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await stub.put({
+    ...played,
+    version: 3,
+    current_seat: 2,
+    moves: [CAT, { ...FAR_DOG, seat: 1 }],
+  });
+  await expect(banner(page)).toContainText('Your turn, as Alice 3');
+  await expect(page.locator('.rack-owner')).toHaveText('Alice 3');
+  expect((await rack(page)).split('').sort().join('')).toBe('DGO');
+  await expect(page.locator('.other-rack-name')).toHaveText('Alice 1');
+});

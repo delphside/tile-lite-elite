@@ -319,20 +319,11 @@ impl Playback {
         }
     }
 
-    /// Draws the next turn, with any rack adjustment that follows it. Says
-    /// whether there was one to draw.
+    /// Draws the next move. Says whether there was one to draw.
     pub fn step(&mut self, view: &GameView) -> bool {
-        if !self.is_behind(view) {
-            return false;
-        }
-        let rest = &view.moves[self.shown..];
-        let first = rest.iter().take_while(|m| !m.kind.is_turn()).count();
-        let after = rest[(first + 1).min(rest.len())..]
-            .iter()
-            .take_while(|m| !m.kind.is_turn())
-            .count();
-        self.shown = (self.shown + first + 1 + after).min(view.moves.len());
-        true
+        let is_behind = self.is_behind(view);
+        self.shown += usize::from(is_behind);
+        is_behind
     }
 
     /// Whether moves of this state are still to be drawn.
@@ -1110,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_draws_one_turn_and_the_rack_adjustments_after_it() {
+    fn a_step_draws_one_move_and_a_rack_adjustment_is_one() {
         let mut game = view("a", 1);
         for (seat, kind) in [
             (0, MoveKind::Pass),
@@ -1124,7 +1115,7 @@ mod tests {
             game: id("a"),
             shown: 0,
         };
-        for shown in [1, 4] {
+        for shown in 1..=4 {
             assert!(playback.step(&game));
             assert_eq!(playback.shown, shown);
         }
@@ -1134,10 +1125,6 @@ mod tests {
             shown: 0,
         };
         assert!(!other.step(&game), "another game's");
-        // Adjustments whose turn is already drawn, with no turn after them.
-        playback.shown = 2;
-        assert!(playback.step(&game));
-        assert_eq!(playback.shown, 4);
     }
 
     /// What a player may do, by whose turn it is, how far the drawing has got
