@@ -303,7 +303,13 @@ pub(crate) async fn admin_reset_password(
     if !updated {
         return Err(ApiProblem::new(Reason::PlayerNotFound, "Player not found"));
     }
-    tracing::warn!(player_id, "admin: password reset");
+    // As a password change and the emailed reset do (ACC-6): an operator
+    // resetting a password may be acting on a compromised account, and a
+    // session left valid would outlive the reset.
+    persistence::invalidate_sessions_for_player(&state.db, &player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?;
+    tracing::warn!(player_id, "admin: password reset; all sessions invalidated");
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -5440,7 +5440,7 @@ async fn admin_can_reset_a_password() {
     let state = create_test_state(&database_url).await;
     let app = build_router(state);
 
-    read_json::<PlayerSessionDto>(
+    let alice: PlayerSessionDto = read_json(
         send_json(
             app.clone(),
             Method::POST,
@@ -5455,6 +5455,8 @@ async fn admin_can_reset_a_password() {
         .await,
     )
     .await;
+
+    let bob = register_player(app.clone(), "Bob").await;
 
     let reset_response = send_admin(
         app.clone(),
@@ -5499,6 +5501,20 @@ async fn admin_can_reset_a_password() {
     )
     .await;
     assert_eq!(reset_response.status(), StatusCode::NO_CONTENT);
+
+    // The reset ends every session Alice had (ACC-6), as the emailed reset and
+    // a password change do, and leaves another player's alone.
+    let alice_old_session = send_empty_auth(
+        app.clone(),
+        Method::GET,
+        "/games",
+        Some(&alice.session_token),
+    )
+    .await;
+    assert_eq!(alice_old_session.status(), StatusCode::UNAUTHORIZED);
+    let bob_session =
+        send_empty_auth(app.clone(), Method::GET, "/games", Some(&bob.session_token)).await;
+    assert_eq!(bob_session.status(), StatusCode::OK);
 
     let old_password_login = send_json(
         app.clone(),
