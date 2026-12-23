@@ -397,6 +397,21 @@ test('an open seat can be taken once and leaves the list', async ({ page, stub }
   await expect(row(page, 'Bob')).toContainText('(you)');
 });
 
+test('a game left with too few seats says so and cannot start', async ({ page, stub }) => {
+  await stub.put(
+    waiting({
+      seats: [
+        { id: 1, state: 'claimed', player: 'alice' },
+        { id: 2, state: 'declined', player: 'bob' },
+      ],
+    }),
+  );
+  await stub.signIn(page, 'alice');
+  await expect(row(page, 'Alice')).toBeVisible();
+  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(page.locator('.games-panel-detail')).toContainText('A game needs at least 2 seats');
+});
+
 test('chat and a rename reach a finished game whose creator holds no seat', async ({
   page,
   stub,

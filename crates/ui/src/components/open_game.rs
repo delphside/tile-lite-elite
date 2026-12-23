@@ -8,7 +8,7 @@ use crate::client::Client;
 use crate::components::games_panel::DEFAULT_ENGINE_ID;
 use crate::components::name_input::NameAutocompleteInput;
 use crate::seats::{
-    GameRow, Standing, hide_messages, is_member, is_ready_to_start, seats_of, short_names,
+    GameRow, Standing, hide_messages, is_member, seats_of, short_names, start_waits_for,
 };
 use crate::state::Screen;
 use crate::time_format::format_relative_time;
@@ -33,7 +33,7 @@ pub fn OpenGame(
     // creator until that is here.
     let is_creator = viewer.is_some() && view.as_ref().map(|view| &view.creator) == viewer.as_ref();
     let seats = view.as_ref().map_or_else(|| game.seats.clone(), seats_of);
-    let ready = is_ready_to_start(&seats);
+    let waits_for = start_waits_for(&seats);
     let chat = view.clone().filter(|view| is_member(view, viewer.as_ref()));
     // A game played out here is not over until its last move has been drawn.
     let is_drawn = view.as_ref().map(|view| view.status) == Some(status);
@@ -63,12 +63,12 @@ pub fn OpenGame(
                 div { class: "game-builder-add-row",
                     button {
                         class: "toggle-button",
-                        disabled: is_loading || !(IS_ONLINE() && ready && is_creator),
+                        disabled: is_loading || !(IS_ONLINE() && waits_for.is_none() && is_creator),
                         onclick: move |_| client.send(GameMessage::Start),
                         "Start"
                     }
-                    if !ready {
-                        span { class: "games-panel-hint", "Waiting for every seat to be filled" }
+                    if let Some(waits_for) = &waits_for {
+                        span { class: "games-panel-hint", "{waits_for}" }
                     } else if !is_creator {
                         span { class: "games-panel-hint", "Only the creator can start" }
                     }

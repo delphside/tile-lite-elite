@@ -98,6 +98,16 @@ struct OpenSeat {
     seats_total: u8,
 }
 
+/// What one game did to one account's rating.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rating {
+    player: String,
+    game: String,
+    before: f64,
+    after: f64,
+}
+
 /// Something sent down the sockets of one game.
 #[derive(Debug, Clone)]
 enum Push {
@@ -112,6 +122,8 @@ struct World {
     unlisted: Vec<String>,
     open_seats: Vec<OpenSeat>,
     links: Vec<Link>,
+    /// What each account's games did to its rating.
+    ratings: Vec<Rating>,
     answers: VecDeque<Answer>,
     released: HashMap<String, Arc<Notify>>,
     sockets: HashMap<String, broadcast::Sender<Push>>,
@@ -134,6 +146,7 @@ impl World {
             unlisted: Vec::new(),
             open_seats: Vec::new(),
             links: Vec::new(),
+            ratings: Vec::new(),
             answers: VecDeque::new(),
             released: HashMap::new(),
             sockets: HashMap::new(),
@@ -445,6 +458,32 @@ async fn search(
     Json(names).into_response()
 }
 
+async fn rating_history(
+    Shared(stub): Shared<Stub>,
+    Path(player): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(caller) = caller(&headers) else {
+        return sign_in();
+    };
+    let points: Vec<api::RatingPointDto> = stub.with(&caller.world, |world| {
+        let theirs = world
+            .ratings
+            .iter()
+            .filter(|rating| rating.player == player);
+        theirs
+            .map(|rating| api::RatingPointDto {
+                game_id: Some(format!("{}.{}", caller.world, rating.game)),
+                edition: "official".to_string(),
+                rating_before: Some(rating.before),
+                rating_after: rating.after,
+                created_at: now(),
+            })
+            .collect()
+    });
+    Json(points).into_response()
+}
+
 async fn dictionary(headers: HeaderMap) -> Response {
     match caller(&headers) {
         Some(_) => DICTIONARY.into_response(),
@@ -705,6 +744,10 @@ enum Step {
     Link {
         link: Link,
     },
+    /// Adds to an account's rating history.
+    Rating {
+        rating: Rating,
+    },
     /// Gives an account a display name.
     Name {
         player: String,
@@ -748,6 +791,7 @@ async fn step(
             world.links.retain(|held| held.id != link.id);
             world.links.push(link);
         }
+        Step::Rating { rating } => world.ratings.push(rating),
         Step::Name { player, name } => {
             world.names.insert(player, name);
         }
@@ -816,6 +860,7 @@ fn router(stub: Stub) -> Router {
         .route("/games/{id}/events", get(events))
         .route("/open-seats", get(open_seats))
         .route("/players/search", get(search))
+        .route("/players/{id}/rating-history", get(rating_history))
         .route("/invitations/{id}/preview", get(preview))
         .route("/invitations/{id}/claim", post(claim))
         .route("/stub/{world}", get(log).post(step))

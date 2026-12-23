@@ -95,6 +95,9 @@ export class Stub {
   remove = (game: string) => this.tell({ do: 'remove', game });
   openSeats = (seats: Record<string, unknown>[]) => this.tell({ do: 'open_seats', seats });
   link = (link: Record<string, unknown>) => this.tell({ do: 'link', link });
+  /// What a game did to one player's rating.
+  rating = (rating: { player: string; game: string; before: number; after: number }) =>
+    this.tell({ do: 'rating', rating });
   name = (player: string, name: string) => this.tell({ do: 'name', player, name });
 
   async log(): Promise<Log> {

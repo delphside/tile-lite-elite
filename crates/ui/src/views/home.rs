@@ -1,10 +1,11 @@
 use std::rc::Rc;
 
+use api::RatingPointDto;
 use dioxus::prelude::*;
-use game_wire::{GameMessage, GameStatus, GameView, MoveRecord};
+use game_wire::{GameId, GameMessage, GameStatus, GameView, MoveRecord};
 use rules_shared::{Direction, Tile};
 
-use crate::app::IS_ONLINE;
+use crate::app::{IS_ONLINE, fetch_player_rating_history};
 use crate::client::Client;
 use crate::components::board_view::BoardView;
 use crate::components::rack_view::{OtherRack, RackView};
@@ -98,9 +99,53 @@ fn StatusStrip(client: Client, screen: Option<Screen>) -> Element {
             {working}
         }
         if screen.drawn.result_is_due(view) {
-            p { class: "game-over-banner", "{result(view, &names)}" }
+            p { class: "game-over-banner",
+                "{result(view, &names)}"
+                RatingChange { client, game: view.game_id.clone() }
+            }
         }
     }
+}
+
+/// What a finished game did to the player's rating, from their history: the
+/// server settles it as it saves the end. Nothing where the game changed no
+/// rating of theirs, or their history cannot be read.
+#[component]
+fn RatingChange(client: Client, game: GameId) -> Element {
+    let wanted = game.clone();
+    let found = use_resource(use_reactive!(|(wanted,)| async move {
+        let token = client.token();
+        let player = client.viewer()?;
+        let url = client.server_url.peek().clone();
+        let points = fetch_player_rating_history(&url, &player.0, token.as_deref())
+            .await
+            .ok()?;
+        let change = rating_change(&points, &wanted)?;
+        Some((wanted, change))
+    }));
+    // The change for the game open before is not this one's.
+    let Some(Some((_, (before, after)))) =
+        found().filter(|found| found.as_ref().is_some_and(|(of, _)| *of == game))
+    else {
+        return rsx! {};
+    };
+    let class = if after >= before {
+        "rating-delta rating-delta-up"
+    } else {
+        "rating-delta rating-delta-down"
+    };
+    rsx! {
+        span { class, "Your rating: {before:.0} → {after:.0} ({after - before:+.0})" }
+    }
+}
+
+/// A player's rating before and after a game, or `None` where it changed
+/// nothing or came from a server that does not say what it was before.
+fn rating_change(points: &[RatingPointDto], game: &GameId) -> Option<(f64, f64)> {
+    let point = points
+        .iter()
+        .find(|point| point.game_id.as_ref() == Some(&game.0))?;
+    Some((point.rating_before?, point.rating_after))
 }
 
 /// The scores, the message for the player, their racks and their actions.
@@ -717,5 +762,37 @@ mod tests {
             .push(playing(2, ALICE, SeatRack::Visible(rack("DOG", 0))));
         game.current_seat = 2;
         assert_eq!(said(&game, None), "bot passed. Your turn, as alice 3");
+    }
+
+    /// A game has one point for each player whose rating it changed.
+    #[test]
+    fn a_rating_change_is_this_games_and_says_both_ratings() {
+        let point = |game: Option<&str>, before| RatingPointDto {
+            game_id: game.map(str::to_string),
+            edition: "official".into(),
+            rating_before: before,
+            rating_after: 1510.0,
+            created_at: 0,
+        };
+        let game = GameId("g".into());
+        for (name, points, expected) in [
+            ("no history", vec![], None),
+            (
+                "another game's, and a deleted one's",
+                vec![point(Some("h"), Some(1500.0)), point(None, Some(1500.0))],
+                None,
+            ),
+            (
+                "this game's",
+                vec![
+                    point(Some("h"), Some(1400.0)),
+                    point(Some("g"), Some(1500.0)),
+                ],
+                Some((1500.0, 1510.0)),
+            ),
+            ("an older server's", vec![point(Some("g"), None)], None),
+        ] {
+            assert_eq!(rating_change(&points, &game), expected, "{name}");
+        }
     }
 }

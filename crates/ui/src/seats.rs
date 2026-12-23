@@ -11,6 +11,7 @@ use api::game::{
     GameRelationship, GameSummaryDto, InvitationDto, OpenSeatDto, PlayerRefDto, SeatDto,
     SeatStateDto,
 };
+use api::settings::MINIMUM_SEATS;
 use game_wire::{
     GameId, GameMessage, GameStatus, GameView, Invitation, MoveKind, MoveRecord, PlayerId, SeatId,
     SeatRack, SeatState, SeatView,
@@ -250,12 +251,18 @@ pub fn short_names(seats: &[SeatRow]) -> Vec<String> {
     distinct_names(&unmarked)
 }
 
-/// Whether no seat is still waiting for a player. A spent seat is dropped by
-/// the start and holds nothing back; if too few are left, the server says so.
-pub fn is_ready_to_start(seats: &[SeatRow]) -> bool {
-    seats
-        .iter()
-        .all(|seat| !matches!(seat.standing, Standing::Invited(_) | Standing::Open))
+/// What the start is still waiting for, in words, or `None` where it would be
+/// accepted (GAME-3). A spent seat is dropped by the start, so it holds nothing
+/// back and counts for nothing.
+pub fn start_waits_for(seats: &[SeatRow]) -> Option<String> {
+    let staying = seats.iter().filter(|seat| seat.standing != Standing::Spent);
+    if staying.clone().any(|seat| !seat.is_held()) {
+        Some("Waiting for every seat to be filled".to_string())
+    } else if staying.count() < MINIMUM_SEATS {
+        Some(format!("A game needs at least {MINIMUM_SEATS} seats"))
+    } else {
+        None
+    }
 }
 
 /// What a move did, for the line under the board.
@@ -547,19 +554,20 @@ mod tests {
     }
 
     #[test]
-    fn the_start_waits_for_invited_and_open_seats_alone() {
+    fn the_start_waits_for_every_seat_and_for_enough_of_them() {
         let all = waiting();
         for (name, keep, ready) in [
             ("held and spent", &[0, 1, 6, 7][..], true),
             ("one invited by name", &[0, 2], false),
             ("one invited by email", &[0, 4], false),
             ("one open", &[0, 5], false),
+            ("one held and the rest spent", &[0, 6, 7], false),
         ] {
             let seats: Vec<SeatRow> = seats_of(&all)
                 .into_iter()
                 .filter(|row| keep.contains(&row.number))
                 .collect();
-            assert_eq!(is_ready_to_start(&seats), ready, "{name}");
+            assert_eq!(start_waits_for(&seats).is_none(), ready, "{name}");
         }
     }
 

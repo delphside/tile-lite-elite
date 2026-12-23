@@ -10,7 +10,7 @@ use crate::components::name_input::NameAutocompleteInput;
 use crate::components::open_game::OpenGame;
 use crate::edition_label::edition_label;
 use crate::seats::{
-    GameList, GameRow, OpenSeatRow, Standing, is_ready_to_start, only_invitation, seats_of,
+    GameList, GameRow, OpenSeatRow, Standing, only_invitation, seats_of, start_waits_for,
 };
 use crate::time_format::format_relative_time;
 
@@ -695,7 +695,7 @@ fn GameEntry(
     } else {
         has_unread
     };
-    let ready = is_ready_to_start(&seats);
+    let ready = start_waits_for(&seats).is_none();
     // A spent seat is nobody's, so it is not one of the sides.
     let sides: Vec<&str> = seats
         .iter()

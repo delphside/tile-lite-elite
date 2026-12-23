@@ -289,6 +289,8 @@ test('a game that ends is played out to its final scores', async ({ page, stub }
   await expect(page.locator(PLAYED)).toHaveCount(3);
   await stage(page, 6, 8, 'O');
   await expect(page.locator(STAGED)).toHaveCount(1);
+  await stub.rating({ player: 'alice', game: 'other', before: 1400, after: 1500 });
+  await stub.rating({ player: 'alice', game: 'a', before: 1500, after: 1488 });
   await record(page);
   await stub.put({
     ...start,
@@ -308,6 +310,7 @@ test('a game that ends is played out to its final scores', async ({ page, stub }
   });
   await expect(page.locator('.game-over-banner')).toContainText('Bob won');
   await expect(page.locator('.game-over-banner')).toContainText('9-point bonus');
+  await expect(page.locator('.rating-delta-down')).toHaveText('Your rating: 1500 → 1488 (-12)');
   await expect(page.locator(STAGED)).toHaveCount(0);
 
   const pictures = await drawn(page);
