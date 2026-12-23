@@ -41,7 +41,8 @@ usage: post-disk-metrics.sh
 Posts DiskFreePercent (dimension mount=<MOUNT>, default /),
 JobAgeHours for job=backup and job=logcheck (hours since the time in
 ~/.tile-lite-elite-last-<job>), and RestoreDrillAgeDays (days since
-the time in DRILL_FILE). An age with no readable record posts 9999.
+the time in DRILL_FILE). An age posts 9999 where its file is missing,
+holds no epoch seconds or holds a time later than now.
 
 Exits:
   0  all posted
