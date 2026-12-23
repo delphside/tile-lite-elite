@@ -10,6 +10,7 @@ use rules_shared::{MoveError, format_move_error};
 
 use super::{GameSession, MAX_CHAT_MESSAGE_LEN, Refusal};
 use api::game::{GameEventDto, InfoReason};
+use api::settings::MINIMUM_SEATS;
 use api::{GameStatus, Reason};
 
 /// The end a change caused: the winner and the end-of-game rack adjustments.
@@ -474,9 +475,10 @@ impl From<ApplyError> for Refusal {
                 Reason::SeatsNotFilled,
                 "Every seat must be filled before the game can start",
             ),
-            ApplyError::TooFewSeats => {
-                Refusal::new(Reason::TooFewSeats, "A game needs at least two seats")
-            }
+            ApplyError::TooFewSeats => Refusal::new(
+                Reason::TooFewSeats,
+                format!("A game needs at least {MINIMUM_SEATS} seats"),
+            ),
             ApplyError::SeatSpent => Refusal::new(
                 Reason::InvitationNotAvailable,
                 "That seat has already been declined or withdrawn",
@@ -991,6 +993,107 @@ mod tests {
         ));
         assert_eq!(game.status, GameStatus::Finished);
         assert_eq!((game.version(), game.turn()), (version + 1, turn + 1));
+    }
+
+    /// The seat on turn passes.
+    fn pass(game: &mut GameSession) -> Applied {
+        let seat = game.current_seat;
+        send(game, GameMessage::Pass { seat }).expect("the seat on turn may pass")
+    }
+
+    /// The seat on turn places the opening word.
+    fn place_opening(game: &mut GameSession) {
+        let seat = game.current_seat;
+        let rack = rack_of(&['A', 'T']);
+        game.seats[seat as usize].set_rack(rack);
+        let candidate = opening(game, &rack);
+        send(game, GameMessage::Place { seat, candidate }).expect("an opening word is placed");
+    }
+
+    /// Passes `count` times, asserting that none ends the game.
+    fn pass_without_ending(game: &mut GameSession, count: usize) {
+        for n in 0..count {
+            assert_eq!(pass(game).finished, None, "pass {n} of {count}");
+        }
+    }
+
+    #[test]
+    fn a_placement_between_passes_restarts_the_scoreless_count() {
+        let mut game = started(2);
+        pass_without_ending(&mut game, 5);
+        place_opening(&mut game);
+        pass_without_ending(&mut game, 5);
+        assert_eq!(pass(&mut game).finished, Some(Finish::Played));
+    }
+
+    #[test]
+    fn a_retirement_between_passes_neither_counts_nor_restarts_the_scoreless_count() {
+        for timed_out in [false, true] {
+            let mut game = started(3);
+            pass_without_ending(&mut game, 3);
+            let applied = if timed_out {
+                game.turn_started_at = NOW - 3601;
+                let seat = game.current_seat;
+                game.apply(GameCommand::System(SystemMessage::TimeOut { seat }), NOW)
+                    .unwrap()
+            } else {
+                send(&mut game, GameMessage::Resign { seat: 2 }).unwrap()
+            };
+            assert_eq!(applied.finished, None, "two seats play on");
+            pass_without_ending(&mut game, 2);
+            assert_eq!(
+                pass(&mut game).finished,
+                Some(Finish::Played),
+                "the sixth pass, timed out: {timed_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_scoreless_count_survives_a_save_and_a_reload() {
+        let mut game = started(2);
+        // A placement first, so that the value to keep is not the 0 a game
+        // starts with.
+        place_opening(&mut game);
+        pass_without_ending(&mut game, 3);
+
+        let json = crate::persistence::snapshot_json(&game);
+        let mut game = crate::persistence::session_from_snapshot_json(&json).unwrap();
+
+        pass_without_ending(&mut game, 2);
+        assert_eq!(pass(&mut game).finished, Some(Finish::Played));
+    }
+
+    #[test]
+    fn a_snapshot_with_no_last_scoring_turn_is_refused() {
+        let json = crate::persistence::snapshot_json(&started(2));
+        let mut snapshot: serde_json::Value = serde_json::from_str(&json).unwrap();
+        snapshot
+            .as_object_mut()
+            .unwrap()
+            .remove("last_scoring_turn")
+            .expect("the snapshot holds the field");
+
+        let error = crate::persistence::session_from_snapshot_json(&snapshot.to_string())
+            .expect_err("read as 0, it would end the game early");
+        assert!(error.to_string().contains("last_scoring_turn"), "{error}");
+    }
+
+    #[test]
+    fn exchanges_and_passes_count_alike_towards_the_scoreless_limit() {
+        let mut game = started(2);
+        for turn in 1..=6 {
+            let applied = if turn % 2 == 0 {
+                pass(&mut game)
+            } else {
+                let seat = game.current_seat;
+                game.seats[seat as usize].set_rack(rack_of(&['A', 'B', 'C', 'D', 'E', 'F', 'G']));
+                let tiles = vec![Tile::Letter(Letter::from('A'))];
+                send(&mut game, GameMessage::Exchange { seat, tiles }).unwrap()
+            };
+            let expected = (turn == 6).then_some(Finish::Played);
+            assert_eq!(applied.finished, expected, "scoreless turn {turn}");
+        }
     }
 
     #[test]

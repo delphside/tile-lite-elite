@@ -451,6 +451,10 @@ pub enum GameEventDto {
         seat: Option<u32>,
         player: String,
     },
+    /// An event a newer server sends, which this build does not know. The
+    /// server never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Which of the three categories a change belongs to. The client reads it
@@ -609,7 +613,7 @@ mod tests {
             E::InvitationDeclined { .. } | E::SeatWithdrawn { .. } | E::SeatAdded { .. } => {}
             E::SeatsSwapped { .. } | E::KeepRequested | E::SeatHidden { .. } => {}
             E::ReminderSent { .. } | E::Started | E::Aborted => {}
-            E::UserDetailsUpdated { .. } | E::ChatPosted { .. } => {}
+            E::UserDetailsUpdated { .. } | E::ChatPosted { .. } | E::Unknown => {}
         }
         match s {
             SeatStateDto::Invited { .. } | SeatStateDto::Claimed | SeatStateDto::Declined => {}
@@ -823,8 +827,9 @@ mod tests {
                     },
                     "chat_posted",
                 ),
+                (E::Unknown, "unknown"),
             ],
-            20,
+            21,
         );
         pin(
             &[
@@ -948,5 +953,75 @@ mod tests {
         assert_eq!(placed.category(), ChangeCategory::Board);
         assert_eq!(chat.category(), ChangeCategory::Periphery);
         assert_eq!(GameEventDto::Started.category(), ChangeCategory::Game);
+        assert_eq!(GameEventDto::Unknown.category(), ChangeCategory::Game);
+    }
+
+    #[test]
+    fn a_frame_with_an_event_of_an_unknown_kind_is_read_with_the_game_intact() {
+        let game = GameStateDto {
+            version: 9,
+            turn: 4,
+            status: GameStatus::Active,
+            current_seat: 1,
+            bag_count: 70,
+            turn_started_at: 1_800_000_000,
+            seats: vec![SeatDto {
+                id: 1,
+                number: 0,
+                player_id: Some("p".into()),
+                state: SeatStateDto::Playing,
+                rack: Some(SeatRackDto::Hidden { count: 7 }),
+                score: Some(12),
+            }],
+            board: vec![BoardCellDto {
+                premium: PremiumDto::DoubleWord,
+                letter: Some("A".into()),
+                is_blank: false,
+            }],
+            moves: vec![MoveRecordDto {
+                move_number: 1,
+                seat_number: 0,
+                move_type: MoveTypeDto::Pass,
+                main_word: None,
+                score_delta: 0,
+                positions: vec![],
+                elapsed_us: Some(5),
+            }],
+            messages: vec![ChatMessageDto {
+                id: "m".into(),
+                player_id: "p".into(),
+                body: "hi".into(),
+                created_at: 1_800_000_000,
+            }],
+            players: vec![PlayerRefDto {
+                id: "p".into(),
+                display_name: "Pat".into(),
+                current_rating: Some(1500.0),
+            }],
+            ..empty_game()
+        };
+        // `because` is the one place a frame carries an event.
+        let sent = ServerMessageDto::State {
+            game,
+            because: Some(GameEventDto::Passed {
+                seat: 0,
+                ended: None,
+            }),
+        };
+        let mut json = serde_json::to_value(&sent).unwrap();
+        json["because"] = serde_json::json!({"kind": "a_new_event", "seat": 3, "extra": {"x": 1}});
+
+        let read: ServerMessageDto = serde_json::from_str(&json.to_string()).unwrap();
+
+        let ServerMessageDto::State { game, .. } = sent else {
+            unreachable!("built as a state frame");
+        };
+        assert_eq!(
+            read,
+            ServerMessageDto::State {
+                game,
+                because: Some(GameEventDto::Unknown),
+            }
+        );
     }
 }

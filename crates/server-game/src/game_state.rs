@@ -92,11 +92,6 @@ pub use apply::{
 pub use seat::{Invitation, InvitationId, Seat, SeatState, unsent_invitation_id};
 pub use view::{PlayerLookup, Viewer};
 
-/// The fewest seats a game may have. Below this the finish rule — one seat or
-/// fewer still playing means the last one standing has won — is true before
-/// anybody has left (GAME-3).
-pub const MINIMUM_SEATS: usize = 2;
-
 #[derive(Clone)]
 pub struct EngineRegistry {
     pub engines: Vec<Arc<dyn GameEngine>>,
@@ -239,7 +234,7 @@ pub struct GameSnapshot {
     pub seats: Vec<Seat>,
     pub moves: Vec<MoveRecord>,
     pub messages: Vec<ChatMessageRecord>,
-    pub consecutive_scoreless_turns: u8,
+    pub last_scoring_turn: i64,
     pub move_time_limit_seconds: u64,
     pub turn_started_at: i64,
     pub started_at: Option<i64>,
@@ -251,7 +246,7 @@ pub struct GameSnapshot {
 /// across all seats, that ends the game with no one going out. This is the
 /// standard tournament rule; in heads-up (2-player) play it amounts to each
 /// player passing three times in a row.
-const SCORELESS_TURN_LIMIT: u8 = 6;
+const SCORELESS_TURN_LIMIT: i64 = 6;
 
 #[derive(Debug, Clone)]
 pub struct GameSession {
@@ -304,7 +299,11 @@ pub struct GameSession {
     seats: Vec<Seat>,
     pub moves: Vec<MoveRecord>,
     pub messages: Vec<ChatMessageRecord>,
-    pub consecutive_scoreless_turns: u8,
+    /// The turn the last placement made, 0 before the first: the turns since
+    /// it are the scoreless ones, `turn - last_scoring_turn`. Private to this
+    /// module and moved only by `apply`; read through
+    /// [`GameSession::last_scoring_turn`].
+    last_scoring_turn: i64,
     pub move_time_limit_seconds: u64,
     /// Unix seconds (as a string, matching the rest of the codebase's
     /// timestamp convention) when `current_seat`'s turn began — reset every
@@ -377,7 +376,7 @@ impl GameSession {
             seats: number_seats(seats),
             moves: Vec::new(),
             messages: Vec::new(),
-            consecutive_scoreless_turns: 0,
+            last_scoring_turn: 0,
             move_time_limit_seconds,
             turn_started_at: now_unix_seconds(),
             started_at: None,
@@ -415,7 +414,7 @@ impl GameSession {
             seats,
             moves,
             messages,
-            consecutive_scoreless_turns,
+            last_scoring_turn,
             move_time_limit_seconds,
             turn_started_at,
             started_at,
@@ -442,7 +441,7 @@ impl GameSession {
             seats,
             moves,
             messages,
-            consecutive_scoreless_turns,
+            last_scoring_turn,
             move_time_limit_seconds,
             turn_started_at,
             started_at,
@@ -480,6 +479,11 @@ impl GameSession {
     /// an exchange), 0 until the first. A departure or the start is none.
     pub fn turn(&self) -> i64 {
         self.turn
+    }
+
+    /// The turn the last placement made, 0 before the first.
+    pub fn last_scoring_turn(&self) -> i64 {
+        self.last_scoring_turn
     }
 
     /// The seats, in turn order. Before the start they include the spent
@@ -525,10 +529,12 @@ impl GameSession {
         &mut self.seats
     }
 
-    /// Moves the turn counter on, as turns passing would.
+    /// Moves the turn counter on, as turns passing would, and the last
+    /// scoring turn with it, so the scoreless count stays as it was.
     #[cfg(test)]
     pub(crate) fn advance_turns_for_test(&mut self, by: i64) {
         self.turn += by;
+        self.last_scoring_turn += by;
     }
 
     /// A waiting game put in play where it stands, with every seat dealt a
@@ -880,8 +886,8 @@ impl GameSession {
             ),
             elapsed_us: Some(move_elapsed_us),
         });
-        self.consecutive_scoreless_turns = 0;
         self.turn += 1;
+        self.last_scoring_turn = self.turn;
         let ended = if went_out {
             Some(self.finish_game(Some(seat_number), now))
         } else {
@@ -918,7 +924,6 @@ impl GameSession {
             description: format!("{} passed", seat.display_name),
             elapsed_us: Some(move_elapsed_us),
         });
-        self.consecutive_scoreless_turns += 1;
         self.turn += 1;
         let ended = self.end_scoreless_turn(now);
         Ok(GameEvent::Passed {
@@ -930,7 +935,7 @@ impl GameSession {
     /// What follows a pass or an exchange: the scoreless-turn limit ends the
     /// game, otherwise play moves on.
     fn end_scoreless_turn(&mut self, now: i64) -> Option<GameEnd> {
-        if self.consecutive_scoreless_turns >= SCORELESS_TURN_LIMIT {
+        if self.turn - self.last_scoring_turn >= SCORELESS_TURN_LIMIT {
             Some(self.finish_game(None, now))
         } else {
             self.advance_turn(now)
@@ -981,7 +986,6 @@ impl GameSession {
             description: format!("{} exchanged {} tiles", seat.display_name, tiles.len()),
             elapsed_us: Some(move_elapsed_us),
         });
-        self.consecutive_scoreless_turns += 1;
         self.turn += 1;
         let ended = self.end_scoreless_turn(now);
         Ok(GameEvent::Exchanged {
@@ -1226,8 +1230,9 @@ impl GameSession {
 
         // **Every score change is a move record** (71-05b): one for each seat
         // the adjustment changes, so a seat's score is always the sum of its
-        // records' `score_delta`. They are not turns: the scoreless count is
-        // the session's own counter, and the view marks them `RackAdjustment`.
+        // records' `score_delta`. They are not turns: the scoreless count
+        // reads `turn`, which they do not move, and the view marks them
+        // `RackAdjustment`.
         let adjustments: Vec<(u8, i32)> = adjustments
             .into_iter()
             .filter(|(_, delta)| *delta != 0)

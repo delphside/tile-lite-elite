@@ -10,8 +10,9 @@ use api::SeatKind;
 use game_wire::{NewSeat, PlayerId, SeatId};
 
 use super::apply::{ApplyError, GameEvent, Resolved, SeatChange};
-use super::{GameSession, Invitation, MINIMUM_SEATS, Seat, SeatState};
+use super::{GameSession, Invitation, Seat, SeatState};
 use api::GameStatus;
+use api::settings::MINIMUM_SEATS;
 
 impl GameSession {
     /// A roster can start when at least `MINIMUM_SEATS` seats are left once

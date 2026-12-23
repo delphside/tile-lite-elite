@@ -26,9 +26,8 @@ use uuid::Uuid;
 
 use crate::game_state::Viewer;
 use crate::game_state::{
-    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, MINIMUM_SEATS,
-    Refusal, Resolved, Seat, SeatState, SystemMessage, ViewerAccess, now_unix_seconds,
-    resolve_viewer_access,
+    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, Refusal, Resolved,
+    Seat, SeatState, SystemMessage, ViewerAccess, now_unix_seconds, resolve_viewer_access,
 };
 use crate::persistence;
 use crate::stats;
