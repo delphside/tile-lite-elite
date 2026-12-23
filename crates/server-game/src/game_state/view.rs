@@ -14,7 +14,8 @@
 //!   the player of a seat that is claimed, playing or departed; nobody else.
 //! - **Invitations**: as [`Seat::invitation_seen_by`] says: a seat by name to
 //!   everybody, an email seat's addressee to that account alone and its typed
-//!   address to the creator alone, an open seat neither.
+//!   address to the creator alone, for a declined seat too, an open seat
+//!   neither.
 //! - **Players**: [`GameView::players`] names only the accounts the view
 //!   itself shows, so an addressee kept from the viewer is not named either.
 //!

@@ -103,9 +103,8 @@ pub mod settings;
 // loopback-only, one client, ships in the same container. #609.
 // 3.0 — the game's wire becomes the one in `api::game` (#71, #268). A breaking
 // change, hence the major bump. It brings:
-//   - `POST /games/{game_id}/messages`, the one route a client changes a game
-//     with by message, and an emailed invitation's
-//     `POST /invitations/{invitation_id}/accept` and `/decline`;
+//   - `POST /games/{game_id}/messages`, the route for every game message,
+//     and an emailed invitation's `POST /invitations/{invitation_id}/accept` and `/decline`;
 //   - `GET /open-seats`, the seats anybody may take;
 //   - `GET /invitations/{invitation_id}/preview` answering a tagged
 //     `InvitationPreviewDto` (open, yours, spent, aborted, started);

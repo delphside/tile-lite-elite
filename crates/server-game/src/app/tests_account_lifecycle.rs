@@ -368,8 +368,7 @@ async fn cannot_delete_a_creator_after_an_invitation_is_declined() {
     let (alice, bob, game) = alice_having_asked_bob(app.clone()).await;
     decline(app.clone(), &game.id, &bob.session_token).await;
 
-    // Declining releases Bob (DEL-3) but does nothing for Alice, who still
-    // created the game.
+    // Bob's decline does nothing for Alice, who still created the game.
     assert_refused(app.clone(), &alice.player_id, &[&game.id]).await;
 
     abort(app.clone(), &game.id, &alice.session_token).await;

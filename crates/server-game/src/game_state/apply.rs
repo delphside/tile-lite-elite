@@ -181,11 +181,11 @@ pub enum GameEvent {
 
 impl GameEvent {
     /// Whether the change is RET-3's activity, which the save records in
-    /// `games.last_activity_at`: a seat added, withdrawn, reordered, accepted,
-    /// or declined, or a keep on a waiting game (`KeepRequested` is only made
-    /// of one). Never a chat, a hide, a rename or
-    /// a reminder; and a move or the start belong to the games' own reading of
-    /// activity, which is the latest move.
+    /// `games.last_activity_at`: a seat added, withdrawn, reordered, accepted
+    /// or declined, or a keep on a waiting game (`KeepRequested` is only made of
+    /// one). Never a chat, a hide, a rename or a reminder; and a move or the
+    /// start belong to the games' own reading of activity, which is the latest
+    /// move.
     pub fn is_activity(&self) -> bool {
         matches!(
             self,
@@ -379,8 +379,8 @@ pub enum ApplyError {
     /// seat's addressee is another, or an emailed seat names no addressee.
     NotYourInvitation,
     /// The invitation's seat is no longer there to be had: it is held or in
-    /// play, or an emailed link's seat is no longer an emailed one still
-    /// `Invited` for whoever answers it (INV-3).
+    /// play, or a link's seat is not an emailed one still `Invited`, or is
+    /// addressed to another account (INV-3).
     InvitationNotAvailable,
     /// A change of the roster after the start.
     SeatChangeAfterStart(SeatChange),

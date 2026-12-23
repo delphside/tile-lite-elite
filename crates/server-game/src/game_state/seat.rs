@@ -58,8 +58,8 @@ pub enum Invitation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeatState {
     /// Pending: it might still be filled. `addressee` is the account a seat
-    /// by name is for; a seat by email or open to anybody has `None`, until a
-    /// verified address names an emailed one's (#439).
+    /// by name is for; a seat by email or open to anybody has `None`, until
+    /// #439 names an emailed seat's from a verified address.
     Invited {
         id: InvitationId,
         addressee: Option<PlayerId>,

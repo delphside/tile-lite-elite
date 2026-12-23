@@ -1734,6 +1734,23 @@ async fn an_addressed_seats_link_is_its_addressees_alone() {
             other => panic!("an invited seat, not {other:?}"),
         }
     }
+    let seen = |token: String| {
+        let (state, link) = (state.clone(), link.clone());
+        async move { read_json::<Preview>(preview(&state, Some(&token), &link).await).await }
+    };
+    assert_eq!(
+        seen(carol.session_token.clone()).await,
+        Preview::Yours {
+            game_id: game_id.clone(),
+            seat: seat_of_link
+        }
+    );
+    assert_eq!(
+        seen(dave.session_token.clone()).await,
+        Preview::Spent {
+            inviter: "Alice".to_string()
+        }
+    );
     refused(
         accept_link(&state, Some(&dave.session_token), &link).await,
         400,
@@ -1982,6 +1999,127 @@ async fn the_preview_says_yours_to_the_holder_whatever_the_games_status() {
             );
         }
     }
+}
+
+/// An invitation still waiting on its addressee opens as theirs only while the
+/// game is waiting: after an abort they are told of it, as anybody is.
+#[tokio::test]
+async fn the_preview_tells_an_addressee_that_the_game_was_aborted() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let bob = register_player(build_router(state.clone()), "Bob").await;
+    let game_id = create(
+        &state,
+        &alice.session_token,
+        vec![
+            human("Alice", SeatClaim::Creator),
+            human(
+                "Bob",
+                SeatClaim::Named {
+                    display_name: "Bob".to_string(),
+                },
+            ),
+        ],
+    )
+    .await;
+    let seat = seat_id(&state, &game_id, 1).await;
+    let invitation = invitation_of(&state, &game_id, seat).await;
+    let response = preview(&state, Some(&bob.session_token), &invitation).await;
+    assert_eq!(
+        read_json::<Preview>(response).await,
+        Preview::Yours {
+            game_id: game_id.clone(),
+            seat
+        }
+    );
+    accepted(send(&state, &alice.session_token, &game_id, M::Abort).await).await;
+    let response = preview(&state, Some(&bob.session_token), &invitation).await;
+    assert_eq!(
+        read_json::<Preview>(response).await,
+        Preview::Aborted {
+            inviter: "Alice".to_string()
+        }
+    );
+}
+
+/// Once the seat is withdrawn, by its player or by the creator, the account
+/// that accepted by its link is answered as anybody else is (INV-8).
+#[tokio::test]
+async fn a_link_whose_accepted_seat_was_withdrawn_answers_that_account_as_anybody() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let (a, c) = (&alice.session_token, &carol.session_token);
+
+    for (who, by) in [("her own withdrawal", c), ("the creator's", a)] {
+        for status in ["waiting", "active", "aborted"] {
+            let (game_id, seat, link) = game_with_a_link(&state, a).await;
+            taken(accept_link(&state, Some(c), &link).await).await;
+            accepted(send(&state, by, &game_id, M::SeatWithdrawn { seat }).await).await;
+            match status {
+                "waiting" => {}
+                "active" => start_with_a_bot(&state, a, &game_id).await,
+                _ => {
+                    accepted(send(&state, a, &game_id, M::Abort).await).await;
+                }
+            }
+            let inviter = "Alice".to_string();
+            let expected = match status {
+                "waiting" => Preview::Spent { inviter },
+                "active" => Preview::Started { inviter },
+                _ => Preview::Aborted { inviter },
+            };
+            for token in [Some(c.as_str()), None] {
+                let response = preview(&state, token, &link).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    read_json::<Preview>(response).await,
+                    expected,
+                    "{who}, {status}"
+                );
+            }
+        }
+    }
+}
+
+/// A seat that departed is still its player's, so the link opens the game for
+/// the account that accepted (INV-8), in play and once it is finished.
+#[tokio::test]
+async fn a_link_opens_the_game_for_the_account_that_accepted_and_then_left_it() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let (a, c) = (&alice.session_token, &carol.session_token);
+    let (game_id, seat, link) = game_with_a_link(&state, a).await;
+    taken(accept_link(&state, Some(c), &link).await).await;
+    // With a bot in the game, Carol's leaving does not end it.
+    start_with_a_bot(&state, a, &game_id).await;
+    let number = state
+        .read_game(&game_id)
+        .await
+        .unwrap()
+        .seat(SeatId(seat))
+        .unwrap()
+        .number;
+    accepted(send(&state, a, &game_id, M::ForceResign { seat: number }).await).await;
+
+    let yours = Preview::Yours {
+        game_id: game_id.clone(),
+        seat,
+    };
+    let game = state.read_game(&game_id).await.unwrap();
+    assert_eq!(game.status, api::GameStatus::Active);
+    assert!(game.seat(SeatId(seat)).unwrap().has_left());
+    drop(game);
+    let response = preview(&state, Some(c), &link).await;
+    assert_eq!(read_json::<Preview>(response).await, yours);
+    let response = preview(&state, None, &link).await;
+    assert_eq!(
+        read_json::<Preview>(response).await,
+        Preview::Started {
+            inviter: "Alice".to_string()
+        }
+    );
 }
 
 // ---- the open seats ------------------------------------------------------------------
