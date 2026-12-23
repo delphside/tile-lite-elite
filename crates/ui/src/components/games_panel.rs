@@ -5,7 +5,7 @@ use api::{CreateSeatRequest, SeatClaim, SeatKind};
 use dioxus::prelude::*;
 use game_wire::GameStatus;
 
-use crate::client::Client;
+use crate::client::{Client, use_held};
 use crate::components::name_input::NameAutocompleteInput;
 use crate::components::open_game::OpenGame;
 use crate::edition_label::edition_label;
@@ -295,7 +295,7 @@ pub fn GamesPanel(
     let is_loading = (client.is_loading)();
     let server_url = (client.server_url)();
     let token = client.token();
-    let mut drafting = use_signal(|| false);
+    let mut drafting = use_held(|| false);
     let chat_draft = use_signal(String::new);
     let mut include_creator = use_signal(|| true);
     let mut creator_position = use_signal(|| 0usize);

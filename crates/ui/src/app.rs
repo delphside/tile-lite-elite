@@ -22,6 +22,8 @@ const MAIN_CSS: Asset = asset!("/assets/styling/main.css");
 // `asset!` emits a hashed filename inside the bundle, so `file_server` serves a
 // real file before the fallback is reached and the bare path is never used.
 const FAVICON: Asset = asset!("/assets/favicon.ico");
+// Drawn by the same script as the favicon (#313).
+const BRAND_MARK: Asset = asset!("/assets/brand-mark.png");
 /// How often the background reconnect loop pings `/health` while the
 /// server is unreachable.
 const RECONNECT_POLL_SECS: u64 = 3;
@@ -557,12 +559,17 @@ pub fn RootApp() -> Element {
         } else {
             div { class: "app-shell",
                 header { class: "topbar",
-                    div { class: "topbar-brand",
-                        p { class: "topbar-kicker", "Tile Lite Elite" }
-                        p { class: "topbar-version",
-                            "client app {app_version} · api {api_version}"
-                            if let Some(server) = server_version {
-                                " · {server}"
+                    div { class: "topbar-product",
+                        // The name is beside it, so it says nothing of its own to a
+                        // screen reader.
+                        img { class: "topbar-mark", src: BRAND_MARK, alt: "" }
+                        div { class: "topbar-brand",
+                            p { class: "topbar-kicker", "Tile Lite Elite" }
+                            p { class: "topbar-version",
+                                "client app {app_version} · api {api_version}"
+                                if let Some(server) = server_version {
+                                    " · {server}"
+                                }
                             }
                         }
                     }

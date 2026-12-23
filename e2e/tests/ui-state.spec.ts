@@ -4,23 +4,13 @@ import { register, uniqueName } from './helpers';
 /// What the client shows must follow from what is *selected*, not from
 /// whatever a previous game happened to leave behind (#71).
 ///
-/// Today the client has no selection state: "which game is selected" is read
-/// back out of the loaded DTO (`selected_id: game().as_ref().map(...)` in
-/// `app.rs`), and the panes that depend on it are cleared by ten separate
-/// remembered calls to `reset_composer_state`, plus `clear_session_state`,
-/// plus an inline subset in `on_clear_staged`. Nothing forces a handler to
-/// make that call, and `on_remove_game` does not.
-///
-/// These tests state the rule from the outside instead: **after any event
-/// that changes which game is selected, every dependent pane matches the new
-/// selection — including when the new selection is nothing.** They are
-/// written against the intended behaviour, so a failure here is a finding
-/// about the code rather than about the test.
+/// These tests state the rule from the outside: **after any event that changes
+/// which game is selected, every dependent pane matches the new selection —
+/// including when the new selection is nothing.**
 
 // A played letter, as opposed to one staged this turn but not yet submitted.
-// The distinction matters: staged tiles render from `staged_placements`,
-// which `BoardView` takes independently of `game.board`, so they can outlive
-// the game they belong to.
+// The distinction matters: a staged tile is the client's own, and is drawn from
+// a different thing than the board the server sent.
 const PLAYED_TILE = '.board-cell .tile-face:not(.tile-face-staged)';
 const STAGED_TILE = '.tile-face-staged';
 const RACK_TILE = '.rack-tile';
@@ -142,11 +132,7 @@ async function stageOneTile(page: Page) {
   await expect(page.locator(STAGED_TILE)).toHaveCount(1);
 }
 
-// Fails today, on purpose: this is the intended behaviour, and #157 is the fix.
-// `fixme` rather than a deletion so the rule stays stated and turns itself on
-// when the handler lands — CI's e2e job runs on every push to main, and
-// deploy.sh judges that run, so a red suite here would block every release.
-test.fixme('aborting a game clears the move being composed', async ({ page }) => {
+test('aborting a game clears the move being composed', async ({ page }) => {
   test.slow();
   await register(page, uniqueName('abortstg'));
   await startBotGame(page);
@@ -156,18 +142,12 @@ test.fixme('aborting a game clears the move being composed', async ({ page }) =>
   await page.locator('.modal-card').getByRole('button', { name: 'Abort game' }).click();
   await expect(page.getByRole('button', { name: 'Remove', exact: true })).toBeVisible();
 
-  // A game that is over cannot have a move pending against it. The abort
-  // handler swaps the DTO through `apply_game_update`, which only compares
-  // versions — it never touches the composer — so the staged tile is left
-  // drawing on a board nobody can play.
+  // A game that is over cannot have a move pending against it (#157): a word
+  // stands only while its game is in play.
   await expect(page.locator(STAGED_TILE)).toHaveCount(0);
 });
 
-// Fails today, on purpose: this is the intended behaviour, and #157 is the fix.
-// `fixme` rather than a deletion so the rule stays stated and turns itself on
-// when the handler lands — CI's e2e job runs on every push to main, and
-// deploy.sh judges that run, so a red suite here would block every release.
-test.fixme('Remove after composing a move leaves nothing behind', async ({ page }) => {
+test('Remove after composing a move leaves nothing behind', async ({ page }) => {
   test.slow();
   await register(page, uniqueName('rmstage'));
   await startBotGame(page);

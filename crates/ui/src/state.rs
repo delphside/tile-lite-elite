@@ -177,6 +177,19 @@ pub struct Composition {
     pub exchange: Option<BTreeMap<usize, Tile>>,
 }
 
+/// The key of what the player is composing: the game open, and the seat they
+/// are acting for.
+pub fn current_key(
+    view: &GameView,
+    viewer: Option<&PlayerId>,
+    choice: Option<&SeatChoice>,
+) -> Option<CompositionKey> {
+    Some(CompositionKey {
+        game: view.game_id.clone(),
+        seat: acting_seat(view, viewer, choice)?,
+    })
+}
+
 /// Whether a composition still fits its game: the game is in play, every
 /// square it uses is empty on the board drawn, and every tile it uses is still
 /// in the seat's rack.
@@ -445,10 +458,7 @@ impl Screen {
         compositions: &HashMap<CompositionKey, Composition>,
     ) -> Self {
         let drawn = Drawn::new(view, playback);
-        let key = acting_seat(view, viewer, choice).map(|seat| CompositionKey {
-            game: view.game_id.clone(),
-            seat,
-        });
+        let key = current_key(view, viewer, choice);
         let composition = key
             .as_ref()
             .and_then(|key| live_composition(view, &drawn.board, key, compositions))
@@ -734,10 +744,8 @@ mod tests {
     fn the_key_names_the_selected_game_and_the_acting_seat() {
         let (a, b) = (id("a"), id("b"));
         let alice = player(ALICE);
-        let key_of = |selected, held, viewer| {
-            let view = current_view(selected, held)?;
-            Screen::new(view, viewer, None, None, &HashMap::new()).key
-        };
+        let key_of =
+            |selected, held, viewer| current_key(current_view(selected, held)?, viewer, None);
         let one = view("a", 1);
         let mut third = one.clone();
         third.seats[0].number = 3;

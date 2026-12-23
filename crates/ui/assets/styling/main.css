@@ -77,6 +77,20 @@ button:disabled {
     margin-bottom: 6px;
 }
 
+/* The mark beside the name. The name may wrap; the mark keeps its size. */
+.topbar-product {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.topbar-mark {
+    flex: none;
+    width: 36px;
+    height: 36px;
+}
+
 /* Brand block: the title with the running build/api version directly under it,
    so you can always tell which build is live (see app.rs). */
 .topbar-brand {
@@ -300,7 +314,7 @@ button:disabled {
 
 /* Which of the player's seats the rack below is, when they hold two. */
 .rack-owner {
-    margin: 0;
+    margin: 0 0 6px;
     font-size: 0.8rem;
     font-weight: 600;
 }
@@ -308,6 +322,7 @@ button:disabled {
 /* The rack of another seat the player holds: smaller, and a button that makes
    it the one played from. */
 .other-rack {
+    margin-top: 8px;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1759,6 +1774,17 @@ button:disabled {
     padding: 32px;
     background: var(--panel);
     box-shadow: var(--shadow);
+}
+
+.modal-close {
+    float: right;
+    min-width: 32px;
+    min-height: 32px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-size: 1rem;
+    cursor: pointer;
 }
 
 .modal-title {

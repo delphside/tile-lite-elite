@@ -11,7 +11,7 @@ use std::future::Future;
 
 use api::PlayerSessionDto;
 use api::game::{AcceptedDto, GameStateDto, GameSummaryDto, OpenSeatDto};
-use dioxus::core::spawn_forever;
+use dioxus::core::{ScopeId, spawn_forever};
 use dioxus::prelude::*;
 use game_wire::{
     GameId, GameLink, GameMessage, GameUpdate, GameView, PlayerId, SeatId, game_from_dto,
@@ -22,7 +22,7 @@ use crate::app::{Failure, get, mark_offline, post, sleep_ms};
 use crate::components::games_panel::CustomGameSubmission;
 use crate::compose::{RackTile, in_order, move_in_order, rack_tiles, shuffle};
 use crate::link::{StreamEnd, WebLink, refusal_sentence, unreadable};
-use crate::seats::{GameList, hide_messages};
+use crate::seats::{GameList, hide_messages, seats_of};
 use crate::state::{
     Composition, CompositionKey, Drawn, MOVE_HOLD_MS, Playback, Screen, SeatChoice, current_view,
     drop_ended, seats_held_by, should_apply_update,
@@ -68,25 +68,32 @@ pub struct Client {
     pub error_message: Signal<Option<String>>,
 }
 
-/// Makes the client, for as long as the calling component lives.
+/// A signal that a request may still write to after the component that made it
+/// has gone: [`Client::run`]'s tasks outlive their caller, so what they write
+/// belongs to the app as a whole.
+pub fn use_held<T: 'static>(value: impl FnOnce() -> T) -> Signal<T> {
+    use_hook(|| Signal::new_in_scope(value(), ScopeId::ROOT))
+}
+
+/// Makes the client.
 pub fn use_client(server_url: impl FnOnce() -> String) -> Client {
     Client {
-        server_url: use_signal(server_url),
-        session: use_signal(|| None),
-        games: use_signal(GameList::default),
-        selected: use_signal(|| None),
-        cache: use_signal(|| None),
-        compositions: use_signal(HashMap::new),
-        playback: use_signal(|| None),
-        stepping: use_signal(|| false),
-        seat_choice: use_signal(|| None),
-        rack_orders: use_signal(HashMap::new),
-        drag: use_signal(|| None),
-        dictionaries: use_signal(HashMap::new),
-        dictionaries_asked_for: use_signal(HashSet::new),
-        is_loading: use_signal(|| false),
-        info_message: use_signal(|| Some("Loading games from server...".to_string())),
-        error_message: use_signal(|| None),
+        server_url: use_held(server_url),
+        session: use_held(|| None),
+        games: use_held(GameList::default),
+        selected: use_held(|| None),
+        cache: use_held(|| None),
+        compositions: use_held(HashMap::new),
+        playback: use_held(|| None),
+        stepping: use_held(|| false),
+        seat_choice: use_held(|| None),
+        rack_orders: use_held(HashMap::new),
+        drag: use_held(|| None),
+        dictionaries: use_held(HashMap::new),
+        dictionaries_asked_for: use_held(HashSet::new),
+        is_loading: use_held(|| false),
+        info_message: use_held(|| Some("Loading games from server...".to_string())),
+        error_message: use_held(|| None),
     }
 }
 
@@ -532,10 +539,9 @@ impl Client {
         });
     }
 
-    /// Follows an invitation's link: claims it, which makes the seat the
-    /// visitor's to answer and answers nothing (INV-5). Says which seat of
-    /// which game.
-    pub async fn claim(self, invitation: &str) -> Result<(GameId, SeatId), String> {
+    /// Claims an invitation's link, which makes the seat the visitor's to
+    /// answer and answers nothing (INV-5). Says which seat of which game.
+    async fn claim(self, invitation: &str) -> Result<(GameId, SeatId), String> {
         let claimed: AcceptedDto = post(
             &self.url(&format!("/invitations/{invitation}/claim")),
             self.token().as_deref(),
@@ -545,32 +551,62 @@ impl Client {
         .map_err(|failure| failure.sentence())?;
         let view = game_from_dto(&claimed.game).map_err(|error| unreadable(&error).sentence())?;
         let viewer = self.viewer();
-        crate::seats::seats_of(&view)
+        seats_of(&view)
             .into_iter()
             .find(|seat| seat.invites(viewer.as_ref()))
             .map(|seat| (view.game_id, seat.id))
             .ok_or_else(|| "This invitation is no longer available.".to_string())
     }
 
-    /// Claims an invitation's link and takes its seat. `on_taken` runs once
-    /// the seat is had.
-    pub fn accept_link(self, invitation: String, on_taken: impl FnOnce() + 'static) {
+    /// Answers the invitation behind a link, claiming the link first if it is
+    /// not yet the player's. `on_claimed` is told the seat once it is theirs,
+    /// so that an answer which then fails can be given again; `on_done` runs
+    /// once the whole answer is in.
+    pub fn answer_link(
+        self,
+        link: Link,
+        answer: LinkAnswer,
+        on_claimed: impl FnOnce(GameId, SeatId) + 'static,
+        on_done: impl FnOnce() + 'static,
+    ) {
         self.run(async move {
-            let (game, seat) = self.claim(&invitation).await?;
-            self.accepted(&game, seat).await?;
-            on_taken();
+            let (game, seat) = match link {
+                Link::Claimed(game, seat) => (game, seat),
+                Link::Unclaimed(invitation) => {
+                    let (game, seat) = self.claim(&invitation).await?;
+                    on_claimed(game.clone(), seat);
+                    (game, seat)
+                }
+            };
+            match answer {
+                LinkAnswer::Accept => self.accepted(&game, seat).await?,
+                LinkAnswer::Decline => {
+                    self.submit(&game, GameMessage::InvitationDeclined { seat })
+                        .await?;
+                    self.load_games().await?;
+                }
+                LinkAnswer::Later => self.load_games().await?,
+            }
+            on_done();
             Ok(())
         });
     }
+}
 
-    /// Takes a seat whose link the player has already claimed.
-    pub fn accept_claimed(self, game: GameId, seat: SeatId, on_taken: impl FnOnce() + 'static) {
-        self.run(async move {
-            self.accepted(&game, seat).await?;
-            on_taken();
-            Ok(())
-        });
-    }
+/// The invitation behind a link, before and after it is the player's.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Link {
+    Unclaimed(String),
+    Claimed(GameId, SeatId),
+}
+
+/// What a visitor says to the invitation behind a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkAnswer {
+    Accept,
+    Decline,
+    /// It waits in their list of invitations.
+    Later,
 }
 
 // ----- composing --------------------------------------------------------------

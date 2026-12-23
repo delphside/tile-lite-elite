@@ -5,7 +5,7 @@ use dioxus::prelude::*;
 use game_wire::{GameId, SeatId};
 
 use crate::app::{Failure, get, invite_id_from_url, strip_invite_from_url};
-use crate::client::Client;
+use crate::client::{Client, Link, LinkAnswer, use_held};
 use crate::edition_label::edition_label;
 
 /// The invitation whose link opened the app, until it is answered or put away.
@@ -13,25 +13,34 @@ use crate::edition_label::edition_label;
 pub struct Invitation {
     id: Signal<Option<String>>,
     preview: Signal<Option<Result<InvitationPreviewDto, String>>>,
+    /// The seat, once this page has claimed the link for the visitor.
+    claimed: Signal<Option<(GameId, SeatId)>>,
 }
 
 /// Reads the link's invitation, and again when somebody signs in: the server
 /// tells only a signed-in visitor that the seat is already theirs.
 pub fn use_invitation(client: Client) -> Invitation {
-    let id = use_signal(invite_id_from_url);
-    let mut preview = use_signal(|| None);
+    let id = use_held(invite_id_from_url);
+    let mut preview = use_held(|| None);
+    let mut claimed = use_held(|| None);
     let token = use_memo(move || client.token());
     use_effect(move || {
         let (Some(id), token) = (id(), token()) else {
             return;
         };
+        // Whoever claimed it here may not be who is signed in now.
+        claimed.set(None);
         spawn(async move {
             let url = format!("{}/invitations/{id}/preview", client.server_url.peek());
             let answer: Result<InvitationPreviewDto, Failure> = get(&url, token.as_deref()).await;
             preview.set(Some(answer.map_err(|failure| failure.sentence())));
         });
     });
-    Invitation { id, preview }
+    Invitation {
+        id,
+        preview,
+        claimed,
+    }
 }
 
 impl Invitation {
@@ -47,6 +56,19 @@ impl Invitation {
                 ),
             }),
             Err(error) => Some(error.clone()),
+        }
+    }
+
+    /// The invitation as the server is to be told of it.
+    fn link(&self, id: &str, preview: &InvitationPreviewDto) -> Link {
+        if let Some((game, seat)) = (self.claimed)() {
+            return Link::Claimed(game, seat);
+        }
+        match preview {
+            InvitationPreviewDto::Yours { game_id, seat } => {
+                Link::Claimed(GameId(game_id.clone()), SeatId(*seat))
+            }
+            _ => Link::Unclaimed(id.to_string()),
         }
     }
 
@@ -83,10 +105,11 @@ fn unavailable(preview: &InvitationPreviewDto) -> Option<String> {
     }
 }
 
-/// Asks a signed-in visitor whether to take the seat. It is the one place they
-/// can back out, including where somebody else's account was already signed in
-/// on this browser: nothing proves the visitor is the person who was emailed,
-/// so the link is claimed only when they say so.
+/// Asks a signed-in visitor what they say to the invitation. Nothing proves
+/// the visitor is the person who was emailed, and somebody else's account may
+/// be signed in on this browser, so the link is claimed only by an answer, and
+/// closing the page sends nothing (71-07, *The page behind an invitation
+/// link*).
 #[component]
 pub fn InvitationPage(client: Client, invitation: Invitation) -> Element {
     let (Some(id), Some(_)) = ((invitation.id)(), client.token()) else {
@@ -100,39 +123,67 @@ pub fn InvitationPage(client: Client, invitation: Invitation) -> Element {
         Some(Err(error)) => put_away_only(invitation, &error),
         Some(Ok(preview)) => match unavailable(&preview) {
             Some(why) => put_away_only(invitation, &why),
-            None => rsx! {
-                h2 { class: "modal-title", "Game invitation" }
-                p { class: "modal-copy", "{invites_you(&preview)}." }
-                if let InvitationPreviewDto::Open { variant, seats_filled, seats_total, .. } = &preview {
-                    p { class: "modal-copy",
-                        "{edition_label(variant)}, {seats_filled} of {seats_total} seats taken."
-                    }
-                }
-                if let Some(error) = (client.error_message)() {
-                    p { class: "error-banner", "{error}" }
-                }
-                div { class: "modal-actions",
-                    button {
-                        class: "toggle-button toggle-button-muted",
-                        onclick: move |_| invitation.put_away(),
-                        "Not now"
-                    }
-                    button {
-                        class: "toggle-button",
-                        disabled: is_loading,
-                        onclick: move |_| {
-                            let done = move || invitation.put_away();
-                            match &preview {
-                                InvitationPreviewDto::Yours { game_id, seat } => {
-                                    client.accept_claimed(GameId(game_id.clone()), SeatId(*seat), done)
-                                }
-                                _ => client.accept_link(id.clone(), done),
-                            }
+            None => {
+                let link = invitation.link(&id, &preview);
+                // Once it is theirs it waits in their list whatever they do
+                // here, so there is nothing to put off.
+                let is_unclaimed = matches!(link, Link::Unclaimed(_));
+                let answer = move |answer| {
+                    client.answer_link(
+                        link.clone(),
+                        answer,
+                        move |game, seat| {
+                            let mut claimed = invitation.claimed;
+                            claimed.set(Some((game, seat)));
                         },
-                        "Accept"
+                        move || invitation.put_away(),
+                    )
+                };
+                let (accept, decline, later) = (answer.clone(), answer.clone(), answer);
+                rsx! {
+                    button {
+                        class: "modal-close",
+                        r#type: "button",
+                        title: "Close without answering",
+                        aria_label: "Close without answering",
+                        onclick: move |_| invitation.put_away(),
+                        "✕"
+                    }
+                    h2 { class: "modal-title", "Game invitation" }
+                    p { class: "modal-copy", "{invites_you(&preview)}." }
+                    if let InvitationPreviewDto::Open { variant, seats_filled, seats_total, .. } = &preview {
+                        p { class: "modal-copy",
+                            "{edition_label(variant)}, {seats_filled} of {seats_total} seats taken."
+                        }
+                    }
+                    if let Some(error) = (client.error_message)() {
+                        p { class: "error-banner", "{error}" }
+                    }
+                    div { class: "modal-actions",
+                        if is_unclaimed {
+                            button {
+                                class: "toggle-button toggle-button-muted",
+                                disabled: is_loading,
+                                title: "Keep it in your list of invitations",
+                                onclick: move |_| later(LinkAnswer::Later),
+                                "Decide later"
+                            }
+                        }
+                        button {
+                            class: "toggle-button toggle-button-muted",
+                            disabled: is_loading,
+                            onclick: move |_| decline(LinkAnswer::Decline),
+                            "Decline"
+                        }
+                        button {
+                            class: "toggle-button",
+                            disabled: is_loading,
+                            onclick: move |_| accept(LinkAnswer::Accept),
+                            "Accept"
+                        }
                     }
                 }
-            },
+            }
         },
     };
     rsx! {
