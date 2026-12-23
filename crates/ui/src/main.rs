@@ -2,6 +2,8 @@ use dioxus::prelude::*;
 mod app;
 mod client_rules;
 mod components;
+#[allow(dead_code)] // wired in with the screens
+mod compose;
 #[cfg(not(target_arch = "wasm32"))]
 mod config;
 mod edition_label;

@@ -250,7 +250,7 @@ fn cell_is_empty(board: &BoardState, cell: usize) -> bool {
 /// Whether the rack has all these tiles at once. A blank counts as a blank,
 /// whatever it stands for.
 fn rack_holds(rack: &Rack, tiles: impl Iterator<Item = Tile>) -> bool {
-    let mut left = rack.clone();
+    let mut left = *rack;
     for tile in tiles {
         let count = match tile {
             Tile::Blank { .. } => &mut left.blanks,
@@ -338,7 +338,7 @@ impl Drawn {
                 playback.shown.min(view.moves.len())
             });
         let unshown = &view.moves[shown..];
-        let mut board = view.board.clone();
+        let mut board = view.board;
         if !unshown.is_empty() {
             let bare = BoardState::new(&view.variant.rules());
             for position in unshown.iter().flat_map(|m| &m.positions) {
@@ -950,7 +950,7 @@ mod tests {
         game.winner_seat = Some(0);
 
         let cat: Vec<_> = (7..10).map(|x| Position::new(x, 7)).collect();
-        let s = vec![Position::new(10, 7)];
+        let s = [Position::new(10, 7)];
         for (shown, board, scores, marked, on_turn) in [
             (0, bare, [0, 0], &[][..], 0),
             (1, after_cat, [10, 0], &cat[..], 1),
