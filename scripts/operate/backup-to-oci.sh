@@ -54,8 +54,13 @@ Exits 75 (a blip: try again later) when the lock is not free within the wait.
 
 On success, records the time in ~/.tile-lite-elite-last-backup, which
 the disk timer posts as JobAgeHours job=backup, and posts JobSucceeded.
-Only warns (exit 0) when the backup uploaded but either step failed:
-  -> "warning: backup uploaded but its time was not recorded in <file>; the alarm will fire"
+
+Exits 3 (completed with errors) when the backup uploaded but its time
+could not be recorded; JobSucceeded is still posted:
+  -> "error: backup uploaded but its time was not recorded in <file>, ..."
+
+Only warns (exit 0) when the backup uploaded and was recorded but
+JobSucceeded did not post:
   -> "warning: backup uploaded but JobSucceeded did not post"
 EOF
   exit 0
@@ -127,14 +132,18 @@ echo "uploaded db-$STAMP.sqlite3.gz ($SIZE bytes)"
 # The time of this success goes in ~/.tile-lite-elite-last-backup, and the disk
 # timer posts its age as `JobAgeHours job=backup` (post-disk-metrics.sh). The
 # alarm is that age over a threshold, so it watches for **absence of success**
-# rather than for a failure message: this script crashing, the timer never being
-# enabled or the host being down all leave the age growing, and none of them
-# would ever send a failure. Every earlier exit above is a failure and records
-# nothing. `JobSucceeded` is still posted, as the history of each run in Metrics
-# Explorer; no alarm reads it.
+# rather than for a failure message: this script crashing or the timer never
+# being enabled leaves the age growing, and neither would ever send a failure. A
+# host that is down posts no age at all, which *disk timer stopped* catches.
+# Every earlier exit above is a failure and records nothing. `JobSucceeded` is
+# the history of each run in Metrics Explorer; the alarms read the age.
 LAST="$HOME/.tile-lite-elite-last-backup"
 # Written beside and renamed, so the disk timer never reads half a number.
-{ date -u +%s > "$LAST.new" && mv "$LAST.new" "$LAST"; } \
-  || echo "warning: backup uploaded but its time was not recorded in $LAST; the alarm will fire" >&2
+STATUS=0   # becomes 3: uploaded, but the time was not recorded
+if ! { date -u +%s > "$LAST.new" && mv "$LAST.new" "$LAST"; }; then
+  echo "error: backup uploaded but its time was not recorded in $LAST, so the alarm will fire; fix the file, then run sudo systemctl start tile-lite-elite-backup.service" >&2
+  STATUS=3
+fi
 "$HERE/post-metric.sh" JobSucceeded 1 job=backup \
   || echo "warning: backup uploaded but JobSucceeded did not post" >&2
+exit "$STATUS"

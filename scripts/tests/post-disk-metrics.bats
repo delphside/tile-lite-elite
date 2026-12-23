@@ -143,10 +143,21 @@ job_age() { grep "^JobAgeHours .* job=$1\$" "$D/posts"; }
   assert_equal "$(job_age backup)" "JobAgeHours 0.0 job=backup"
 }
 
-@test "a recorded time in the future posts 0.0, not a negative age" {
+@test "a recorded time later than now posts 9999 with a warning, not an age held at zero" {
   job_seconds_ago backup -600
   disk
-  assert_equal "$(job_age backup)" "JobAgeHours 0.0 job=backup"
+  assert_success
+  assert_output --partial "later than now"
+  assert_equal "$(job_age backup)" "JobAgeHours 9999 job=backup"
+}
+
+@test "a record with a leading zero is read as decimal, and every age still posts" {
+  printf '0%s\n' $(( NOW - 3600 )) > "$D/.tile-lite-elite-last-backup"
+  disk
+  assert_success
+  assert_equal "$(job_age backup)" "JobAgeHours 1.0 job=backup"
+  run grep -c '^RestoreDrillAgeDays' "$D/posts"
+  assert_output 1
 }
 
 # The existence case for the jobs: a rebuilt host, or one where a job never ran.

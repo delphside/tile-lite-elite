@@ -23,9 +23,10 @@
 #       1 the validator reported exceptions, or failed (the report is appended to
 #         the exceptions file and printed; nothing is recorded or posted, which
 #         is what makes the alarm fire);
-#       2 a clean run whose time could not be recorded (the post is still tried);
-#       otherwise a clean run whose post failed exits with post-metric.sh's own
-#       status (1, 2, 64 or 75).
+#       3 completed with errors: a clean run whose time could not be recorded
+#         (the post is still tried, and its own failure does not hide this);
+#       otherwise a clean run, recorded, whose post failed exits with
+#       post-metric.sh's own status (1, 2, 64 or 75).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -44,18 +45,18 @@ if journalctl CONTAINER_TAG=tle-server -o cat --since "$SINCE" \
   # Written beside and renamed, so the disk timer never reads half a number. A
   # failure to record makes the alarm fire as the age grows; it fails the run
   # too, so it shows in the unit's status.
-  RECORDED=0
-  { date -u +%s > "$LAST.new" && mv "$LAST.new" "$LAST"; } || {
-    echo "error: clean run, but its time was not recorded in $LAST; the alarm will fire" >&2
-    RECORDED=2
-  }
+  if ! { date -u +%s > "$LAST.new" && mv "$LAST.new" "$LAST"; }; then
+    echo "error: clean run, but its time was not recorded in $LAST, so the alarm will fire; fix the file, then run sudo systemctl start tile-lite-elite-log-check.service" >&2
+    "$HERE/post-metric.sh" JobSucceeded 1 job=logcheck || true
+    exit 3
+  fi
   # A failed post fails the run, so it shows in the unit's status.
   "$HERE/post-metric.sh" JobSucceeded 1 job=logcheck
-  exit "$RECORDED"
+  exit 0
 fi
 
-# A dirty run appends the whole report and does **not** post the metric, which
-# is what makes the alarm fire. The exceptions accumulate here rather than being
+# A dirty run appends the whole report and records no time, so the age grows
+# and the alarm fires. The exceptions accumulate here rather than being
 # mailed: a channel that fires rarely and is read never is not a control, and
 # `status.sh` surfaces a non-empty file where somebody is already looking.
 {

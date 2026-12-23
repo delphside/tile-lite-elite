@@ -93,12 +93,13 @@ backup() {  # [PAR_URL]
   assert [ -s "$D/.tile-lite-elite-last-backup" ]
 }
 
-@test "a time that cannot be recorded warns that the alarm will fire, and still posts" {
+@test "a time that cannot be recorded exits 3, says the alarm will fire, and still posts" {
   tools ok 0 0
   mkdir "$D/.tile-lite-elite-last-backup.new"
   backup "https://example.invalid/p/x/o/"
-  assert_success
+  assert_equal "$status" 3
   assert_output --partial "not recorded"
+  assert_output --partial "systemctl start tile-lite-elite-backup.service"
   assert_output --partial "the alarm will fire"
   assert [ ! -e "$D/.tile-lite-elite-last-backup" ]
   assert_equal "$(cat "$D/posts")" "JobSucceeded 1 job=backup"

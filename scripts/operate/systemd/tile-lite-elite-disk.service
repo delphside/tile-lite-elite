@@ -1,7 +1,8 @@
 # The disk figure and the ages of the slow jobs (#224 R1, R2): posts
 # DiskFreePercent, JobAgeHours for the backup and the log check, and
 # RestoreDrillAgeDays to OCI Monitoring through post-metric.sh. On its own timer,
-# apart from the nightly jobs, so neither silences the other's alarm.
+# apart from the nightly jobs, so they stopping does not silence the disk alarm;
+# this timer stopping silences all four, which *disk timer stopped* watches.
 #
 # Installed in /opt/tile-lite-elite/ with post-metric.sh, which it calls, and
 # needs the OCI SDK, which the ~/oci/ virtualenv carries.

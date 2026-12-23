@@ -43,13 +43,21 @@ nightly() { run env PATH="$D/bin:$PATH" bash "$D/ops/check-log-hygiene-nightly.s
   assert [ "$RECORDED" -le "$(date -u +%s)" ]
 }
 
-@test "a clean run whose time cannot be recorded exits 2 and still posts" {
+@test "a clean run whose time cannot be recorded exits 3, names the rerun, and still posts" {
   : > "$D/journal"
   mkdir "$D/.tile-lite-elite-last-logcheck.new"
   nightly
-  assert_equal "$status" 2
+  assert_equal "$status" 3
   assert_output --partial "not recorded"
+  assert_output --partial "systemctl start tile-lite-elite-log-check.service"
   assert_equal "$(cat "$D/posts")" "JobSucceeded 1 job=logcheck"
+}
+
+@test "a record and a post that both fail still exit 3, not the post's status" {
+  : > "$D/journal"
+  mkdir "$D/.tile-lite-elite-last-logcheck.new"
+  POST_EXIT=2 nightly
+  assert_equal "$status" 3
 }
 
 @test "a clean run whose post fails still records the time" {

@@ -3,7 +3,9 @@
 # #224 R1 and R2).
 #
 # Run every 15 minutes by tile-lite-elite-disk.timer, on a timer of its own so
-# that the nightly units dying does not silence the disk alarm, and the reverse.
+# that the nightly units dying does not silence the disk alarm. The reverse does
+# not hold: every alarm on these four reads this timer's posts, so its own
+# absence alarm, *disk timer stopped*, is what watches it.
 # Four posts, all through post-metric.sh:
 #
 #   DiskFreePercent mount=/    the free share of the filesystem, 0 to 100
@@ -15,14 +17,13 @@
 # job records the time of its success on the host, this timer posts how old that
 # record is, and the alarm is a threshold on the age. OCI's absence alarms do not
 # work for a daily job: an interval longer than 24 hours is not valid, and
-# `[24h]` with `absent(3d)` returned no data on production (#608's R1 rows). This
-# timer's own absence alarm, *disk timer stopped*, covers it stopping.
+# `[24h]` with `absent(3d)` returned no data on production (#608's R1 rows).
 #
 # With no record, as on a rebuilt host, an age posts 9999, so its alarm fires
-# instead of staying silent. An unreadable record is treated the same way, with a
-# warning. The job ages are in hours to one decimal, so an alarm with a threshold
-# in whole hours fires within six minutes of passing it; the drill's is in whole
-# days.
+# instead of staying silent. A record that is not epoch seconds, or is later than
+# now, is treated the same way, with a warning: a clock that has gone back must
+# not hold an age at zero. The job ages are in hours to one decimal; the drill's
+# is in whole days.
 #
 # Every post is attempted whatever the others do, so one failing cannot hide
 # another.
@@ -63,7 +64,7 @@ FREE="$(df --output=avail,size -B1 "$MOUNT" 2>/dev/null \
 [[ -n "$FREE" ]] || { echo "error: cannot read free space for $MOUNT" >&2; exit 2; }
 
 # Seconds since the epoch time recorded in file $1, or nothing where there is no
-# readable record. A time in the future counts as now.
+# usable record.
 age_seconds() {
   local file="$1" recorded
   [[ -r "$file" ]] || return 0
@@ -72,8 +73,12 @@ age_seconds() {
     echo "warning: $file does not hold epoch seconds; posting $NO_RECORD" >&2
     return 0
   fi
-  local age=$(( NOW - recorded ))
-  (( age >= 0 )) || age=0
+  # 10#: a leading zero must not make bash read the number as octal.
+  local age=$(( NOW - 10#$recorded ))
+  if (( age < 0 )); then
+    echo "warning: $file holds a time later than now; posting $NO_RECORD" >&2
+    return 0
+  fi
   echo "$age"
 }
 
