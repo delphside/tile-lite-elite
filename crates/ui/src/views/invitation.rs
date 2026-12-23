@@ -9,13 +9,21 @@ use crate::app::{Failure, invite_id_from_url, sleep_ms, strip_invite_from_url};
 use crate::client::{Client, use_held};
 use crate::edition_label::edition_label;
 
-/// What a link is to the visitor following it.
+/// Where a link leads the visitor following it.
+#[derive(Debug, Clone, PartialEq)]
+enum Destination {
+    /// The invitation's page, which shows this.
+    Page(Found),
+    /// The game the account signed in holds a seat in, having accepted the
+    /// invitation (INV-8).
+    Game(GameId),
+}
+
+/// What the invitation's page shows.
 #[derive(Debug, Clone, PartialEq)]
 enum Found {
     /// An invitation anybody holding the link may answer.
     Offer(Offer),
-    /// The account signed in has accepted it, and holds a seat in this game.
-    Held(GameId),
     /// Why the invitation can no longer be answered. Never who answered it
     /// (INV-8).
     Unavailable(String),
@@ -40,9 +48,9 @@ impl Offer {
     }
 }
 
-impl From<InvitationPreviewDto> for Found {
+impl From<InvitationPreviewDto> for Destination {
     fn from(preview: InvitationPreviewDto) -> Self {
-        match preview {
+        let found = match preview {
             InvitationPreviewDto::Open {
                 inviter,
                 invited_email,
@@ -50,25 +58,26 @@ impl From<InvitationPreviewDto> for Found {
                 seats_filled,
                 seats_total,
                 ..
-            } => Self::Offer(Offer {
+            } => Found::Offer(Offer {
                 inviter,
                 invited: invited_email,
                 variant,
                 seats_filled,
                 seats_total,
             }),
-            InvitationPreviewDto::Yours { game_id, .. } => Self::Held(GameId(game_id)),
-            InvitationPreviewDto::Spent { inviter } => Self::Unavailable(format!(
+            InvitationPreviewDto::Yours { game_id, .. } => return Self::Game(GameId(game_id)),
+            InvitationPreviewDto::Spent { inviter } => Found::Unavailable(format!(
                 "This invitation from {inviter} is no longer available: it has been used or \
                  withdrawn."
             )),
             InvitationPreviewDto::Aborted { inviter } => {
-                Self::Unavailable(format!("{inviter}'s game has been called off."))
+                Found::Unavailable(format!("{inviter}'s game has been called off."))
             }
             InvitationPreviewDto::Started { inviter } => {
-                Self::Unavailable(format!("{inviter}'s game has already started."))
+                Found::Unavailable(format!("{inviter}'s game has already started."))
             }
-        }
+        };
+        Self::Page(found)
     }
 }
 
@@ -92,11 +101,18 @@ pub struct Invitation {
 
 /// Reads the link's invitation once it is known whether anybody is signed in,
 /// and again when that changes: the server tells only a signed-in visitor that
-/// they have accepted it. While the server is away or busy it is asked again.
+/// they have accepted it, and their link then opens the game (INV-8). While the
+/// server is away or busy it is asked again.
 pub fn use_invitation(client: Client, is_session_known: Signal<bool>) -> Invitation {
     let id = use_held(invite_id_from_url);
     let mut found = use_held(|| None);
     let signing_in = use_held(|| None);
+    let invitation = Invitation {
+        client,
+        id,
+        found,
+        signing_in,
+    };
     let token = use_memo(move || client.token());
     // Setting a signal to what it holds already wakes its readers; a memo does
     // not pass that on.
@@ -115,20 +131,22 @@ pub fn use_invitation(client: Client, is_session_known: Signal<bool>) -> Invitat
             loop {
                 let answer = client.preview(&link).await;
                 let retry_ms = answer.as_ref().err().and_then(Failure::retry_ms);
-                let answer = answer.map(Found::from);
-                found.set(Some(answer.map_err(|failure| failure.sentence())));
+                let answer = match answer.map(Destination::from) {
+                    Ok(Destination::Game(game)) => {
+                        client.select(game);
+                        return invitation.put_away();
+                    }
+                    Ok(Destination::Page(shown)) => Ok(shown),
+                    Err(failure) => Err(failure.sentence()),
+                };
+                found.set(Some(answer));
                 let Some(retry_ms) = retry_ms else { return };
                 sleep_ms(retry_ms).await;
             }
         });
         reading.set(Some(task));
     });
-    Invitation {
-        client,
-        id,
-        found,
-        signing_in,
-    }
+    invitation
 }
 
 impl Invitation {
@@ -250,19 +268,6 @@ pub fn InvitationPage(
         Some(Ok(Found::Declined)) => rsx! {
             p { class: "modal-copy", "You have declined this invitation." }
         },
-        Some(Ok(Found::Held(game))) => rsx! {
-            p { class: "modal-copy", "You have already accepted this invitation." }
-            div { class: "modal-choices",
-                button {
-                    class: "toggle-button",
-                    onclick: move |_| {
-                        client.select(game.clone());
-                        invitation.put_away();
-                    },
-                    "Open the game"
-                }
-            }
-        },
         Some(Ok(Found::Offer(offer))) => rsx! {
             p { class: "modal-copy", "{offer.invites()}." }
             p { class: "modal-copy",
@@ -351,8 +356,8 @@ mod tests {
                 seats_total: 2,
                 invited_email: invited_email.map(String::from),
             };
-            match Found::from(preview) {
-                Found::Offer(offer) => offer.invites(),
+            match Destination::from(preview) {
+                Destination::Page(Found::Offer(offer)) => offer.invites(),
                 found => panic!("not an offer: {found:?}"),
             }
         };
@@ -368,8 +373,8 @@ mod tests {
     #[test]
     fn a_link_that_cannot_be_answered_says_why_and_never_who() {
         let inviter = String::from("Alice");
-        let unavailable = |why: &str| Found::Unavailable(why.into());
-        for (preview, found) in [
+        let unavailable = |why: &str| Destination::Page(Found::Unavailable(why.into()));
+        for (preview, leads_to) in [
             (
                 InvitationPreviewDto::Spent {
                     inviter: inviter.clone(),
@@ -394,10 +399,10 @@ mod tests {
                     game_id: "g".into(),
                     seat: 2,
                 },
-                Found::Held(GameId("g".into())),
+                Destination::Game(GameId("g".into())),
             ),
         ] {
-            assert_eq!(Found::from(preview), found);
+            assert_eq!(Destination::from(preview), leads_to);
         }
     }
 }

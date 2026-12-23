@@ -156,10 +156,9 @@ test('a used link says so at once, and opens for the account that accepted it', 
 
   await button(page, 'Log in').click();
   await stub.signInHere(page, 'bob');
-  await expect(card(page)).toContainText('You have already accepted this invitation.');
-  await button(page, 'Open the game').click();
   await expect(card(page)).toHaveCount(0);
   await expect(row(page, 'Bob')).toContainText('(you)');
+  expect(new URL(page.url()).search).toBe('');
 
   await logOut(page);
   await stub.signInHere(page, 'carol');
@@ -207,9 +206,61 @@ test('a link opens the game for the account that accepted it, once started', asy
   await expect(card(page)).toContainText("Alice's game has already started.");
   await button(page, 'Log in').click();
   await stub.signInHere(page, 'bob');
-  await button(page, 'Open the game').click();
   await expect(page.locator('.rack-tile')).toHaveCount(4);
+  await expect(card(page)).toHaveCount(0);
 });
+
+test('a link opens its game, and not the latest, for the player who accepted it', async ({
+  page,
+  stub,
+}) => {
+  const latest = waiting({ id: 'b', creator: 'carol' });
+  latest.seats = [
+    { id: 1, state: 'claimed', player: 'carol' },
+    { id: 2, state: 'claimed', player: 'bob' },
+  ];
+  // The list's first game is the latest, which signing in opens.
+  await stub.put(latest);
+  await stub.put(accepted('bob'));
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await expect(row(page, 'Carol')).toBeVisible();
+  await stub.followLink(page, 'link');
+  await expect(row(page, 'Alice')).toBeVisible();
+  await expect(card(page)).toHaveCount(0);
+  expect(new URL(page.url()).search).toBe('');
+  await expect(row(page, 'Carol')).toHaveCount(0);
+  expect(await stub.said()).toEqual([]);
+});
+
+for (const player of ['bob', undefined]) {
+  const as = player ? 'signed in' : 'on signing in';
+
+  test(`a link whose accept fails ${as} can be accepted again`, async ({ page, stub }) => {
+    await stub.put(emailed());
+    await stub.link(LINK);
+    if (player) await stub.signIn(page, player);
+    await stub.followLink(page, 'link');
+    await stub.answer({
+      on: 'accept',
+      refuse: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
+    });
+    if (player) {
+      await button(page, 'Accept as Bob').click();
+    } else {
+      await button(page, 'Accept').click();
+      await stub.signInHere(page, 'bob');
+    }
+    await expect(card(page).locator('.error-banner')).toContainText('The server is busy');
+
+    await stub.answer({ on: 'accept', then: accepted('bob') });
+    await button(page, 'Accept as Bob').click();
+    await expect(card(page)).toHaveCount(0);
+    await expect(row(page, 'Bob')).toContainText('(you)');
+    const said = { player: 'bob', accept: 'link' };
+    expect((await stub.log()).messages).toEqual([said, said]);
+  });
+}
 
 test('a link read while the server is away, then busy, is read again', async ({
   page,
