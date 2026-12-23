@@ -530,7 +530,10 @@ impl Client {
             return;
         };
         self.run(async move {
-            let view = self.submit(&game, message).await?;
+            let view = match self.submit(&game, message).await {
+                Err(_) if self.has_left(&game) => return Ok(()),
+                answer => answer?,
+            };
             self.answered(view);
             self.relist().await;
             Ok(())
@@ -653,32 +656,33 @@ impl Client {
         )
         .await
         .map_err(|failure| failure.sentence())?;
-        match self.preview(invitation).await? {
+        match self
+            .preview(invitation)
+            .await
+            .map_err(|failure| failure.sentence())?
+        {
             InvitationPreviewDto::Yours { game_id, seat } => Ok((GameId(game_id), SeatId(seat))),
             _ => Err("This invitation is no longer available.".to_string()),
         }
     }
 
     /// What an invitation's link is for this visitor, signed in or not.
-    pub async fn preview(self, invitation: &str) -> Result<InvitationPreviewDto, String> {
+    pub async fn preview(self, invitation: &str) -> Result<InvitationPreviewDto, Failure> {
         get(
             &self.url(&format!("/invitations/{invitation}/preview")),
             self.token_now().as_deref(),
         )
         .await
-        .map_err(|failure: Failure| failure.sentence())
     }
 
     /// A game's state, for something other than the open game.
-    pub async fn read_game(self, game: &GameId) -> Result<GameView, String> {
+    pub async fn read_game(self, game: &GameId) -> Result<GameView, Failure> {
         let answer: Result<GameStateDto, Failure> = get(
             &self.url(&format!("/games/{}", game.0)),
             self.token_now().as_deref(),
         )
         .await;
-        answer
-            .and_then(|dto| game_from_dto(&dto).map_err(|error| unreadable(&error)))
-            .map_err(|failure| failure.sentence())
+        answer.and_then(|dto| game_from_dto(&dto).map_err(|error| unreadable(&error)))
     }
 
     /// Answers the invitation behind a link, claiming the link first if it is

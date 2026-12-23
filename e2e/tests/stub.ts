@@ -217,3 +217,11 @@ export async function holds(page: Page): Promise<number[]> {
   const at = await page.evaluate(() => (window as any).__drawnAt as number[]);
   return at.slice(1).map((time, i) => time - at[i]);
 }
+
+/// The server's own answer when it is up and cannot do a thing now, for a
+/// request the stub has no step for.
+export const BUSY = {
+  status: 503,
+  headers: { 'access-control-allow-origin': '*', 'retry-after': '1' },
+  json: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
+};

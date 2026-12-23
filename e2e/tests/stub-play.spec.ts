@@ -1,5 +1,20 @@
 import { expect } from '@playwright/test';
-import { drawn, Game, holds, JUST_PLAYED, Move, PLAYED, rack, record, square, stage, STAGED, test } from './stub';
+import { logOut } from './helpers';
+import {
+  BUSY,
+  drawn,
+  Game,
+  holds,
+  JUST_PLAYED,
+  Move,
+  PLAYED,
+  rack,
+  record,
+  square,
+  stage,
+  STAGED,
+  test,
+} from './stub';
 
 /// The board, the rack and playback against a scripted server (#71 WP B): what
 /// the client draws when states arrive late, together, twice or not at all,
@@ -713,4 +728,42 @@ test('a stored session answered late leaves whoever has signed in alone', async 
   await (await validated).finished();
   await page.waitForTimeout(500);
   await expect(page.locator('body')).toContainText('Logged in as Bob');
+
+  // Nor does it sign anybody in once they have signed out again.
+  const again = new Promise<void>((resolve) => (release = resolve));
+  await page.unroute(/\/auth\/validate$/);
+  await page.route(/\/auth\/validate$/, async (route) => {
+    if (route.request().method() === 'POST') await again;
+    await route.continue();
+  });
+  await page.reload();
+  await stub.signInHere(page, 'alice');
+  await logOut(page);
+  const answered = page.waitForResponse(/\/auth\/validate$/);
+  release();
+  await (await answered).finished();
+  await page.waitForTimeout(500);
+  await expect(page.locator('.auth-form')).toBeVisible();
+  await expect(page.locator('body')).not.toContainText('Logged in as');
+});
+
+test('a stored session outlasts a server that is away, then busy', async ({ page, stub }) => {
+  await stub.put(game());
+  await stub.signIn(page, 'alice');
+  const said: string[] = [];
+  await page.route(/\/auth\/validate$/, async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    if (said.length === 0) {
+      said.push('away');
+      return route.abort();
+    }
+    if (said.length === 1) {
+      said.push('busy');
+      return route.fulfill(BUSY);
+    }
+    return route.continue();
+  });
+  await page.reload();
+  await expect(page.locator('body')).toContainText('Logged in as Alice', { timeout: 15_000 });
+  expect(said).toEqual(['away', 'busy']);
 });

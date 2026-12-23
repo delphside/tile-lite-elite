@@ -826,8 +826,8 @@ mod tests {
             (vec![], Some(112))
         );
 
-        // Staged from ABC, and the rack is then ABCX without its first A: the
-        // tile that shows as used is the one a click takes back.
+        // Staged from AABC, and the rack is then ABCX: the tile that
+        // shows as used is the one a click takes back.
         let mut staged = with_tiles(&[]);
         staged.select(&empty, 112);
         staged.click_rack_tile(&empty, &super::tests::rack("AABC", 0), 3);

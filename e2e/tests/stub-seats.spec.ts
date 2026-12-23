@@ -1,6 +1,6 @@
 import { expect, Page } from '@playwright/test';
 import { logOut } from './helpers';
-import { Game, PLAYED, test } from './stub';
+import { BUSY, Game, PLAYED, test } from './stub';
 
 /// Seats, invitations and the games list against a scripted server (#71 WP B),
 /// where the answer depends on who else has been there first. The rules are
@@ -233,7 +233,7 @@ test('a link answers its own seat, and answers again where the first try failed'
   ]);
 });
 
-test('a link read while the server is away is read again when it is back', async ({
+test('a link read while the server is away, then busy, is read again', async ({
   page,
   stub,
 }) => {
@@ -246,17 +246,46 @@ test('a link read while the server is away is read again when it is back', async
     }),
   );
   await stub.link({ id: 'link', inviter: 'alice', game: 'a', seat: 2 });
-  let is_away = true;
-  await page.route(/\/invitations\/[^/]*\/preview$|\/health$/, (route) =>
-    is_away ? route.abort() : route.continue(),
-  );
+  let server: 'away' | 'busy' | 'back' = 'away';
+  await page.route(/\/invitations\/[^/]*\/preview$|\/health$/, (route) => {
+    if (server === 'away') return route.abort();
+    const is_preview = route.request().url().endsWith('/preview');
+    return server === 'busy' && is_preview ? route.fulfill(BUSY) : route.continue();
+  });
   await stub.followLink(page, 'link');
   await expect(page.locator('.auth-form')).toBeVisible();
   await expect(page.locator('body')).not.toContainText('Alice invited you');
-  is_away = false;
-  await expect(page.locator('body')).toContainText('Alice invited you to play', {
-    timeout: 15_000,
+  server = 'busy';
+  await expect(page.locator('body')).toContainText('The server is busy', { timeout: 15_000 });
+  server = 'back';
+  await expect(page.locator('body')).toContainText('Alice invited you to play');
+});
+
+test('a Start refused late is not shown over another game', async ({ page, stub }) => {
+  const seats = [
+    { id: 1, state: 'claimed' as const, player: 'alice' },
+    { id: 2, state: 'claimed' as const, player: 'bob' },
+  ];
+  await stub.put(waiting({ seats }));
+  await stub.put(waiting({ id: 'b', seats: [seats[0], { ...seats[1], player: 'carol' }] }));
+  await stub.signIn(page, 'alice');
+  const game = (name: string) => page.locator('.game-row', { hasText: name });
+  await game('Bob').click();
+  await expect(row(page, 'Bob')).toBeVisible();
+  await stub.answer({
+    on: 'start',
+    hold: true,
+    refuse: { status: 400, reason: 'MOVE_REFUSED', detail: 'Not today.' },
   });
+  await button(page, 'Start').click();
+  await expect.poll(() => stub.said()).toEqual(['start']);
+  await game('Carol').click();
+  await expect(row(page, 'Carol')).toBeVisible();
+  const refused = page.waitForResponse((response) => response.url().endsWith('.a/messages'));
+  await stub.release('start');
+  await (await refused).finished();
+  await page.waitForTimeout(500);
+  await expect(page.locator('body')).not.toContainText('Not today.');
 });
 
 test('an answer that comes after signing out opens nothing', async ({ page, stub }) => {

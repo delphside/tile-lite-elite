@@ -137,12 +137,17 @@ pub fn RootApp() -> Element {
             ) {
                 return;
             }
-            if let Some(token) = crate::local_storage::load_token() {
+            while let Some(token) = crate::local_storage::load_token() {
                 let answer = validate_session(&server_url, &token).await;
+                if client.token_now().is_some() {
+                    // Somebody has signed in by hand meanwhile.
+                    return;
+                }
+                if crate::local_storage::load_token().as_deref() != Some(&token) {
+                    // The answer is about a token since put away.
+                    continue;
+                }
                 match answer {
-                    // Somebody has signed in by hand meanwhile, and the stored
-                    // token is now theirs.
-                    _ if client.token_now().is_some() => return,
                     Ok(player) => {
                         // A new session: whatever 401'd before was the old
                         // one, and leaving the flag set would have this session
@@ -154,11 +159,16 @@ pub fn RootApp() -> Element {
                             display_name: player.display_name,
                             email: player.email,
                         }));
+                        break;
                     }
-                    Err(_) => {
-                        // Stored token is no longer valid — drop it from
-                        // both stores, but keep any remembered display name.
+                    // The server no longer takes this token: drop it from both
+                    // stores, but keep any remembered display name.
+                    Err(Failure::NotSignedIn | Failure::SessionEnded) => {
                         crate::local_storage::clear_tokens();
+                    }
+                    // Nothing was said about the token, so it is asked again.
+                    Err(failure) => {
+                        sleep_ms(failure.retry_ms().unwrap_or(RECONNECT_POLL_SECS * 1000)).await;
                     }
                 }
             }
@@ -876,11 +886,14 @@ pub(crate) async fn reset_password(
     post_no_content(&format!("{server_url}/auth/reset-password"), None, &request).await
 }
 
-async fn validate_session(server_url: &str, session_token: &str) -> Result<api::PlayerDto, String> {
+async fn validate_session(
+    server_url: &str,
+    session_token: &str,
+) -> Result<api::PlayerDto, Failure> {
     let request = api::ValidateSessionRequest {
         session_token: session_token.to_string(),
     };
-    post_json(&format!("{server_url}/auth/validate"), None, &request).await
+    post(&format!("{server_url}/auth/validate"), None, &request).await
 }
 
 /// A bare reachability probe — unlike `get_json`, doesn't care about the
@@ -1333,6 +1346,18 @@ impl Failure {
         Self::Busy {
             retry_after: Some(Duration::from_secs(seconds)),
         }
+    }
+
+    /// How long to leave it before asking again, where the server was away or
+    /// busy and may well answer then.
+    pub(crate) fn retry_ms(&self) -> Option<u64> {
+        let usual = Duration::from_secs(RECONNECT_POLL_SECS);
+        let wait = match self {
+            Self::Unreachable => usual,
+            Self::Busy { retry_after } => retry_after.unwrap_or(usual),
+            _ => return None,
+        };
+        Some(wait.as_millis() as u64)
     }
 
     pub(crate) fn sentence(&self) -> String {

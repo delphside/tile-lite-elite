@@ -4,7 +4,7 @@ use api::game::InvitationPreviewDto;
 use dioxus::prelude::*;
 use game_wire::{GameId, GameView, PlayerId, SeatId};
 
-use crate::app::{IS_ONLINE, invite_id_from_url, strip_invite_from_url};
+use crate::app::{Failure, invite_id_from_url, sleep_ms, strip_invite_from_url};
 use crate::client::{Client, Link, LinkAnswer, use_held};
 use crate::edition_label::edition_label;
 use crate::seats::{Standing, seats_of};
@@ -70,39 +70,39 @@ pub struct Invitation {
 }
 
 /// Reads the link's invitation, and again when somebody signs in: the server
-/// tells only a signed-in visitor that the seat is already theirs.
+/// tells only a signed-in visitor that the seat is already theirs. While the
+/// server is away or busy it is asked again.
 pub fn use_invitation(client: Client) -> Invitation {
     let id = use_held(invite_id_from_url);
     let mut found = use_held(|| None);
     let mut claimed = use_held(|| None);
     let token = use_memo(move || client.token());
-    // What could not be read is read again once the server can be reached.
-    let mut attempt = use_signal(|| 0);
     use_effect(move || {
-        if IS_ONLINE() && matches!(*found.peek(), Some(Err(_))) {
-            attempt += 1;
-        }
-    });
-    use_effect(move || {
-        let (Some(id), token, _) = (id(), token(), attempt()) else {
+        let (Some(link), token) = (id(), token()) else {
             return;
         };
         // Whoever claimed it here may not be who is signed in now.
         claimed.set(None);
         found.set(None);
         spawn(async move {
-            let answer = find(client, &id).await;
-            // What it is to somebody who has since signed in or out is not
-            // what it is to whoever is here now.
-            if client.token_now() == token {
-                found.set(Some(answer));
+            loop {
+                let answer = find(client, &link).await;
+                // What it is to somebody who has since signed in or out is not
+                // what it is to whoever is here now.
+                if client.token_now() != token || id.peek().as_ref() != Some(&link) {
+                    return;
+                }
+                let retry_ms = answer.as_ref().err().and_then(Failure::retry_ms);
+                found.set(Some(answer.map_err(|failure| failure.sentence())));
+                let Some(retry_ms) = retry_ms else { return };
+                sleep_ms(retry_ms).await;
             }
         });
     });
     Invitation { id, found, claimed }
 }
 
-async fn find(client: Client, invitation: &str) -> Result<Found, String> {
+async fn find(client: Client, invitation: &str) -> Result<Found, Failure> {
     let unavailable = |why| Ok(Found::Unavailable(why));
     match client.preview(invitation).await? {
         InvitationPreviewDto::Open {
