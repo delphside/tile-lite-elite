@@ -11,7 +11,7 @@ use crate::components::board_view::BoardView;
 use crate::components::rack_view::{OtherRack, RackView};
 use crate::edition_label::edition_label;
 use crate::seats::{describe, seats_of, short_names};
-use crate::state::{Screen, winners};
+use crate::state::{CompositionKey, Screen, winners};
 use crate::time_format::format_time_remaining;
 
 /// The open game: the board, and below it the player's rack and what they can
@@ -151,8 +151,9 @@ fn rating_change(points: &[RatingPointDto], game: &GameId) -> Option<(f64, f64)>
 /// The scores, the message for the player, their racks and their actions.
 #[component]
 fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -> Element {
-    // Resigning cannot be undone, so it asks first.
-    let mut confirming_resign = use_signal(|| false);
+    // Resigning cannot be undone, so it asks first, about the seat it was asked
+    // for: the one being acted for may change while the question stands.
+    let mut confirming_resign = use_signal(|| None::<CompositionKey>);
     let Some(key) = screen.key.clone() else {
         return rsx! {};
     };
@@ -256,7 +257,9 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
     };
     let seat = key.seat;
     let own_name = name_of(&names, seat);
-    let (pass_key, exchange_key) = (key.clone(), key.clone());
+    let (pass_key, exchange_key, resign_key) = (key.clone(), key.clone(), key.clone());
+    let resigning =
+        confirming_resign().filter(|asked| asked.game == view.game_id && own.contains(&asked.seat));
     let exchange_tiles: Vec<Tile> = composition
         .exchange
         .iter()
@@ -351,7 +354,9 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
                         }
                     }
                 }
-                div { class: "turn-actions-buttons",
+                div {
+                    class: "turn-actions-buttons",
+                    onkeydown: move |event| leave_to_button(&event),
                     if is_active && is_exchanging {
                         button {
                             class: "toggle-button toggle-button-muted",
@@ -399,11 +404,13 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
                     }
                 }
                 if is_active && !is_exchanging {
-                    div { class: "turn-actions-resign",
+                    div {
+                        class: "turn-actions-resign",
+                        onkeydown: move |event| leave_to_button(&event),
                         button {
                             class: "toggle-button toggle-button-muted resign-button",
                             disabled: !can_resign,
-                            onclick: move |_| confirming_resign.set(true),
+                            onclick: move |_| confirming_resign.set(Some(resign_key.clone())),
                             "Resign"
                         }
                     }
@@ -411,13 +418,15 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
             }
         }
 
-        if confirming_resign() {
-            div { class: "modal-backdrop",
+        if let Some(resigning) = resigning {
+            div {
+                class: "modal-backdrop",
+                onkeydown: move |event| event.stop_propagation(),
                 div { class: "modal-card",
                     h2 { class: "modal-title", "Resign this game?" }
                     p { class: "modal-copy",
                         if own.len() > 1 {
-                            "{own_name} leaves the game — there's no undoing it."
+                            "{name_of(&names, resigning.seat)} leaves the game — there's no undoing it."
                         } else {
                             "You leave the game — there's no undoing it."
                         }
@@ -425,14 +434,18 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
                     div { class: "modal-actions",
                         button {
                             class: "toggle-button toggle-button-muted",
-                            onclick: move |_| confirming_resign.set(false),
+                            onmounted: move |event| async move {
+                                let _ = event.set_focus(true).await;
+                            },
+                            onclick: move |_| confirming_resign.set(None),
                             "Cancel"
                         }
                         button {
                             class: "toggle-button",
                             onclick: move |_| {
-                                confirming_resign.set(false);
-                                client.take_turn(key.clone(), GameMessage::Resign { seat });
+                                confirming_resign.set(None);
+                                let seat = resigning.seat;
+                                client.take_turn(resigning.clone(), GameMessage::Resign { seat });
                             },
                             "Yes, resign"
                         }
@@ -472,6 +485,14 @@ fn play(client: Client) {
             let mut error_message = client.error_message;
             error_message.set(Some(error));
         }
+    }
+}
+
+/// Enter and space press the button that has the focus, so they go no further:
+/// [`on_key`] would play the word instead.
+fn leave_to_button(event: &KeyboardEvent) {
+    if event.key() == Key::Enter || event.key() == Key::Character(" ".to_string()) {
+        event.stop_propagation();
     }
 }
 

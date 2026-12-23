@@ -653,7 +653,15 @@ pub fn RootApp() -> Element {
                 InvitationPage { client, invitation }
 
                 div { class: "workspace-shell",
-                    GamesPanel { client, chat_watermarks: chat_watermarks() }
+                    // Keyed by account, so that what one has half written in
+                    // it is not there for the next.
+                    for account in [client.viewer()] {
+                        GamesPanel {
+                            key: "{account:?}",
+                            client,
+                            chat_watermarks: chat_watermarks(),
+                        }
+                    }
                     Home {
                         client,
                         on_show_unread: move |_| {

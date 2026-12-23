@@ -516,3 +516,87 @@ test('a game the server is too busy to send again stays open', async ({ page, st
   await expect(page.locator('body')).toContainText('Too many requests.');
   await expect(page.locator(PLAYED)).toHaveCount(3);
 });
+
+test('resigning gives up the seat it was asked for, whatever moves meanwhile', async ({
+  page,
+  stub,
+}) => {
+  const start = game({
+    current_seat: 1,
+    seats: [
+      { id: 1, state: 'playing', player: 'alice', rack: 'CATS' },
+      { id: 2, state: 'playing', player: 'bob', rack: 'EEEEE' },
+      { id: 3, state: 'playing', player: 'alice', rack: 'DOG' },
+    ],
+  });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  // Her third seat plays next, so it is the one shown until she picks the first.
+  await page.locator('.other-rack').click();
+  await page.getByRole('button', { name: 'Resign', exact: true }).click();
+  const dialog = page.locator('.modal-card');
+  await expect(dialog).toContainText('Alice 1 leaves the game');
+
+  await stub.put({ ...start, version: 2, current_seat: 2, moves: [{ seat: 1, kind: 'pass' }] });
+  await expect(page.locator('.rack-owner')).toHaveText('Alice 3');
+  await expect(dialog).toContainText('Alice 1 leaves the game');
+  await stub.answer({ on: 'resign', hold: true });
+  await dialog.getByRole('button', { name: 'Yes, resign' }).click();
+  await expect.poll(async () => (await stub.log()).messages.map((sent) => sent.message)).toEqual([
+    { kind: 'resign', seat: 0 },
+  ]);
+});
+
+test('Enter presses the button it is on rather than playing the word', async ({ page, stub }) => {
+  await stub.put(game());
+  await stub.signIn(page, 'alice');
+  await stage(page, 7, 7, 'DO');
+  await page.getByRole('button', { name: 'Resign', exact: true }).click();
+  const dialog = page.locator('.modal-card');
+  // The dialog opens with Cancel ready, so Enter alone does no harm.
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  expect(await stub.said()).toEqual([]);
+  await expect(page.locator(STAGED)).toHaveCount(2);
+
+  await stub.answer({ on: 'pass', hold: true });
+  await page.getByRole('button', { name: 'Pass', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect.poll(() => stub.said()).toEqual(['pass']);
+});
+
+test('the next account finds nothing of the last one, nor waits for it', async ({ page, stub }) => {
+  await stub.put(game());
+  await stub.signIn(page, 'alice');
+  await page.getByRole('button', { name: 'Play Friend' }).click();
+  await page.locator('.game-builder').getByRole('button', { name: '+ Invite by email' }).click();
+  await page.getByPlaceholder('Email to invite').fill('friend@example.test');
+  await page.locator('.chat-input').fill('half a message');
+  await stage(page, 7, 7, 'DO');
+  await stub.answer({ on: 'place', hold: true });
+  await play(page).click();
+  await expect.poll(() => stub.said()).toEqual(['place']);
+
+  await page.getByRole('button', { name: 'Log out' }).click();
+  await stub.signInHere(page, 'bob');
+  await expect(page.locator('.rack-tile')).toHaveCount(7);
+  await expect(page.locator('.game-builder')).toHaveCount(0);
+  await expect(page.locator('.chat-input')).toHaveValue('');
+  // Alice's play is still unanswered.
+  await expect(page.getByRole('button', { name: 'Play Friend' })).toBeEnabled({ timeout: 2000 });
+});
+
+test('the latest game opens though the open seats cannot be read', async ({ page, stub }) => {
+  await stub.put(game());
+  await page.route(/\/open-seats$/, (route) =>
+    route.fulfill({
+      status: 503,
+      headers: { 'access-control-allow-origin': '*' },
+      json: { title: 'Busy', detail: 'Busy', status: 503, reason: 'SERVICE_BUSY' },
+    }),
+  );
+  await stub.signIn(page, 'alice');
+  await expect(page.locator('.rack-tile')).toHaveCount(7);
+  await expect(banner(page)).toContainText('busy');
+});

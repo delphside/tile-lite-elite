@@ -68,8 +68,9 @@ pub struct Client {
     /// By language, once fetched.
     pub dictionaries: Signal<HashMap<String, &'static TieredDictionary>>,
     dictionaries_asked_for: Signal<HashSet<String>>,
-    /// How many handlers' requests are still to be answered.
-    requests: Signal<usize>,
+    /// The token each handler's work still to be done was asked for with, so
+    /// that nobody waits for what the account before them asked for.
+    requests: Signal<Vec<Option<String>>>,
     pub info_message: Signal<Option<String>>,
     pub error_message: Signal<Option<String>>,
 }
@@ -98,7 +99,7 @@ pub fn use_client(server_url: impl FnOnce() -> String) -> Client {
         drag: use_held(|| None),
         dictionaries: use_held(HashMap::new),
         dictionaries_asked_for: use_held(HashSet::new),
-        requests: use_held(|| 0),
+        requests: use_held(Vec::new),
         info_message: use_held(|| Some("Loading games from server...".to_string())),
         error_message: use_held(|| None),
     }
@@ -123,7 +124,7 @@ impl Client {
 
     /// Whether something the player asked for is still being done.
     pub fn is_loading(&self) -> bool {
-        *self.requests.read() > 0
+        self.requests.read().contains(&self.token())
     }
 
     pub fn selected(&self) -> Option<GameId> {
@@ -284,12 +285,16 @@ impl Client {
         // Not the calling component's own task: a page that closes itself on
         // success would cancel what is still to do.
         spawn_forever(async move {
-            self.requests += 1;
+            let asked_by = self.token_now();
+            self.requests.push(asked_by.clone());
             self.error_message.set(None);
             if let Some(Err(error)) = self.for_this_session(work).await {
                 self.error_message.set(Some(error));
             }
-            self.requests -= 1;
+            self.requests.with_mut(|requests| {
+                let done = requests.iter().position(|token| *token == asked_by);
+                done.map(|index| requests.swap_remove(index));
+            });
         });
     }
 
@@ -327,7 +332,7 @@ impl Client {
         }
         self.run(async move {
             self.info_message.set(None);
-            self.load_game(&game, false).await
+            self.load_game(&game).await
         });
     }
 
@@ -341,13 +346,15 @@ impl Client {
         self.on_server_state(view, false);
     }
 
-    async fn load_game(mut self, game: &GameId, fresh: bool) -> Result<(), String> {
+    async fn load_game(mut self, game: &GameId) -> Result<(), String> {
         let token = self.token();
         let answer: Result<GameStateDto, Failure> =
             get(&self.url(&format!("/games/{}", game.0)), token.as_deref()).await;
         let view = answer.and_then(|dto| game_from_dto(&dto).map_err(|error| unreadable(&error)));
         match view {
             Ok(view) => {
+                // As it stands now: the socket may have come back meanwhile.
+                let fresh = *self.is_cut_off.peek();
                 self.on_server_state(view, fresh);
                 Ok(())
             }
@@ -405,22 +412,23 @@ impl Client {
                 .set(Some("Sign in to see your games.".to_string()));
             return Ok(());
         }
-        self.load_games().await?;
-        let fresh = *self.is_cut_off.peek();
+        // Part of the list may be missing, which stops no game being opened.
+        let listed = self.load_games().await;
         let open = self.selected.peek().clone();
         let latest = self.games.peek().games.first().map(|game| game.id.clone());
         match (open, latest) {
             (Some(game), _) => {
                 self.info_message.set(None);
-                self.load_game(&game, fresh).await
+                self.load_game(&game).await.and(listed)
             }
             (None, Some(game)) => {
                 self.info_message.set(None);
                 self.playback.set(None);
                 self.selected.set(Some(game.clone()));
-                self.load_game(&game, fresh).await
+                self.load_game(&game).await.and(listed)
             }
             (None, None) => {
+                listed?;
                 self.info_message
                     .set(Some("No games yet. Create one to begin.".to_string()));
                 Ok(())
