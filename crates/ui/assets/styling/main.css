@@ -1772,7 +1772,8 @@ button:disabled {
 }
 
 .modal-close {
-    float: right;
+    align-self: flex-end;
+    margin: -16px -16px -14px 0;
     min-width: 32px;
     min-height: 32px;
     border: none;
