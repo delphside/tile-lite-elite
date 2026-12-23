@@ -1,4 +1,5 @@
 mod home;
+pub mod invitation;
 mod reset_password;
 mod stats;
 pub use home::Home;

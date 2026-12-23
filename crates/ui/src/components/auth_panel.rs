@@ -119,11 +119,10 @@ fn submit_login_or_register(
 pub fn AuthPanel(
     server_url: String,
     session: Option<api::PlayerSessionDto>,
-    /// Set once the emailed join link's invitation preview has loaded — see
-    /// `RootApp`'s `invite_preview` — shown as a banner above the tabs so a
-    /// first-time visitor following that link knows what they're signing up
-    /// for before they register.
-    invite_inviter_name: Option<String>,
+    /// What the invitation whose link opened the app says, if there is one,
+    /// shown above the tabs so a first-time visitor knows what they are
+    /// signing up for.
+    invite_notice: Option<String>,
     on_authenticated: EventHandler<(api::PlayerSessionDto, bool, bool)>,
     on_logout: EventHandler<()>,
     on_password_changed: EventHandler<()>,
@@ -411,10 +410,8 @@ pub fn AuthPanel(
         div { class: "modal-backdrop",
         div { class: "auth-panel modal-card",
             h2 { class: "modal-title", "Welcome to Tile Lite Elite" }
-            if let Some(inviter_name) = &invite_inviter_name {
-                p { class: "modal-copy invite-banner",
-                    "{inviter_name} invited you to play — log in or register below to accept."
-                }
+            if let Some(notice) = &invite_notice {
+                p { class: "modal-copy invite-banner", "{notice}" }
             }
             p { class: "modal-copy", "Log in or register to create and play games." }
             div { class: "auth-panel-tabs",

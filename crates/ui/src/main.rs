@@ -1,18 +1,16 @@
 use dioxus::prelude::*;
 mod app;
-mod client_rules;
+mod client;
 mod components;
-#[allow(dead_code)] // wired in with the screens
 mod compose;
 #[cfg(not(target_arch = "wasm32"))]
 mod config;
 mod edition_label;
-mod game_adapter;
+mod link;
 mod local_storage;
+mod seats;
 mod seen_clock;
-#[allow(dead_code)] // until the screens move onto it, the next change on this branch
 mod state;
-mod tile_value;
 mod time_format;
 mod views;
 

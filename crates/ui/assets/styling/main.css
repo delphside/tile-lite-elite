@@ -298,6 +298,42 @@ button:disabled {
     flex-shrink: 0;
 }
 
+/* Which of the player's seats the rack below is, when they hold two. */
+.rack-owner {
+    margin: 0;
+    font-size: 0.8rem;
+    font-weight: 600;
+}
+
+/* The rack of another seat the player holds: smaller, and a button that makes
+   it the one played from. */
+.other-rack {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border: 1px dashed rgba(111, 75, 44, 0.35);
+    border-radius: 8px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+.other-rack-tiles {
+    display: flex;
+    gap: 3px;
+}
+
+.other-rack-tile {
+    min-width: 1.4em;
+    padding: 1px 3px;
+    border-radius: 3px;
+    background: rgba(212, 162, 58, 0.25);
+    text-align: center;
+}
+
 .rack-row .rack-strip {
     flex: 1;
 }
@@ -1143,6 +1179,19 @@ button:disabled {
     gap: 2px;
 }
 
+/* A seat anybody may take: a row with no game of its own to open. */
+.open-seat {
+    display: grid;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid rgba(111, 75, 44, 0.14);
+    border-radius: 12px;
+}
+
+.open-seat p {
+    margin: 0;
+}
+
 .game-row-invite-actions {
     display: flex;
     gap: 8px;
@@ -1430,6 +1479,12 @@ button:disabled {
     font-size: 0.78rem;
     color: rgba(35, 25, 15, 0.55);
     font-weight: 400;
+}
+
+.player-table-tiles {
+    display: block;
+    font-size: 0.72rem;
+    color: rgba(35, 25, 15, 0.55);
 }
 
 /* A resigned/force-resigned/timed-out seat, still shown in the roster

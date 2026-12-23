@@ -1,513 +1,394 @@
-use crate::game_adapter::{GameStateDto, MoveRecordDto};
-use crate::{
-    app::{MovePreviewView, RackTileView, StagedPlacementView},
-    components::{board_view::BoardView, rack_view::RackView},
-    edition_label::edition_label,
-};
-use api::{DirectionDto, GameStatus, TileDto};
-use dioxus::prelude::*;
-use std::collections::HashSet;
 use std::rc::Rc;
 
+use dioxus::prelude::*;
+use game_wire::{GameMessage, GameStatus, GameView, MoveRecord};
+use rules_shared::{Direction, Tile};
+
+use crate::app::IS_ONLINE;
+use crate::client::Client;
+use crate::components::board_view::BoardView;
+use crate::components::rack_view::{OtherRack, RackView};
+use crate::edition_label::edition_label;
+use crate::seats::{describe, seats_of, short_names};
+use crate::state::{Screen, winners};
+use crate::time_format::format_time_remaining;
+
+/// The open game: the board, and below it the player's rack and what they can
+/// do with it.
 #[component]
 pub fn Home(
-    game: GameStateDto,
-    is_live: bool,
-    is_loading: bool,
-    /// `Some((before, after))` only when this game just moved the
-    /// viewer's own rating — see `ParticipantDto.rating_before`/
-    /// `rating_after`'s doc comment for exactly when that is.
-    my_rating_delta: Option<(f64, f64)>,
-    info_message: Option<String>,
-    error_message: Option<String>,
-    rack_tiles: Vec<RackTileView>,
-    on_shuffle_rack: EventHandler<()>,
-    can_view_rack: bool,
-    staged_placements: Vec<StagedPlacementView>,
-    can_stage_moves: bool,
-    selected_cell: Option<usize>,
-    can_toggle_direction: bool,
-    current_typing_direction: DirectionDto,
-    on_toggle_direction: EventHandler<()>,
-    on_drag_rack_tile: EventHandler<usize>,
-    on_drag_end_rack_tile: EventHandler<()>,
-    on_drop_rack_tile: EventHandler<usize>,
-    on_drag_staged_tile: EventHandler<usize>,
-    on_drag_end_staged_tile: EventHandler<usize>,
-    on_drop_board_cell: EventHandler<usize>,
-    on_select_cell: EventHandler<usize>,
+    client: Client,
     /// Take me to the unread messages, switching game if they are elsewhere.
     on_show_unread: EventHandler<()>,
-    on_move_selection: EventHandler<(DirectionDto, bool, bool)>,
-    on_click_rack_tile: EventHandler<usize>,
-    on_type_letter: EventHandler<char>,
-    on_backspace: EventHandler<()>,
-    on_delete: EventHandler<()>,
-    on_clear_staged: EventHandler<()>,
-    on_remove_staged: EventHandler<usize>,
-    on_set_blank_letter: EventHandler<String>,
-    selected_blank_letter: Option<String>,
-    staged_preview: Option<MovePreviewView>,
-    is_your_turn: bool,
-    can_pass: bool,
-    on_pass: EventHandler<()>,
-    can_resign: bool,
-    on_resign: EventHandler<()>,
-    can_submit_manual: bool,
-    on_submit_manual: EventHandler<()>,
-    exchange_mode: bool,
-    exchange_selected: HashSet<usize>,
-    can_toggle_exchange: bool,
-    on_toggle_exchange_mode: EventHandler<()>,
-    on_toggle_exchange_tile: EventHandler<usize>,
-    can_confirm_exchange: bool,
-    on_confirm_exchange: EventHandler<()>,
-    on_cancel_exchange: EventHandler<()>,
 ) -> Element {
-    let has_rack = can_view_rack;
-    let has_rack_tiles = !rack_tiles.is_empty();
-    let is_active = game.status == GameStatus::Active;
-
-    // Resolved once and reused everywhere this component needs the active
-    // game's actual alphabet/letter values, rather than assuming the
-    // standard Latin 26 — different editions (German, Spanish, ...)
-    // genuinely differ here. Retired-aware: this is an already-created
-    // game, which may predate an edition's withdrawal from the picker.
-    // Falls back to `official()` only for an edition name this client
-    // build doesn't recognize, which shouldn't happen for a real loaded
-    // game.
-    let rules = rules_shared::VariantRules::by_name_including_retired(&game.variant)
-        .unwrap_or_else(rules_shared::VariantRules::official);
-
-    // Show blank picker when there is a staged blank tile still needing a letter.
-    let has_unresolved_blank = staged_placements
-        .iter()
-        .any(|p| matches!(p.tile, TileDto::Blank { acting_as: None }));
-
-    let selected_blank_text = selected_blank_letter
-        .clone()
-        .unwrap_or_else(|| "choose a letter".to_string());
-
-    let blank_letter_buttons = rules
-        .letters()
-        .map(|letter| rules.letter_grapheme(letter).to_string())
-        .map(|letter| {
-            let class_name = if selected_blank_letter.as_deref() == Some(letter.as_str()) {
-                "blank-letter-button blank-letter-button-active"
-            } else {
-                "blank-letter-button"
-            };
-            let letter_for_click = letter.clone();
-            rsx! {
-                button {
-                    key: "{letter}",
-                    class: "{class_name}",
-                    onclick: move |_| on_set_blank_letter.call(letter_for_click.clone()),
-                    "{letter}"
-                }
-            }
-        });
+    let screen = client.screen();
+    let has_rack = screen
+        .as_ref()
+        .is_some_and(|screen| screen.rack().is_some());
 
     // Keyboard typing (letter placement, backspace) only works while this
     // element has DOM focus. Clicking a board cell reclaims focus here
-    // explicitly (see `on_select_cell` below) since a plain, non-form
-    // element losing focus to e.g. a turn-action button is otherwise a dead
-    // end — nothing else would naturally hand focus back.
+    // explicitly, since a plain, non-form element losing focus to e.g. a
+    // turn-action button is otherwise a dead end — nothing else would
+    // naturally hand focus back.
     let mut keyboard_focus: Signal<Option<Rc<MountedData>>> = use_signal(|| None);
-    // Resigning ends the game outright, so it's gated behind an explicit
-    // confirmation rather than firing straight off the button click.
-    let mut confirming_resign = use_signal(|| false);
-    // Cloned for the `move` keydown closure below — `rules` itself is
-    // still needed afterward (passed into `BoardView`/`RackView`).
-    let rules_for_keydown = rules.clone();
 
     rsx! {
         section {
             class: "workspace-main",
             tabindex: "0",
-            onmounted: move |event| {
-                keyboard_focus.set(Some(event.data()));
-            },
-            onkeydown: move |event| {
-                if event.key() == Key::Enter {
-                    // Works regardless of cursor position — once tiles are
-                    // staged, Enter submits them the same as clicking Play.
-                    if can_submit_manual {
-                        event.prevent_default();
-                        on_submit_manual.call(());
-                    }
-                    return;
-                }
-                if selected_cell.is_none() {
-                    return;
-                }
-                // Holding any of Ctrl/Shift/Alt while arrowing lets the cursor
-                // step *onto* occupied cells (a played letter, or a tile staged
-                // earlier this turn) instead of skipping past them — e.g. to
-                // land on a specific staged tile and Delete it. Plain arrows
-                // keep the skip-to-next-free-cell behavior.
-                let onto_occupied = event
-                    .modifiers()
-                    .intersects(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT);
-                match event.key() {
-                    Key::ArrowLeft => {
-                        event.prevent_default();
-                        on_move_selection.call((DirectionDto::Horizontal, false, onto_occupied));
-                    }
-                    Key::ArrowRight => {
-                        event.prevent_default();
-                        on_move_selection.call((DirectionDto::Horizontal, true, onto_occupied));
-                    }
-                    Key::ArrowUp => {
-                        event.prevent_default();
-                        on_move_selection.call((DirectionDto::Vertical, false, onto_occupied));
-                    }
-                    Key::ArrowDown => {
-                        event.prevent_default();
-                        on_move_selection.call((DirectionDto::Vertical, true, onto_occupied));
-                    }
-                    Key::Character(text) if text == " " => {
-                        if can_toggle_direction {
-                            event.prevent_default();
-                            on_toggle_direction.call(());
-                        }
-                    }
-                    Key::Character(text) if text.chars().count() == 1 => {
-                        if let Some(ch) = text.chars().next() {
-                            let upper = ch.to_uppercase().next().unwrap_or(ch);
-                            if rules_for_keydown
-                                .alphabet
-                                .to_letter(&upper.to_string())
-                                .is_some()
-                            {
-                                event.prevent_default();
-                                on_type_letter.call(upper);
-                            }
-                        }
-                    }
-                    Key::Backspace => {
-                        event.prevent_default();
-                        on_backspace.call(());
-                    }
-                    Key::Delete => {
-                        event.prevent_default();
-                        on_delete.call(());
-                    }
-                    _ => {}
-                }
-            },
-            div { class: "status-strip",
-                if is_live {
-                    span { class: "meta-chip", "{edition_label(&game.variant)}" }
-                    span { class: "meta-chip", "{format_status(&game)}" }
-                }
-                if is_active {
-                    span { class: "meta-chip", "Turn: {current_turn_name(&game)}" }
-                    span { class: "meta-chip", "{crate::time_format::format_time_remaining(game.turn_started_at, game.move_time_limit_seconds)}" }
-                }
-                if is_loading {
-                    span { class: "meta-chip", "Working..." }
-                }
-            }
-            if let Some(summary) = finished_game_summary(&game) {
-                p { class: "game-over-banner",
-                    "{summary}"
-                    if let Some((before, after)) = my_rating_delta {
-                        span {
-                            class: if after >= before { "rating-delta rating-delta-up" } else { "rating-delta rating-delta-down" },
-                            {
-                                let delta = after - before;
-                                let sign = if delta >= 0.0 { "+" } else { "" };
-                                format!("Your rating: {before:.0} → {after:.0} ({sign}{delta:.0})")
-                            }
-                        }
-                    }
-                }
-            }
+            onmounted: move |event| keyboard_focus.set(Some(event.data())),
+            onkeydown: move |event| on_key(client, &event),
+            StatusStrip { client, screen: screen.clone() }
             if !has_rack {
-                if let Some(error_message) = error_message.clone() {
-                    p { class: "error-banner", "{error_message}" }
-                } else if let Some(info_message) = info_message.clone() {
-                    p { class: "status-banner", "{info_message}" }
+                if let Some(error) = (client.error_message)() {
+                    p { class: "error-banner", "{error}" }
+                } else if let Some(info) = (client.info_message)() {
+                    p { class: "status-banner", "{info}" }
                 }
             }
-
             div { class: "board-panel",
                 BoardView {
-                    board: game.board.clone(),
-                    staged_placements: staged_placements.clone(),
-                    last_move_cells: last_move_board_indices(&game.moves),
-                    can_stage_moves,
-                    selected_cell,
-                    letter_values: rules.letter_values,
-                    alphabet: rules.alphabet.clone(),
-                    on_drop_tile: on_drop_board_cell,
-                    on_remove_staged,
-                    on_drag_staged_tile,
-                    on_drag_end_staged_tile,
-                    on_select_cell: move |index| {
+                    client,
+                    screen: screen.clone(),
+                    on_click: move |_| {
                         if let Some(handle) = keyboard_focus() {
                             spawn(async move {
                                 let _ = handle.set_focus(true).await;
                             });
                         }
-                        on_select_cell.call(index);
                     },
                 }
             }
+            if let Some(screen) = screen.filter(|_| has_rack) {
+                RackPanel { client, screen, on_show_unread }
+            }
+        }
+    }
+}
 
-            if has_rack {
-                div { class: "rack-panel",
-                    // Scores, where the eye already is. On a phone the seats
-                    // table sits far above the board — see issue #3.
-                    //
-                    // Only once play has started. A `Waiting` game has
-                    // nothing to report but a row of zeros, and the empty
-                    // board shown before any game is opened is backed by a
-                    // placeholder participant literally named "Open a game"
-                    // — which this row rendered as "● Oag 0", since the
-                    // abbreviation is initials and that is three words.
-                    {
-                        let names: Vec<String> = game
-                            .participants
-                            .iter()
-                            .map(|participant| participant.display_name.clone())
-                            .collect();
-                        let labels = seat_labels(&names);
-                        let entries = game.participants.iter().zip(labels).map(|(participant, label)| {
-                            let active = participant.seat_number == game.current_seat;
-                            rsx! {
-                                span {
-                                    key: "{participant.seat_number}",
-                                    class: if active { "rack-score rack-score-active" } else { "rack-score" },
-                                    span { class: "rack-score-name", "{label}" }
-                                    span { class: "rack-score-value", "{participant.score}" }
-                                    if let Some(delta) = last_move_delta(&game.moves, participant.seat_number) {
-                                        span { class: "rack-score-delta", "{delta:+}" }
-                                    }
-                                }
-                            }
-                        });
-                        // Seats only once play has started — a `Waiting`
-                        // game has nothing but zeros to report, and the
-                        // empty board before any game is opened is backed
-                        // by a placeholder participant named "Open a game",
-                        // which this rendered as "● Oag 0".
-                        //
-                        // The bag count always shows. It moved here from the
-                        // rack row, where as a non-shrinking flex item it
-                        // took ~94px from the tiles — enough to push a
-                        // seven-tile rack onto a second line on a phone. It
-                        // belongs with the scores anyway: both are state you
-                        // glance at rather than act on.
-                        let started = game.status != api::GameStatus::Waiting;
-                        rsx! {
-                            div { class: "rack-scores",
-                                if started { {entries} }
-                                // Unread chat, where the eye already is. On a
-                                // phone the chat panel can be off screen
-                                // entirely, and an indicator only in the games
-                                // list tells nobody anything while they are
-                                // playing. Same signal as the chat panel's own,
-                                // so the two cannot disagree.
-                                if crate::app::HAS_UNREAD_CHAT() {
-                                    // A button, not a label: it says there is a
-                                    // message somewhere below, so it should be
-                                    // the way to get there. Scrolling the panel
-                                    // into view is also what marks the message
-                                    // read, since the seen clock only counts
-                                    // time the chat is actually visible.
-                                    button {
-                                        // Colour says *where*: gold for this
-                                        // game, clay for another — the same
-                                        // colours the game rows use, so the two
-                                        // read as one signal rather than two.
-                                        class: if crate::app::UNREAD_IS_THIS_GAME() {
-                                            "rack-scores-unread rack-scores-unread-here"
-                                        } else {
-                                            "rack-scores-unread rack-scores-unread-elsewhere"
-                                        },
-                                        title: if crate::app::UNREAD_IS_THIS_GAME() {
-                                            "New message in this game — click to read it"
-                                        } else {
-                                            "New message in another game"
-                                        },
-                                        onclick: move |_| on_show_unread.call(()),
-                                        "✉"
-                                    }
-                                }
-                                span { class: "rack-scores-bag", "Bag {game.bag_count}" }
-                            }
-                        }
+/// Which game this is, and how it stands or ended.
+#[component]
+fn StatusStrip(client: Client, screen: Option<Screen>) -> Element {
+    let is_loading = (client.is_loading)();
+    let working = rsx! {
+        if is_loading {
+            span { class: "meta-chip", "Working..." }
+        }
+    };
+    let Some(screen) = screen else {
+        return rsx! { div { class: "status-strip", {working} } };
+    };
+    let view = &screen.view;
+    let names = short_names(&seats_of(view));
+    let status = screen.status();
+    let on_turn = name_of(&names, screen.drawn.seat_on_turn);
+    rsx! {
+        div { class: "status-strip",
+            span { class: "meta-chip", "{edition_label(view.variant.name())}" }
+            span { class: "meta-chip", "{status_text(status)}" }
+            if status == GameStatus::Active {
+                span { class: "meta-chip", "Turn: {on_turn}" }
+                if !screen.drawn.behind {
+                    span { class: "meta-chip",
+                        "{format_time_remaining(view.turn_started_at, view.move_time_limit_seconds)}"
                     }
-                    if has_unresolved_blank {
-                        div { class: "blank-picker",
-                            p { class: "composer-copy",
-                                "Blank tile — choose a letter: {selected_blank_text}"
-                            }
-                            div { class: "blank-picker-grid", {blank_letter_buttons} }
-                        }
-                    }
-                    // The one message slot for this composer — a fixed
-                    // size regardless of which of these is showing, so it
-                    // never shifts the tiles below it. Priority: the live
-                    // preview of what's currently staged, else a submit
-                    // error, else a plain status line (whose turn it is).
-                    div { class: "preview-slot",
-                        if let Some(preview) = staged_preview {
-                            div { class: if preview.is_legal { "preview-banner" } else { "preview-banner preview-banner-error" },
-                                div { class: "preview-banner-top",
-                                    h3 { class: "preview-title", "{preview.headline}" }
-                                    if let Some(score) = preview.score {
-                                        span { class: "preview-score", "+{score}" }
-                                    }
-                                }
-                                if preview.is_legal && !preview.detail.is_empty() {
-                                    p { class: "composer-copy", "{preview.detail}" }
-                                }
-                            }
-                        } else if let Some(error_message) = error_message.clone() {
-                            div { class: "preview-banner preview-banner-error",
-                                p { class: "composer-copy", "{error_message}" }
-                            }
-                        } else if is_active {
-                            div { class: "preview-banner",
-                                p { class: "composer-copy",
-                                    // The last move's own already-formatted
-                                    // description ("Alice played CARROT for
-                                    // 24", "Bob passed", ...) leads, with the
-                                    // turn indicator right after it — e.g.
-                                    // "Hazel played RUN for 10. Waiting for
-                                    // John." — rather than replacing it, so
-                                    // this slot carries both what just
-                                    // happened and whose turn it is now.
-                                    if let Some(last_move) = game.moves.last() {
-                                        "{last_move.description}. "
-                                    }
-                                    if is_your_turn {
-                                        "Your turn"
-                                    } else {
-                                        "Waiting for {current_turn_name(&game)}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    div { class: "rack-row",
-                        RackView {
-                            tiles: rack_tiles,
-                            can_stage_moves,
-                            exchange_mode,
-                            exchange_selected: exchange_selected.clone(),
-                            letter_values: rules.letter_values,
-                            alphabet: rules.alphabet.clone(),
-                            on_drag_start: on_drag_rack_tile,
-                            on_drag_end: on_drag_end_rack_tile,
-                            on_drop_tile: on_drop_rack_tile,
-                            on_click_tile: on_click_rack_tile,
-                            on_toggle_exchange_tile,
-                        }
-                    }
+                }
+            }
+            {working}
+        }
+        if screen.drawn.result_is_due(view) {
+            p { class: "game-over-banner", "{result(view, &names)}" }
+        }
+    }
+}
 
-                    div { class: "turn-actions",
-                        div { class: "turn-actions-left",
-                            if has_rack_tiles {
-                                button {
-                                    class: "direction-button direction-button-muted",
-                                    onclick: move |_| on_shuffle_rack.call(()),
-                                    "Shuffle"
-                                }
-                            }
-                            if !staged_placements.is_empty() {
-                                button {
-                                    class: "direction-button direction-button-muted",
-                                    onclick: move |_| on_clear_staged.call(()),
-                                    "Clear"
-                                }
-                            }
-                            if can_toggle_direction {
-                                button {
-                                    class: "direction-button direction-button-muted",
-                                    title: "Change which way this word reads — same as pressing space bar",
-                                    onclick: move |_| on_toggle_direction.call(()),
-                                    {
-                                        match current_typing_direction {
-                                            DirectionDto::Horizontal => "⇄ Switch to Down",
-                                            DirectionDto::Vertical => "⇄ Switch to Across",
-                                        }
-                                    }
-                                }
-                            }
+/// The scores, the message for the player, their racks and their actions.
+#[component]
+fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -> Element {
+    // Resigning cannot be undone, so it asks first.
+    let mut confirming_resign = use_signal(|| false);
+    let Some(key) = screen.key.clone() else {
+        return rsx! {};
+    };
+    let view = &screen.view;
+    let rules = view.variant.rules();
+    let rows = seats_of(view);
+    let names = short_names(&rows);
+    let own = screen.own_seats();
+    let is_active = screen.status() == GameStatus::Active;
+    let is_busy = (client.is_loading)();
+    let composition = &screen.composition;
+    let moves = screen.drawn.moves(view);
+
+    let scores = rows.iter().zip(seat_labels(&names)).map(|(row, label)| {
+        let is_on_turn = row.number == screen.drawn.seat_on_turn;
+        let score = screen.drawn.score(view, row.number).unwrap_or(0);
+        rsx! {
+            span {
+                key: "{row.number}",
+                class: if is_on_turn { "rack-score rack-score-active" } else { "rack-score" },
+                span { class: "rack-score-name", "{label}" }
+                span { class: "rack-score-value", "{score}" }
+                if let Some(delta) = last_move_delta(moves, row.number) {
+                    span { class: "rack-score-delta", "{delta:+}" }
+                }
+            }
+        }
+    });
+
+    let has_undecided_blank = composition
+        .staged
+        .iter()
+        .any(|staged| staged.tile == Tile::Blank { acting_as: None });
+    let picked = composition.blank_letter;
+    let blank_letters = rules.letters().map(|letter| {
+        let grapheme = rules.letter_grapheme(letter).to_string();
+        rsx! {
+            button {
+                key: "{grapheme}",
+                class: if picked == Some(letter) {
+                    "blank-letter-button blank-letter-button-active"
+                } else {
+                    "blank-letter-button"
+                },
+                onclick: move |_| client.compose(|move_, _, _| move_.name_blank(letter)),
+                "{grapheme}"
+            }
+        }
+    });
+
+    // The one message slot, of one size whatever is in it, so that it never
+    // moves the tiles below. The arrangement on the board comes first, then
+    // what went wrong, then whose turn it is.
+    let preview = client
+        .dictionaries
+        .read()
+        .get(&view.language)
+        .and_then(|dictionary| {
+            composition.preview(&screen.drawn.board, screen.rack()?, &rules, dictionary)
+        });
+    let message = if let Some(preview) = preview {
+        rsx! {
+            div { class: if preview.is_legal { "preview-banner" } else { "preview-banner preview-banner-error" },
+                div { class: "preview-banner-top",
+                    h3 { class: "preview-title", "{preview.headline}" }
+                    if let Some(score) = preview.score {
+                        span { class: "preview-score", "+{score}" }
+                    }
+                }
+                if preview.is_legal && !preview.detail.is_empty() {
+                    p { class: "composer-copy", "{preview.detail}" }
+                }
+            }
+        }
+    } else if let Some(error) = (client.error_message)() {
+        rsx! {
+            div { class: "preview-banner preview-banner-error",
+                p { class: "composer-copy", "{error}" }
+            }
+        }
+    } else if is_active {
+        rsx! {
+            div { class: "preview-banner",
+                p { class: "composer-copy", "{turn_message(&screen, &names)}" }
+            }
+        }
+    } else {
+        rsx! {}
+    };
+
+    let is_exchanging = composition.is_exchanging();
+    let chosen = composition.exchange.as_ref().map_or(0, |tiles| tiles.len());
+    let can_act = IS_ONLINE() && !is_busy && screen.is_on_turn();
+    let can_play = can_play(client, &screen);
+    let can_resign = IS_ONLINE() && !is_busy && screen.can_compose();
+    let can_turn = composition.staged.len() == 1;
+    let turn_label = match composition.direction(&screen.drawn.board) {
+        Direction::Horizontal => "⇄ Switch to Down",
+        Direction::Vertical => "⇄ Switch to Across",
+    };
+    let seat = key.seat;
+    let own_name = name_of(&names, seat);
+    let (pass_key, exchange_key) = (key.clone(), key.clone());
+    let exchange_tiles: Vec<Tile> = composition
+        .exchange
+        .iter()
+        .flat_map(|chosen| chosen.values().copied())
+        .collect();
+
+    rsx! {
+        div { class: "rack-panel",
+            // The scores and the bag, where the eye already is: on a phone the
+            // table of seats is far above the board (#3).
+            div { class: "rack-scores",
+                if view.status != GameStatus::Waiting { {scores} }
+                // Unread chat, where the eye already is. On a
+                // phone the chat panel can be off screen
+                // entirely, and an indicator only in the games
+                // list tells nobody anything while they are
+                // playing. Same signal as the chat panel's own,
+                // so the two cannot disagree.
+                if crate::app::HAS_UNREAD_CHAT() {
+                    // A button, not a label: it says there is a
+                    // message somewhere below, so it should be
+                    // the way to get there. Scrolling the panel
+                    // into view is also what marks the message
+                    // read, since the seen clock only counts
+                    // time the chat is actually visible.
+                    button {
+                        // Colour says *where*: gold for this
+                        // game, clay for another — the same
+                        // colours the game rows use, so the two
+                        // read as one signal rather than two.
+                        class: if crate::app::UNREAD_IS_THIS_GAME() {
+                            "rack-scores-unread rack-scores-unread-here"
+                        } else {
+                            "rack-scores-unread rack-scores-unread-elsewhere"
+                        },
+                        title: if crate::app::UNREAD_IS_THIS_GAME() {
+                            "New message in this game — click to read it"
+                        } else {
+                            "New message in another game"
+                        },
+                        onclick: move |_| on_show_unread.call(()),
+                        "✉"
+                    }
+                }
+                span { class: "rack-scores-bag", "Bag {view.bag_count}" }
+            }
+            if has_undecided_blank {
+                div { class: "blank-picker",
+                    p { class: "composer-copy", "Blank tile — choose a letter" }
+                    div { class: "blank-picker-grid", {blank_letters} }
+                }
+            }
+            div { class: "preview-slot", {message} }
+            if own.len() > 1 {
+                p { class: "rack-owner", "{own_name}" }
+            }
+            div { class: "rack-row",
+                RackView { client, screen: screen.clone() }
+            }
+            for other in own.iter().copied().filter(|other| *other != seat) {
+                OtherRack {
+                    key: "{other}",
+                    client,
+                    screen: screen.clone(),
+                    seat: other,
+                    name: name_of(&names, other),
+                }
+            }
+
+            div { class: "turn-actions",
+                div { class: "turn-actions-left",
+                    if screen.rack().is_some_and(|rack| !rack.is_empty()) {
+                        button {
+                            class: "direction-button direction-button-muted",
+                            onclick: move |_| client.shuffle_rack(),
+                            "Shuffle"
                         }
-                        div { class: "turn-actions-buttons",
-                            if is_active && exchange_mode {
-                                button {
-                                    class: "toggle-button toggle-button-muted",
-                                    disabled: is_loading,
-                                    onclick: move |_| on_cancel_exchange.call(()),
-                                    "Cancel"
-                                }
-                                button {
-                                    class: "toggle-button",
-                                    disabled: is_loading || !can_confirm_exchange,
-                                    onclick: move |_| on_confirm_exchange.call(()),
-                                    "Confirm Exchange ({exchange_selected.len()})"
-                                }
-                            }
-                            if is_active && !exchange_mode {
-                                button {
-                                    class: "toggle-button toggle-button-muted",
-                                    disabled: is_loading || !can_pass,
-                                    onclick: move |_| on_pass.call(()),
-                                    "Pass"
-                                }
-                                button {
-                                    class: "toggle-button toggle-button-muted",
-                                    disabled: is_loading || !can_toggle_exchange,
-                                    onclick: move |_| on_toggle_exchange_mode.call(()),
-                                    "Exchange"
-                                }
-                                button {
-                                    class: "toggle-button",
-                                    disabled: is_loading || !can_submit_manual,
-                                    onclick: move |_| on_submit_manual.call(()),
-                                    "Play"
-                                }
-                            }
+                    }
+                    if !composition.staged.is_empty() {
+                        button {
+                            class: "direction-button direction-button-muted",
+                            onclick: move |_| client.compose(|move_, _, _| move_.clear()),
+                            "Clear"
                         }
-                        if is_active && !exchange_mode {
-                            div { class: "turn-actions-resign",
-                                button {
-                                    class: "toggle-button toggle-button-muted resign-button",
-                                    disabled: is_loading || !can_resign,
-                                    onclick: move |_| confirming_resign.set(true),
-                                    "Resign"
-                                }
-                            }
+                    }
+                    if can_turn {
+                        button {
+                            class: "direction-button direction-button-muted",
+                            title: "Change which way this word reads — same as pressing space bar",
+                            onclick: move |_| client.compose(|move_, board, _| move_.turn(board)),
+                            "{turn_label}"
+                        }
+                    }
+                }
+                div { class: "turn-actions-buttons",
+                    if is_active && is_exchanging {
+                        button {
+                            class: "toggle-button toggle-button-muted",
+                            disabled: is_busy,
+                            onclick: move |_| client.compose(|move_, _, _| move_.clear()),
+                            "Cancel"
+                        }
+                        button {
+                            class: "toggle-button",
+                            disabled: !can_act || chosen == 0,
+                            onclick: move |_| {
+                                client
+                                    .take_turn(
+                                        exchange_key.clone(),
+                                        GameMessage::Exchange {
+                                            seat,
+                                            tiles: exchange_tiles.clone(),
+                                        },
+                                    )
+                            },
+                            "Confirm Exchange ({chosen})"
+                        }
+                    }
+                    if is_active && !is_exchanging {
+                        button {
+                            class: "toggle-button toggle-button-muted",
+                            disabled: !can_act,
+                            onclick: move |_| {
+                                client.take_turn(pass_key.clone(), GameMessage::Pass { seat })
+                            },
+                            "Pass"
+                        }
+                        button {
+                            class: "toggle-button toggle-button-muted",
+                            disabled: !can_act,
+                            onclick: move |_| client.compose(|move_, _, _| move_.start_exchange()),
+                            "Exchange"
+                        }
+                        button {
+                            class: "toggle-button",
+                            disabled: !can_play,
+                            onclick: move |_| play(client),
+                            "Play"
+                        }
+                    }
+                }
+                if is_active && !is_exchanging {
+                    div { class: "turn-actions-resign",
+                        button {
+                            class: "toggle-button toggle-button-muted resign-button",
+                            disabled: !can_resign,
+                            onclick: move |_| confirming_resign.set(true),
+                            "Resign"
                         }
                     }
                 }
             }
+        }
 
-            if confirming_resign() {
-                div { class: "modal-backdrop",
-                    div { class: "modal-card",
-                        h2 { class: "modal-title", "Resign this game?" }
-                        p { class: "modal-copy", "This ends the game immediately — there's no undoing it." }
-                        div { class: "modal-actions",
-                            button {
-                                class: "toggle-button toggle-button-muted",
-                                onclick: move |_| confirming_resign.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                class: "toggle-button",
-                                onclick: move |_| {
-                                    confirming_resign.set(false);
-                                    on_resign.call(());
-                                },
-                                "Yes, resign"
-                            }
+        if confirming_resign() {
+            div { class: "modal-backdrop",
+                div { class: "modal-card",
+                    h2 { class: "modal-title", "Resign this game?" }
+                    p { class: "modal-copy",
+                        if own.len() > 1 {
+                            "{own_name} leaves the game — there's no undoing it."
+                        } else {
+                            "You leave the game — there's no undoing it."
+                        }
+                    }
+                    div { class: "modal-actions",
+                        button {
+                            class: "toggle-button toggle-button-muted",
+                            onclick: move |_| confirming_resign.set(false),
+                            "Cancel"
+                        }
+                        button {
+                            class: "toggle-button",
+                            onclick: move |_| {
+                                confirming_resign.set(false);
+                                client.take_turn(key.clone(), GameMessage::Resign { seat });
+                            },
+                            "Yes, resign"
                         }
                     }
                 }
@@ -516,72 +397,158 @@ pub fn Home(
     }
 }
 
-/// Board squares to highlight as "the last move" — whatever `moves.last()`
-/// placed, which is empty for a pass/exchange/resign/timeout (nothing on
-/// the board changed) rather than falling back to an earlier placement.
-fn last_move_board_indices(moves: &[MoveRecordDto]) -> HashSet<usize> {
-    moves
-        .last()
-        .map(|record| {
-            record
-                .positions
-                .iter()
-                .map(|p| p.y as usize * crate::app::BOARD_WIDTH + p.x as usize)
-                .collect()
-        })
-        .unwrap_or_default()
+/// Whether the staged tiles may be sent. Whether they make a legal word is the
+/// server's to say, so an arrangement marked illegal may be sent too.
+fn can_play(client: Client, screen: &Screen) -> bool {
+    IS_ONLINE()
+        && !(client.is_loading)()
+        && screen.is_on_turn()
+        && !screen.composition.is_exchanging()
+        && !screen.composition.staged.is_empty()
 }
 
-/// The persistent "who won, and why" banner shown once a game finishes —
-/// previously the only way to tell was to notice the status badge in the
-/// games list and work the scores out by hand. `None` while the game is
-/// still in progress.
-fn finished_game_summary(game: &GameStateDto) -> Option<String> {
-    // An aborted game is terminal but not a result — no winner to announce,
-    // just a note that it was called off.
-    if game.status == GameStatus::Aborted {
-        return Some("Game aborted.".to_string());
-    }
-    if game.status != GameStatus::Finished {
-        return None;
-    }
-
-    let seat_name = |seat: u8| -> &str {
-        game.participants
-            .iter()
-            .find(|p| p.seat_number == seat)
-            .map(|p| p.display_name.as_str())
-            .unwrap_or("Someone")
+fn play(client: Client) {
+    let Some(screen) = client.screen() else {
+        return;
     };
-
-    let outcome = match game.winner_seat {
-        Some(seat) => format!("Game over — {} won!", seat_name(seat)),
-        None => "Game over — it's a tie!".to_string(),
+    let Some(key) = screen.key.clone().filter(|_| can_play(client, &screen)) else {
+        return;
     };
-
-    match (game.final_bonus_seat, game.final_bonus_points) {
-        (Some(seat), Some(points)) if points > 0 => Some(format!(
-            "{outcome} {} went out and picked up a {points}-point bonus from the other players' racks.",
-            seat_name(seat)
-        )),
-        _ => Some(outcome),
+    match screen.composition.candidate(&screen.drawn.board) {
+        Ok(candidate) => client.take_turn(
+            key.clone(),
+            GameMessage::Place {
+                seat: key.seat,
+                candidate,
+            },
+        ),
+        Err(error) => {
+            let mut error_message = client.error_message;
+            error_message.set(Some(error));
+        }
     }
 }
 
-fn current_turn_name(game: &GameStateDto) -> &str {
-    game.participants
-        .iter()
-        .find(|participant| participant.seat_number == game.current_seat)
-        .map(|participant| participant.display_name.as_str())
-        .unwrap_or("Unknown")
+fn on_key(client: Client, event: &KeyboardEvent) {
+    let Some(screen) = client.screen() else {
+        return;
+    };
+    // Wherever the cursor is: once tiles are staged, Enter plays them as the
+    // Play button does.
+    if event.key() == Key::Enter {
+        if can_play(client, &screen) {
+            event.prevent_default();
+            play(client);
+        }
+        return;
+    }
+    if screen.composition.cursor.is_none() || !screen.can_compose() {
+        return;
+    }
+    // Holding any of Ctrl/Shift/Alt while arrowing lets the cursor step *onto*
+    // occupied cells (a played letter, or a tile staged earlier this turn)
+    // instead of skipping past them — e.g. to land on a specific staged tile
+    // and Delete it.
+    let onto_occupied = event
+        .modifiers()
+        .intersects(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT);
+    let step = |direction, forward| {
+        event.prevent_default();
+        client
+            .compose(|move_, board, _| move_.move_cursor(board, direction, forward, onto_occupied));
+    };
+    match event.key() {
+        Key::ArrowLeft => step(Direction::Horizontal, false),
+        Key::ArrowRight => step(Direction::Horizontal, true),
+        Key::ArrowUp => step(Direction::Vertical, false),
+        Key::ArrowDown => step(Direction::Vertical, true),
+        Key::Backspace => {
+            event.prevent_default();
+            client.compose(|move_, board, _| move_.backspace(board));
+        }
+        Key::Delete => {
+            event.prevent_default();
+            client.compose(|move_, _, _| move_.delete());
+        }
+        Key::Character(text) if text == " " => {
+            if screen.composition.staged.len() == 1 {
+                event.prevent_default();
+                client.compose(|move_, board, _| move_.turn(board));
+            }
+        }
+        Key::Character(text) if text.chars().count() == 1 && screen.can_stage() => {
+            let alphabet = screen.view.variant.rules().alphabet;
+            if let Some(letter) = alphabet.to_letter(&text.to_uppercase()) {
+                event.prevent_default();
+                client.compose(|move_, board, rack| move_.type_letter(board, rack, letter));
+            }
+        }
+        _ => {}
+    }
 }
 
-fn format_status(game: &GameStateDto) -> &'static str {
-    match game.status {
-        api::GameStatus::Waiting => "Waiting",
-        api::GameStatus::Active => "Playing",
-        api::GameStatus::Finished => "Finished",
-        api::GameStatus::Aborted => "Aborted",
+// ----- the words --------------------------------------------------------------
+
+fn name_of(names: &[String], seat: u8) -> String {
+    names
+        .get(usize::from(seat))
+        .cloned()
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
+/// What just happened and whose turn it is now, as drawn.
+fn turn_message(screen: &Screen, names: &[String]) -> String {
+    let seat = screen.drawn.seat_on_turn;
+    let own = screen.own_seats();
+    let turn = if !own.contains(&seat) || screen.drawn.behind {
+        format!("Waiting for {}", name_of(names, seat))
+    } else if own.len() > 1 {
+        format!("Your turn, as {}", name_of(names, seat))
+    } else {
+        "Your turn".to_string()
+    };
+    match screen.drawn.last_turn(&screen.view) {
+        Some(last) => format!("{}. {turn}", describe(last, &name_of(names, last.seat))),
+        None => turn,
+    }
+}
+
+fn status_text(status: GameStatus) -> &'static str {
+    match status {
+        GameStatus::Waiting => "Waiting",
+        GameStatus::Active => "Playing",
+        GameStatus::Finished => "Finished",
+        GameStatus::Aborted => "Aborted",
+    }
+}
+
+/// How the game ended. An aborted game has no result, only that it was called
+/// off.
+fn result(view: &GameView, names: &[String]) -> String {
+    if view.status == GameStatus::Aborted {
+        return "Game aborted.".to_string();
+    }
+    let won: Vec<String> = winners(view)
+        .into_iter()
+        .map(|seat| name_of(names, seat))
+        .collect();
+    let outcome = match won.as_slice() {
+        [] => "Game over.".to_string(),
+        [winner] => format!("Game over — {winner} won!"),
+        [first @ .., last] => {
+            format!(
+                "Game over — it's a tie between {} and {last}!",
+                first.join(", ")
+            )
+        }
+    };
+    match view.final_bonus {
+        Some(bonus) if bonus.points > 0 => format!(
+            "{outcome} {} went out and picked up a {}-point bonus from the other players' racks.",
+            name_of(names, bonus.seat),
+            bonus.points
+        ),
+        _ => outcome,
     }
 }
 
@@ -622,53 +589,35 @@ fn seat_labels(names: &[String]) -> Vec<String> {
     }
 }
 
-/// The score a seat took on its most recent move, for the scores row.
-///
-/// A narrower question than the seats table's `last_move_cell`, which also
-/// wants the word, the move type and the elapsed time. Here only the number
-/// matters: the totals say who is winning, and this says who is *moving*.
-///
-/// `None` for a seat that has not played yet, which is different from a seat
-/// that scored nothing — a pass gives `Some(0)`, and showing "+0" says
-/// something true that a blank would not.
-fn last_move_delta(moves: &[MoveRecordDto], seat_number: u8) -> Option<i32> {
+/// The score a seat took on its last turn drawn. `None` for a seat that has not
+/// played yet, which is different from one that scored nothing: a pass is "+0".
+fn last_move_delta(moves: &[MoveRecord], seat: u8) -> Option<i32> {
     moves
         .iter()
         .rev()
-        .find(|record| record.seat_number == seat_number)
+        .find(|record| record.seat == seat && record.kind.is_turn())
         .map(|record| record.score_delta)
 }
 
 #[cfg(test)]
 mod tests {
-
-    fn move_by(seat_number: u8, score_delta: i32) -> MoveRecordDto {
-        MoveRecordDto {
-            move_number: 0,
-            seat_number,
-            move_type: "place".to_string(),
-            main_word: None,
-            score_delta,
-            elapsed_us: None,
-            positions: Vec::new(),
-            description: String::new(),
-        }
-    }
+    use super::*;
+    use crate::state::test_views::*;
+    use crate::state::{Composition, Playback};
+    use game_wire::{FinalBonus, MoveKind, SeatRack};
+    use std::collections::HashMap;
 
     #[test]
-    fn last_move_delta_takes_the_seats_most_recent_move() {
-        let moves = vec![move_by(0, 14), move_by(1, 22), move_by(0, 39)];
+    fn a_seats_last_turn_gives_its_score() {
+        let moves = [
+            record(0, MoveKind::Place, 14),
+            record(1, MoveKind::Pass, 0),
+            record(0, MoveKind::Place, 39),
+            record(0, MoveKind::RackAdjustment, -4),
+        ];
         assert_eq!(last_move_delta(&moves, 0), Some(39));
-        assert_eq!(last_move_delta(&moves, 1), Some(22));
-    }
-
-    /// A seat that has not played is not the same as one that scored
-    /// nothing, and the row shows "+0" for the second.
-    #[test]
-    fn last_move_delta_distinguishes_no_move_from_a_scoreless_one() {
-        let moves = vec![move_by(0, 0)];
-        assert_eq!(last_move_delta(&moves, 0), Some(0));
-        assert_eq!(last_move_delta(&moves, 1), None);
+        assert_eq!(last_move_delta(&moves, 1), Some(0), "a pass scores nothing");
+        assert_eq!(last_move_delta(&moves, 2), None, "no turn yet");
     }
 
     #[test]
@@ -704,171 +653,68 @@ mod tests {
         let names = vec!["   ".to_string(), "Greedy 1".to_string()];
         assert_eq!(seat_labels(&names), vec!["   ", "Greedy 1"]);
     }
-    use super::*;
-    use crate::game_adapter::ParticipantDto;
-
-    fn place_record(positions: Vec<api::PositionDto>) -> MoveRecordDto {
-        MoveRecordDto {
-            move_number: 1,
-            seat_number: 0,
-            move_type: "place".to_string(),
-            main_word: Some("CAT".to_string()),
-            score_delta: 10,
-            positions,
-            description: String::new(),
-            elapsed_us: None,
-        }
-    }
-
-    fn pass_record() -> MoveRecordDto {
-        MoveRecordDto {
-            move_number: 2,
-            seat_number: 1,
-            move_type: "pass".to_string(),
-            main_word: None,
-            score_delta: 0,
-            positions: Vec::new(),
-            description: String::new(),
-            elapsed_us: None,
-        }
-    }
 
     #[test]
-    fn highlights_the_last_placed_move_s_squares() {
-        let moves = vec![place_record(vec![
-            api::PositionDto { x: 7, y: 7 },
-            api::PositionDto { x: 8, y: 7 },
-        ])];
-        let indices = last_move_board_indices(&moves);
-        assert_eq!(indices, HashSet::from([7 * 15 + 7, 7 * 15 + 8]));
-    }
-
-    #[test]
-    fn a_trailing_pass_has_nothing_to_highlight_even_after_an_earlier_placement() {
-        let moves = vec![
-            place_record(vec![api::PositionDto { x: 7, y: 7 }]),
-            pass_record(),
-        ];
-        assert!(last_move_board_indices(&moves).is_empty());
-    }
-
-    #[test]
-    fn no_moves_yet_highlights_nothing() {
-        assert!(last_move_board_indices(&[]).is_empty());
-    }
-
-    fn participant(seat_number: u8, display_name: &str, score: i32) -> ParticipantDto {
-        ParticipantDto {
-            seat_id: u32::from(seat_number),
-            addressee_id: None,
-            seat_number,
-            kind: api::SeatKind::Human,
-            display_name: display_name.to_string(),
-            player_id: None,
-            engine_id: None,
-            score,
-            invitation_status: None,
-            invited_email: None,
-            rating_before: None,
-            rating_after: None,
-            current_rating: None,
-            resigned: false,
-        }
-    }
-
-    fn finished_game(
-        winner_seat: Option<u8>,
-        final_bonus_seat: Option<u8>,
-        final_bonus_points: Option<i32>,
-        participants: Vec<ParticipantDto>,
-    ) -> GameStateDto {
-        GameStateDto {
-            id: "game-1".to_string(),
-            version: 0,
-            status: GameStatus::Finished,
-            creator_player_id: None,
-            variant: "official".to_string(),
-            language: "sowpods".to_string(),
-            board_layout: "official".to_string(),
-            turn_number: 5,
-            current_seat: 0,
-            winner_seat,
-            final_bonus_seat,
-            final_bonus_points,
-            bag_count: 0,
-            move_time_limit_seconds: 0,
-            turn_started_at: 0,
-            participants,
-            board: Vec::new(),
-            racks: Vec::new(),
-            moves: Vec::new(),
-            messages: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn in_progress_game_has_no_summary() {
-        let mut game = finished_game(Some(0), None, None, vec![participant(0, "Alice", 10)]);
-        game.status = GameStatus::Active;
-        assert_eq!(finished_game_summary(&game), None);
-    }
-
-    #[test]
-    fn names_the_winner_with_no_rack_bonus() {
-        let game = finished_game(
-            Some(1),
-            None,
-            None,
-            vec![participant(0, "Alice", 5), participant(1, "Bob", 20)],
-        );
+    fn the_result_names_the_winner_the_tie_and_the_bonus() {
+        let names = ["Alice".to_string(), "Bob".to_string()];
+        let mut game = view("g", 1);
+        add(&mut game, record(0, MoveKind::Place, 10));
+        add(&mut game, record(1, MoveKind::Place, 10));
+        game.status = GameStatus::Finished;
         assert_eq!(
-            finished_game_summary(&game),
-            Some("Game over — Bob won!".to_string())
+            result(&game, &names),
+            "Game over — it's a tie between Alice and Bob!"
         );
+        game.winner_seat = Some(1);
+        assert_eq!(result(&game, &names), "Game over — Bob won!");
+        for (points, expected) in [
+            (0, "Game over — Bob won!"),
+            (
+                8,
+                "Game over — Bob won! Alice went out and picked up a 8-point bonus from the other players' racks.",
+            ),
+        ] {
+            game.final_bonus = Some(FinalBonus { seat: 0, points });
+            assert_eq!(result(&game, &names), expected);
+        }
+        game.status = GameStatus::Aborted;
+        assert_eq!(result(&game, &names), "Game aborted.");
     }
 
     #[test]
-    fn a_tie_names_no_one() {
-        let game = finished_game(
-            None,
-            None,
-            None,
-            vec![participant(0, "Alice", 10), participant(1, "Bob", 10)],
-        );
-        assert_eq!(
-            finished_game_summary(&game),
-            Some("Game over — it's a tie!".to_string())
-        );
-    }
-
-    #[test]
-    fn going_out_names_the_winner_and_the_rack_bonus() {
-        let game = finished_game(
-            Some(0),
-            Some(0),
-            Some(10),
-            vec![participant(0, "Alice", 30), participant(1, "Bob", -10)],
-        );
-        assert_eq!(
-            finished_game_summary(&game),
-            Some(
-                "Game over — Alice won! Alice went out and picked up a 10-point bonus from the other players' racks."
-                    .to_string()
+    fn the_line_under_the_board_follows_what_is_drawn() {
+        let alice = player(ALICE);
+        let none: HashMap<_, Composition> = HashMap::new();
+        let mut game = view("g", 1);
+        let said = |game: &GameView, playback: Option<&Playback>| {
+            let names = short_names(&seats_of(game));
+            turn_message(
+                &Screen::new(game, Some(&alice), None, playback, &none),
+                &names,
             )
-        );
-    }
-
-    #[test]
-    fn a_zero_point_bonus_is_not_worth_mentioning() {
-        let game = finished_game(
-            Some(0),
-            Some(0),
-            Some(0),
-            vec![participant(0, "Alice", 30), participant(1, "Bob", 0)],
-        );
+        };
+        assert_eq!(said(&game, None), "Your turn");
+        place(&mut game, 0, 7, 7, "CAT", 10);
+        game.current_seat = 1;
         assert_eq!(
-            finished_game_summary(&game),
-            Some("Game over — Alice won!".to_string())
+            said(&game, None),
+            "alice played CAT for 10. Waiting for bot"
         );
+        add(&mut game, record(1, MoveKind::Pass, 0));
+        game.current_seat = 0;
+        assert_eq!(said(&game, None), "bot passed. Your turn");
+        let behind = Playback {
+            game: game.game_id.clone(),
+            shown: 1,
+        };
+        assert_eq!(
+            said(&game, Some(&behind)),
+            "alice played CAT for 10. Waiting for bot"
+        );
+        // With two seats it says which of them is on turn (GAME-4).
+        game.seats
+            .push(playing(2, ALICE, SeatRack::Visible(rack("DOG", 0))));
+        game.current_seat = 2;
+        assert_eq!(said(&game, None), "bot passed. Your turn, as alice 3");
     }
 }

@@ -1,0 +1,655 @@
+//! What the client holds, and the only code that changes it (71-07, *The
+//! model*).
+//!
+//! [`Client`] is the signals and the handlers over them: a handler changes the
+//! one thing it is about, and what is on the screen is worked out by
+//! [`crate::state`]. Every state of a game the server sends, whether an answer
+//! or a frame, goes through [`Client::on_server_state`].
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+
+use api::PlayerSessionDto;
+use api::game::{AcceptedDto, GameStateDto, GameSummaryDto, OpenSeatDto};
+use dioxus::core::spawn_forever;
+use dioxus::prelude::*;
+use game_wire::{
+    GameId, GameLink, GameMessage, GameUpdate, GameView, PlayerId, SeatId, game_from_dto,
+};
+use rules_shared::{Alphabet, BoardState, Rack, TieredDictionary, VariantRules};
+
+use crate::app::{Failure, get, mark_offline, post, sleep_ms};
+use crate::components::games_panel::CustomGameSubmission;
+use crate::compose::{RackTile, in_order, move_in_order, rack_tiles, shuffle};
+use crate::link::{StreamEnd, WebLink, refusal_sentence, unreadable};
+use crate::seats::{GameList, hide_messages};
+use crate::state::{
+    Composition, CompositionKey, Drawn, MOVE_HOLD_MS, Playback, Screen, SeatChoice, current_view,
+    drop_ended, seats_held_by, should_apply_update,
+};
+
+/// Delay between attempts to open a game's socket again.
+const WEBSOCKET_RETRY_MS: u64 = 3000;
+
+/// A tile being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drag {
+    /// From the rack, by its place there.
+    Rack(usize),
+    /// From the square it was staged on.
+    Staged(usize),
+}
+
+/// The client's state. Every field is a signal, so a copy is the same client.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Client {
+    pub server_url: Signal<String>,
+    pub session: Signal<Option<PlayerSessionDto>>,
+    pub games: Signal<GameList>,
+    /// The game the player has open.
+    selected: Signal<Option<GameId>>,
+    /// The last state the server sent of the selected game. Written by
+    /// `on_server_state` alone.
+    cache: Signal<Option<GameView>>,
+    /// The moves being composed, one for each game and seat.
+    compositions: Signal<HashMap<CompositionKey, Composition>>,
+    playback: Signal<Option<Playback>>,
+    /// A task is drawing moves one at a time.
+    stepping: Signal<bool>,
+    seat_choice: Signal<Option<SeatChoice>>,
+    /// The order the player has put each rack in.
+    rack_orders: Signal<HashMap<CompositionKey, Vec<usize>>>,
+    pub drag: Signal<Option<Drag>>,
+    /// By language, once fetched.
+    pub dictionaries: Signal<HashMap<String, &'static TieredDictionary>>,
+    dictionaries_asked_for: Signal<HashSet<String>>,
+    pub is_loading: Signal<bool>,
+    pub info_message: Signal<Option<String>>,
+    pub error_message: Signal<Option<String>>,
+}
+
+/// Makes the client, for as long as the calling component lives.
+pub fn use_client(server_url: impl FnOnce() -> String) -> Client {
+    Client {
+        server_url: use_signal(server_url),
+        session: use_signal(|| None),
+        games: use_signal(GameList::default),
+        selected: use_signal(|| None),
+        cache: use_signal(|| None),
+        compositions: use_signal(HashMap::new),
+        playback: use_signal(|| None),
+        stepping: use_signal(|| false),
+        seat_choice: use_signal(|| None),
+        rack_orders: use_signal(HashMap::new),
+        drag: use_signal(|| None),
+        dictionaries: use_signal(HashMap::new),
+        dictionaries_asked_for: use_signal(HashSet::new),
+        is_loading: use_signal(|| false),
+        info_message: use_signal(|| Some("Loading games from server...".to_string())),
+        error_message: use_signal(|| None),
+    }
+}
+
+// ----- reading ----------------------------------------------------------------
+
+impl Client {
+    pub fn token(&self) -> Option<String> {
+        self.session
+            .read()
+            .as_ref()
+            .map(|session| session.session_token.clone())
+    }
+
+    pub fn viewer(&self) -> Option<PlayerId> {
+        self.session
+            .read()
+            .as_ref()
+            .map(|session| PlayerId(session.player_id.clone()))
+    }
+
+    pub fn selected(&self) -> Option<GameId> {
+        self.selected.read().clone()
+    }
+
+    /// The open game, once its state is here.
+    pub fn view(&self) -> Option<GameView> {
+        current_view(self.selected.read().as_ref(), self.cache.read().as_ref()).cloned()
+    }
+
+    /// What the screens show of the open game.
+    pub fn screen(&self) -> Option<Screen> {
+        let (selected, cache) = (self.selected.read(), self.cache.read());
+        let view = current_view(selected.as_ref(), cache.as_ref())?;
+        Some(Screen::new(
+            view,
+            self.viewer().as_ref(),
+            self.seat_choice.read().as_ref(),
+            self.playback.read().as_ref(),
+            &self.compositions.read(),
+        ))
+    }
+
+    /// A rack's tiles in the order the player has put them in.
+    pub fn rack_in_order(&self, key: &CompositionKey, tiles: &[RackTile]) -> Vec<RackTile> {
+        in_order(tiles, self.rack_orders.read().get(key))
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.server_url.peek())
+    }
+}
+
+// ----- the server's states ----------------------------------------------------
+
+impl Client {
+    /// The one place a game's state enters the client. `fresh` is the first
+    /// state after a reconnect, which is drawn whole.
+    fn on_server_state(mut self, view: GameView, fresh: bool) {
+        let selected = self.selected.peek().clone();
+        if should_apply_update(selected.as_ref(), self.cache.peek().as_ref(), &view) {
+            self.cache.set(Some(view));
+        } else if !fresh || selected.as_ref() != Some(&view.game_id) {
+            return;
+        }
+        let Some(view) = self.cache.peek().clone() else {
+            return;
+        };
+        let own = seats_held_by(&view, self.viewer().as_ref());
+        let before = self.playback.peek().clone();
+        let after = Playback::after(before.as_ref(), &view, &own, fresh);
+        let drew_a_move = !fresh
+            && before.is_some_and(|before| before.game == after.game && before.shown < after.shown);
+        self.draw(&view, after);
+        self.play_back(drew_a_move);
+    }
+
+    /// Changes how much of the game is drawn, and drops the compositions that
+    /// no longer stand on the board it leaves.
+    fn draw(mut self, view: &GameView, playback: Playback) {
+        let board = Drawn::new(view, Some(&playback)).board;
+        self.playback.set(Some(playback));
+        self.compositions
+            .with_mut(|compositions| drop_ended(view, &board, compositions));
+    }
+
+    /// Draws the moves still to be shown, one at a time, each held for
+    /// `MOVE_HOLD_MS` before the next. `drew_a_move` says one has just been
+    /// drawn and is owed its hold.
+    fn play_back(mut self, drew_a_move: bool) {
+        if *self.stepping.peek() {
+            return;
+        }
+        if !drew_a_move && !self.step() {
+            return;
+        }
+        self.stepping.set(true);
+        spawn_forever(async move {
+            loop {
+                sleep_ms(MOVE_HOLD_MS).await;
+                if !self.step() {
+                    break;
+                }
+            }
+            self.stepping.set(false);
+        });
+    }
+
+    /// Draws the next move of the open game. Says whether there was one.
+    fn step(self) -> bool {
+        let view = current_view(self.selected.peek().as_ref(), self.cache.peek().as_ref()).cloned();
+        let playback = self.playback.peek().clone();
+        let (Some(view), Some(mut playback)) = (view, playback) else {
+            return false;
+        };
+        if !playback.step(&view) {
+            return false;
+        }
+        self.draw(&view, playback);
+        true
+    }
+
+    /// Watches the open game until the task is dropped or the server says
+    /// there is nothing more to watch.
+    pub async fn watch(self, game: GameId, token: Option<String>) {
+        let url = self.server_url.peek().clone();
+        let mut link = WebLink::new(url, token, game.clone(), Alphabet::latin26());
+        loop {
+            if link.subscribe().await.is_ok() {
+                // The server does not say what a lost socket missed, so the
+                // first state after a new one is drawn whole.
+                let mut fresh = true;
+                while let Ok(update) = link.on_event().await {
+                    match update {
+                        GameUpdate::Game { view, .. } => {
+                            self.on_server_state(view, fresh);
+                            fresh = false;
+                        }
+                        GameUpdate::GameRemoved(removed) if removed == game => {
+                            return self.leave(&game, "That game has been deleted.");
+                        }
+                        GameUpdate::GameRemoved(_) | GameUpdate::Seats(_) => {}
+                    }
+                }
+            }
+            match link.end() {
+                StreamEnd::Removed => return self.leave(&game, "That game has been deleted."),
+                StreamEnd::NotInGame => return self.leave(&game, "You are not in that game."),
+                StreamEnd::Lost => {
+                    mark_offline();
+                }
+            }
+            sleep_ms(WEBSOCKET_RETRY_MS).await;
+        }
+    }
+
+    /// Closes a game the player can no longer watch, and says why.
+    fn leave(mut self, game: &GameId, why: &str) {
+        if self.selected.peek().as_ref() == Some(game) {
+            self.selected.set(None);
+            self.error_message.set(Some(why.to_string()));
+        }
+        spawn_forever(async move {
+            let _ = self.load_games().await;
+        });
+    }
+}
+
+// ----- the games --------------------------------------------------------------
+
+impl Client {
+    /// Runs a handler's requests, showing that it is working and then what
+    /// went wrong, if anything did.
+    fn run(mut self, work: impl Future<Output = Result<(), String>> + 'static) {
+        // Not the calling component's own task: a page that closes itself on
+        // success would cancel what is still to do.
+        spawn_forever(async move {
+            self.is_loading.set(true);
+            self.error_message.set(None);
+            if let Err(error) = work.await {
+                self.error_message.set(Some(error));
+            }
+            self.is_loading.set(false);
+        });
+    }
+
+    /// Opens a game: its last known state at once if that is held, and its
+    /// current one when it comes.
+    pub fn select(mut self, game: GameId) {
+        if self.selected.peek().as_ref() != Some(&game) {
+            // A game just opened is drawn whole.
+            self.playback.set(None);
+            self.selected.set(Some(game.clone()));
+        }
+        self.run(async move {
+            self.info_message.set(None);
+            self.load_game(&game, false).await
+        });
+    }
+
+    /// Opens a game whose state has just come in an answer.
+    fn open(mut self, view: GameView) {
+        if self.selected.peek().as_ref() != Some(&view.game_id) {
+            self.playback.set(None);
+            self.selected.set(Some(view.game_id.clone()));
+        }
+        self.info_message.set(None);
+        self.on_server_state(view, false);
+    }
+
+    async fn load_game(mut self, game: &GameId, fresh: bool) -> Result<(), String> {
+        let token = self.token();
+        let answer: Result<GameStateDto, Failure> =
+            get(&self.url(&format!("/games/{}", game.0)), token.as_deref()).await;
+        let view = answer.and_then(|dto| game_from_dto(&dto).map_err(|error| unreadable(&error)));
+        match view {
+            Ok(view) => {
+                self.on_server_state(view, fresh);
+                Ok(())
+            }
+            // The player has gone on to another game: this one's failure is
+            // nothing to them now.
+            Err(_) if self.selected.peek().as_ref() != Some(game) => Ok(()),
+            Err(failure) => {
+                if matches!(failure, Failure::Refused { .. }) {
+                    self.selected.set(None);
+                }
+                Err(failure.sentence())
+            }
+        }
+    }
+
+    /// Reads the player's games and the seats anybody may take.
+    pub async fn load_games(mut self) -> Result<(), String> {
+        let Some(token) = self.token() else {
+            return Ok(());
+        };
+        let read = async {
+            let games: Vec<GameSummaryDto> = get(&self.url("/games"), Some(&token)).await?;
+            let open: Vec<OpenSeatDto> = get(&self.url("/open-seats"), Some(&token)).await?;
+            Ok(GameList::new(&games, &open))
+        };
+        let list = read.await.map_err(|failure: Failure| failure.sentence())?;
+        // An answer for an account that has since signed out is not shown.
+        if self.token().as_ref() == Some(&token) && *self.games.peek() != list {
+            self.games.set(list);
+        }
+        Ok(())
+    }
+
+    /// Reads everything on the screen again: at the start, after signing in
+    /// and after a reconnect. With no game open, opens the latest.
+    pub async fn load(mut self) -> Result<(), String> {
+        if self.token().is_none() {
+            self.info_message
+                .set(Some("Sign in to see your games.".to_string()));
+            return Ok(());
+        }
+        self.load_games().await?;
+        let open = self.selected.peek().clone();
+        let latest = self.games.peek().games.first().map(|game| game.id.clone());
+        match (open, latest) {
+            (Some(game), _) => {
+                self.info_message.set(None);
+                self.load_game(&game, true).await
+            }
+            (None, Some(game)) => {
+                self.info_message.set(None);
+                self.playback.set(None);
+                self.selected.set(Some(game.clone()));
+                self.load_game(&game, true).await
+            }
+            (None, None) => {
+                self.info_message
+                    .set(Some("No games yet. Create one to begin.".to_string()));
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads everything again after the server was out of reach.
+    pub async fn reload_after_reconnect(mut self) {
+        if let Err(error) = self.load().await {
+            self.error_message.set(Some(error));
+        }
+    }
+
+    pub fn reload(self) {
+        self.run(self.load());
+    }
+
+    pub fn refresh(self) {
+        self.run(self.load_games());
+    }
+
+    /// Drops everything that belongs to the account whose session has ended,
+    /// so that the next person to sign in on this device sees none of it.
+    pub fn sign_out(mut self) {
+        self.session.set(None);
+        self.games.set(GameList::default());
+        self.selected.set(None);
+        self.cache.set(None);
+        self.compositions.set(HashMap::new());
+        self.playback.set(None);
+        self.seat_choice.set(None);
+        self.rack_orders.set(HashMap::new());
+        self.drag.set(None);
+    }
+
+    pub fn create_game(self, submission: CustomGameSubmission) {
+        self.run(async move {
+            let request = api::CreateGameRequest {
+                seats: submission.seats,
+                seed: None,
+                variant: submission.variant,
+                language: None,
+                board_layout: None,
+                move_time_limit_seconds: submission.move_time_limit_seconds,
+            };
+            let created: GameStateDto =
+                post(&self.url("/games"), self.token().as_deref(), &request)
+                    .await
+                    .map_err(|failure| failure.sentence())?;
+            let view = game_from_dto(&created).map_err(|error| unreadable(&error).sentence())?;
+            // Only now that the server has taken it: a refusal leaves the form
+            // up with the values that caused it.
+            let mut draft_open = submission.draft_open;
+            draft_open.set(false);
+            let game = view.game_id.clone();
+            // Open before the start, so that the bots' moves are seen as they
+            // are made, and listed, since the open game shows in its own row.
+            self.open(view);
+            self.load_games().await?;
+            if submission.start_immediately {
+                let started = self.submit(&game, GameMessage::Start).await?;
+                self.on_server_state(started, false);
+                self.load_games().await?;
+            }
+            Ok(())
+        });
+    }
+}
+
+// ----- messages ---------------------------------------------------------------
+
+impl Client {
+    async fn submit(self, game: &GameId, message: GameMessage) -> Result<GameView, String> {
+        // Only a tile's letter needs the alphabet, and only the open game has
+        // tiles to send.
+        let alphabet = self.cache.peek().as_ref().map_or_else(
+            || VariantRules::official().alphabet,
+            |view| view.variant.rules().alphabet,
+        );
+        let link = WebLink::new(
+            self.server_url.peek().clone(),
+            self.token(),
+            game.clone(),
+            alphabet,
+        );
+        link.submit(game.clone(), message)
+            .await
+            .map(|accepted| accepted.view)
+            .map_err(|error| refusal_sentence(&error))
+    }
+
+    /// Sends a message about the open game.
+    pub fn send(self, message: GameMessage) {
+        let Some(game) = self.selected.peek().clone() else {
+            return;
+        };
+        self.run(async move {
+            let view = self.submit(&game, message).await?;
+            self.on_server_state(view, false);
+            self.load_games().await
+        });
+    }
+
+    /// Takes a turn for a seat. What was composed for it ends once the server
+    /// has taken the turn, and stays if it refuses.
+    pub fn take_turn(mut self, key: CompositionKey, message: GameMessage) {
+        self.run(async move {
+            let view = self.submit(&key.game, message).await?;
+            self.compositions.with_mut(|all| all.remove(&key));
+            self.info_message.set(None);
+            self.on_server_state(view, false);
+            self.load_games().await
+        });
+    }
+
+    /// Chat is not held up by, and does not hold up, anything else.
+    pub fn chat(mut self, body: String) {
+        let Some(game) = self.selected.peek().clone() else {
+            return;
+        };
+        spawn_forever(async move {
+            self.error_message.set(None);
+            match self.submit(&game, GameMessage::ChatPosted { body }).await {
+                Ok(view) => self.on_server_state(view, false),
+                Err(error) => self.error_message.set(Some(error)),
+            }
+        });
+    }
+
+    /// Takes a seat, and opens its game.
+    pub fn accept(self, game: GameId, seat: SeatId) {
+        self.run(async move { self.accepted(&game, seat).await });
+    }
+
+    async fn accepted(self, game: &GameId, seat: SeatId) -> Result<(), String> {
+        let taken = self
+            .submit(game, GameMessage::InvitationAccepted { seat })
+            .await;
+        // Read again whether or not it was had: a seat somebody else took
+        // should go from the list.
+        if let Ok(view) = &taken {
+            self.open(view.clone());
+        }
+        let listed = self.load_games().await;
+        taken.and(listed)
+    }
+
+    pub fn decline(self, game: GameId, seat: SeatId) {
+        self.run(async move {
+            let view = self
+                .submit(&game, GameMessage::InvitationDeclined { seat })
+                .await?;
+            self.on_server_state(view, false);
+            self.load_games().await
+        });
+    }
+
+    /// Takes a game that is over off the player's list, and closes it if it is
+    /// open.
+    pub fn hide(mut self, view: GameView) {
+        let Some(viewer) = self.viewer() else { return };
+        self.run(async move {
+            for message in hide_messages(&view, &viewer) {
+                self.submit(&view.game_id, message).await?;
+            }
+            if self.selected.peek().as_ref() == Some(&view.game_id) {
+                self.selected.set(None);
+            }
+            self.load_games().await
+        });
+    }
+
+    /// Follows an invitation's link: claims it, which makes the seat the
+    /// visitor's to answer and answers nothing (INV-5). Says which seat of
+    /// which game.
+    pub async fn claim(self, invitation: &str) -> Result<(GameId, SeatId), String> {
+        let claimed: AcceptedDto = post(
+            &self.url(&format!("/invitations/{invitation}/claim")),
+            self.token().as_deref(),
+            &(),
+        )
+        .await
+        .map_err(|failure| failure.sentence())?;
+        let view = game_from_dto(&claimed.game).map_err(|error| unreadable(&error).sentence())?;
+        let viewer = self.viewer();
+        crate::seats::seats_of(&view)
+            .into_iter()
+            .find(|seat| seat.invites(viewer.as_ref()))
+            .map(|seat| (view.game_id, seat.id))
+            .ok_or_else(|| "This invitation is no longer available.".to_string())
+    }
+
+    /// Claims an invitation's link and takes its seat. `on_taken` runs once
+    /// the seat is had.
+    pub fn accept_link(self, invitation: String, on_taken: impl FnOnce() + 'static) {
+        self.run(async move {
+            let (game, seat) = self.claim(&invitation).await?;
+            self.accepted(&game, seat).await?;
+            on_taken();
+            Ok(())
+        });
+    }
+
+    /// Takes a seat whose link the player has already claimed.
+    pub fn accept_claimed(self, game: GameId, seat: SeatId, on_taken: impl FnOnce() + 'static) {
+        self.run(async move {
+            self.accepted(&game, seat).await?;
+            on_taken();
+            Ok(())
+        });
+    }
+}
+
+// ----- composing --------------------------------------------------------------
+
+impl Client {
+    /// Changes the move the player is composing: the open game's, for the seat
+    /// they are acting for.
+    pub fn compose(mut self, change: impl FnOnce(&mut Composition, &BoardState, &Rack)) {
+        let Some(screen) = self.screen() else { return };
+        let (Some(key), Some(rack)) = (screen.key.clone(), screen.rack().copied()) else {
+            return;
+        };
+        let mut composition = screen.composition;
+        change(&mut composition, &screen.drawn.board, &rack);
+        self.compositions.with_mut(|compositions| {
+            if composition == Composition::default() {
+                compositions.remove(&key);
+            } else {
+                compositions.insert(key, composition);
+            }
+        });
+        // What the last attempt said is about an arrangement that is gone.
+        self.error_message.set(None);
+        self.info_message.set(None);
+    }
+
+    /// Picks which of their seats a player acts for.
+    pub fn choose_seat(mut self, seat: u8) {
+        if let Some(view) = self.view() {
+            self.seat_choice.set(Some(SeatChoice {
+                game: view.game_id,
+                seat,
+                moves: view.moves.len(),
+            }));
+        }
+    }
+
+    fn reorder(mut self, change: impl FnOnce(&mut Vec<usize>)) {
+        let Some(screen) = self.screen() else { return };
+        let (Some(key), Some(rack)) = (screen.key.clone(), screen.rack()) else {
+            return;
+        };
+        let tiles = self.rack_in_order(&key, &rack_tiles(rack, &[]));
+        let mut order = tiles.iter().map(|tile| tile.id).collect();
+        change(&mut order);
+        self.rack_orders
+            .with_mut(|orders| orders.insert(key, order));
+    }
+
+    pub fn shuffle_rack(self) {
+        self.reorder(|order| shuffle(order));
+    }
+
+    pub fn move_rack_tile(self, dragged: usize, target: usize) {
+        self.reorder(|order| move_in_order(order, dragged, target));
+    }
+
+    /// Fetches the word list a game's preview checks against, once for each
+    /// language.
+    pub fn need_dictionary(mut self, language: String) {
+        if !self
+            .dictionaries_asked_for
+            .with_mut(|asked| asked.insert(language.clone()))
+        {
+            return;
+        }
+        let (url, token) = (self.server_url.peek().clone(), self.token());
+        spawn_forever(async move {
+            match crate::app::load_client_dictionary(&url, &language, token).await {
+                Some(dictionary) => self
+                    .dictionaries
+                    .with_mut(|known| known.insert(language, dictionary)),
+                // Asked again when the next game in this language is opened.
+                None => {
+                    self.dictionaries_asked_for
+                        .with_mut(|asked| asked.remove(&language));
+                    None
+                }
+            };
+        });
+    }
+}

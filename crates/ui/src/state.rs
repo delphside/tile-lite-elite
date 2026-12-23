@@ -72,6 +72,16 @@ pub fn seats_played_by(view: &GameView, viewer: Option<&PlayerId>) -> Vec<u8> {
         .collect()
 }
 
+/// The turn-order numbers of every seat this player has held, one they have
+/// left the game from included.
+pub fn seats_held_by(view: &GameView, viewer: Option<&PlayerId>) -> Vec<u8> {
+    view.seats
+        .iter()
+        .filter(|seat| viewer.is_some() && seat.player.as_ref() == viewer)
+        .map(|seat| seat.number)
+        .collect()
+}
+
 /// The rack of a seat the viewer may see, by its turn-order number.
 pub fn visible_rack(view: &GameView, seat: u8) -> Option<&Rack> {
     view.seats
@@ -165,21 +175,6 @@ pub struct Composition {
     /// `Some` while choosing tiles to exchange: each by its place in the
     /// rack, with what it is.
     pub exchange: Option<BTreeMap<usize, Tile>>,
-}
-
-/// The key of what the player is composing: the selected game, once its state
-/// is here, and the seat they are acting for.
-pub fn current_key(
-    selected: Option<&GameId>,
-    held: Option<&GameView>,
-    viewer: Option<&PlayerId>,
-    choice: Option<&SeatChoice>,
-) -> Option<CompositionKey> {
-    let view = current_view(selected, held)?;
-    Some(CompositionKey {
-        game: view.game_id.clone(),
-        seat: acting_seat(view, viewer, choice)?,
-    })
 }
 
 /// Whether a composition still fits its game: the game is in play, every
@@ -311,6 +306,22 @@ impl Playback {
         }
     }
 
+    /// Draws the next turn, with any rack adjustment that follows it. Says
+    /// whether there was one to draw.
+    pub fn step(&mut self, view: &GameView) -> bool {
+        if !self.is_behind(view) {
+            return false;
+        }
+        let rest = &view.moves[self.shown..];
+        let first = rest.iter().take_while(|m| !m.kind.is_turn()).count();
+        let after = rest[(first + 1).min(rest.len())..]
+            .iter()
+            .take_while(|m| !m.kind.is_turn())
+            .count();
+        self.shown = (self.shown + first + 1 + after).min(view.moves.len());
+        true
+    }
+
     /// Whether moves of this state are still to be drawn.
     pub fn is_behind(&self, view: &GameView) -> bool {
         self.game == view.game_id && self.shown < view.moves.len()
@@ -408,6 +419,87 @@ impl Drawn {
             GameStatus::Aborted => true,
             GameStatus::Finished => !self.behind,
             GameStatus::Waiting | GameStatus::Active => false,
+        }
+    }
+}
+
+/// Everything the screens show of the open game, worked out from what is held:
+/// the game, the board as drawn, and the move being composed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    pub view: GameView,
+    pub drawn: Drawn,
+    pub viewer: Option<PlayerId>,
+    /// The seat the player composes for; none while they are playing no seat.
+    pub key: Option<CompositionKey>,
+    /// That seat's composition, or an empty one.
+    pub composition: Composition,
+}
+
+impl Screen {
+    pub fn new(
+        view: &GameView,
+        viewer: Option<&PlayerId>,
+        choice: Option<&SeatChoice>,
+        playback: Option<&Playback>,
+        compositions: &HashMap<CompositionKey, Composition>,
+    ) -> Self {
+        let drawn = Drawn::new(view, playback);
+        let key = acting_seat(view, viewer, choice).map(|seat| CompositionKey {
+            game: view.game_id.clone(),
+            seat,
+        });
+        let composition = key
+            .as_ref()
+            .and_then(|key| live_composition(view, &drawn.board, key, compositions))
+            .unwrap_or_default();
+        Self {
+            view: view.clone(),
+            drawn,
+            viewer: viewer.cloned(),
+            key,
+            composition,
+        }
+    }
+
+    /// The rack the player composes from.
+    pub fn rack(&self) -> Option<&Rack> {
+        visible_rack(&self.view, self.key.as_ref()?.seat)
+    }
+
+    /// The seats this player is playing, in turn order.
+    pub fn own_seats(&self) -> Vec<u8> {
+        seats_played_by(&self.view, self.viewer.as_ref())
+    }
+
+    /// Whether the player may take tiles back and move the cursor: whenever
+    /// they are in a game in play, on turn or not.
+    pub fn can_compose(&self) -> bool {
+        self.view.status == GameStatus::Active && self.rack().is_some()
+    }
+
+    /// Whether the player may put tiles on the board. Not while moves are
+    /// still being drawn, so nobody stages against a past board.
+    pub fn can_stage(&self) -> bool {
+        self.can_compose() && !self.drawn.behind && !self.composition.is_exchanging()
+    }
+
+    /// Whether the seat the player composes for may take its turn now.
+    pub fn is_on_turn(&self) -> bool {
+        self.can_compose()
+            && !self.drawn.behind
+            && self
+                .key
+                .as_ref()
+                .is_some_and(|key| key.seat == self.view.current_seat)
+    }
+
+    /// The game's status as drawn: a game that has finished is still being
+    /// played until its last move is on the board.
+    pub fn status(&self) -> GameStatus {
+        match self.view.status {
+            GameStatus::Finished if !self.drawn.result_is_due(&self.view) => GameStatus::Active,
+            status => status,
         }
     }
 }
@@ -642,6 +734,10 @@ mod tests {
     fn the_key_names_the_selected_game_and_the_acting_seat() {
         let (a, b) = (id("a"), id("b"));
         let alice = player(ALICE);
+        let key_of = |selected, held, viewer| {
+            let view = current_view(selected, held)?;
+            Screen::new(view, viewer, None, None, &HashMap::new()).key
+        };
         let one = view("a", 1);
         let mut third = one.clone();
         third.seats[0].number = 3;
@@ -665,15 +761,11 @@ mod tests {
             ),
             ("two seats", Some(&a), Some(&two), Some(2)),
         ] {
-            let key = current_key(selected, held, Some(&alice), None);
+            let key = key_of(selected, held, Some(&alice));
             assert_eq!(key.as_ref().map(|k| k.seat), seat, "{name}");
             assert!(key.is_none_or(|k| k.game == a), "{name}");
         }
-        assert_eq!(
-            current_key(Some(&a), Some(&one), None, None),
-            None,
-            "signed out"
-        );
+        assert_eq!(key_of(Some(&a), Some(&one), None), None, "signed out");
     }
 
     #[test]
@@ -1007,5 +1099,146 @@ mod tests {
         assert_eq!(winners(&game), vec![0, 1]);
         game.winner_seat = Some(1);
         assert_eq!(winners(&game), vec![1]);
+    }
+
+    #[test]
+    fn a_step_draws_one_turn_and_the_rack_adjustments_after_it() {
+        let mut game = view("a", 1);
+        for (seat, kind) in [
+            (0, MoveKind::Pass),
+            (1, MoveKind::Place),
+            (0, MoveKind::RackAdjustment),
+            (1, MoveKind::RackAdjustment),
+        ] {
+            add(&mut game, record(seat, kind, 0));
+        }
+        let mut playback = Playback {
+            game: id("a"),
+            shown: 0,
+        };
+        for shown in [1, 4] {
+            assert!(playback.step(&game));
+            assert_eq!(playback.shown, shown);
+        }
+        assert!(!playback.step(&game), "nothing left to draw");
+        let mut other = Playback {
+            game: id("b"),
+            shown: 0,
+        };
+        assert!(!other.step(&game), "another game's");
+        // Adjustments whose turn is already drawn, with no turn after them.
+        playback.shown = 2;
+        assert!(playback.step(&game));
+        assert_eq!(playback.shown, 4);
+    }
+
+    /// What a player may do, by whose turn it is, how far the drawing has got
+    /// and what they are part way through.
+    #[test]
+    fn a_screen_says_what_the_player_may_do() {
+        let alice = player(ALICE);
+        let mut on_turn = view("a", 1);
+        add(&mut on_turn, record(1, MoveKind::Pass, 0));
+        let mut off_turn = on_turn.clone();
+        off_turn.current_seat = 1;
+        let mut finished = on_turn.clone();
+        finished.status = GameStatus::Finished;
+        let mut waiting = view("a", 1);
+        waiting.status = GameStatus::Waiting;
+        let exchanging = Composition {
+            exchange: Some(BTreeMap::new()),
+            ..Composition::default()
+        };
+        let none = Composition::default();
+        let (all, behind) = (1, 0);
+        // compose, stage, take a turn; the status shown
+        for (name, game, shown, held, may, status) in [
+            (
+                "on turn",
+                &on_turn,
+                all,
+                &none,
+                [true, true, true],
+                GameStatus::Active,
+            ),
+            (
+                "off turn",
+                &off_turn,
+                all,
+                &none,
+                [true, true, false],
+                GameStatus::Active,
+            ),
+            (
+                "behind",
+                &on_turn,
+                behind,
+                &none,
+                [true, false, false],
+                GameStatus::Active,
+            ),
+            (
+                "exchanging",
+                &on_turn,
+                all,
+                &exchanging,
+                [true, false, true],
+                GameStatus::Active,
+            ),
+            (
+                "finished",
+                &finished,
+                all,
+                &none,
+                [false, false, false],
+                GameStatus::Finished,
+            ),
+            (
+                "finished, its last move to come",
+                &finished,
+                behind,
+                &none,
+                [false, false, false],
+                GameStatus::Active,
+            ),
+            (
+                "waiting",
+                &waiting,
+                all,
+                &none,
+                [false, false, false],
+                GameStatus::Waiting,
+            ),
+        ] {
+            let playback = Playback {
+                game: id("a"),
+                shown,
+            };
+            let key = CompositionKey {
+                game: id("a"),
+                seat: 0,
+            };
+            let compositions = HashMap::from([(key, held.clone())]);
+            let screen = Screen::new(game, Some(&alice), None, Some(&playback), &compositions);
+            assert_eq!(
+                [
+                    screen.can_compose(),
+                    screen.can_stage(),
+                    screen.is_on_turn()
+                ],
+                may,
+                "{name}"
+            );
+            assert_eq!(screen.status(), status, "{name}");
+        }
+        let stranger = Screen::new(
+            &on_turn,
+            Some(&player("carol")),
+            None,
+            None,
+            &HashMap::new(),
+        );
+        assert!(!stranger.can_compose());
+        assert_eq!(stranger.rack(), None);
     }
 }

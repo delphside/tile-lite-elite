@@ -51,6 +51,18 @@ pub fn tile_text(tile: Tile, alphabet: &Alphabet) -> String {
     }
 }
 
+/// The points on a tile's face. A blank has none, whatever it stands for.
+pub fn tile_value(tile: Tile, rules: &VariantRules) -> u8 {
+    match tile {
+        Tile::Letter(letter) => rules
+            .letter_values
+            .get(usize::from(letter.0))
+            .copied()
+            .unwrap_or(0),
+        Tile::Blank { .. } => 0,
+    }
+}
+
 /// The tiles of a rack in alphabet order, those staged marked as used.
 pub fn rack_tiles(rack: &Rack, staged: &[StagedTile]) -> Vec<RackTile> {
     let letters = rack.counts.iter().enumerate().flat_map(|(index, count)| {
@@ -557,6 +569,30 @@ mod tests {
             composition.type_letter(board, rack, letter(c));
         }
         composition
+    }
+
+    #[test]
+    fn a_tile_is_worth_what_its_edition_says_and_a_blank_nothing() {
+        for (rules, grapheme, value) in [
+            (VariantRules::official(), "A", 1),
+            (VariantRules::official(), "F", 4),
+            (VariantRules::official(), "Q", 10),
+            (VariantRules::german(), "Ö", 8),
+            (VariantRules::spanish(), "RR", 8),
+        ] {
+            let letter = rules.alphabet.to_letter(grapheme).expect(grapheme);
+            let blank = Tile::Blank {
+                acting_as: Some(letter),
+            };
+            assert_eq!(
+                tile_value(Tile::Letter(letter), &rules),
+                value,
+                "{grapheme}"
+            );
+            assert_eq!(tile_value(blank, &rules), 0, "a blank as {grapheme}");
+        }
+        let undecided = Tile::Blank { acting_as: None };
+        assert_eq!(tile_value(undecided, &VariantRules::official()), 0);
     }
 
     #[test]
