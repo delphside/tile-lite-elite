@@ -174,6 +174,17 @@ impl Session {
         .await
     }
 
+    /// A `POST` with no body whose success has none either (204).
+    pub async fn post_for_no_content(&self, path: &str) -> Result<(), SubmitError> {
+        succeed(
+            self.http
+                .post(format!("{}{path}", self.endpoint.base_url))
+                .bearer_auth(&self.token),
+        )
+        .await
+        .map(drop)
+    }
+
     /// A call that needs no session at all, as the registration route and the
     /// loopback-only admin routes are.
     pub async fn bare<T: DeserializeOwned>(
@@ -223,6 +234,18 @@ pub(crate) fn synthetic(status: u16, detail: &str) -> ErrorDto {
 pub(crate) async fn send<T: DeserializeOwned>(
     request: reqwest::RequestBuilder,
 ) -> Result<T, SubmitError> {
+    let response = succeed(request).await?;
+    let status = response.status();
+    response.json().await.map_err(|error| {
+        SubmitError::Refused(Box::new(synthetic(
+            status.as_u16(),
+            &format!("the server's answer could not be read: {error}"),
+        )))
+    })
+}
+
+/// [`send`] up to the body: the response of a success, or what went wrong.
+async fn succeed(request: reqwest::RequestBuilder) -> Result<reqwest::Response, SubmitError> {
     let response = request.send().await.map_err(|error| {
         if error.is_connect() || error.is_timeout() || error.is_request() {
             SubmitError::Unreachable
@@ -232,12 +255,7 @@ pub(crate) async fn send<T: DeserializeOwned>(
     })?;
     let status = response.status();
     if status.is_success() {
-        return response.json().await.map_err(|error| {
-            SubmitError::Refused(Box::new(synthetic(
-                status.as_u16(),
-                &format!("the server's answer could not be read: {error}"),
-            )))
-        });
+        return Ok(response);
     }
     if matches!(status.as_u16(), 502 | 504) {
         return Err(SubmitError::Unreachable);

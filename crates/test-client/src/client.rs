@@ -10,14 +10,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use api::game::{AcceptedDto, GameStateDto, GameSummaryDto, OpenSeatDto};
+use api::game::{GameStateDto, GameSummaryDto, InvitationAcceptedDto, OpenSeatDto};
 use api::{
     CreateGameRequest, CreateSeatRequest, PlayerSessionDto, RegisterPlayerRequest, SeatClaim,
     SeatKind,
 };
 use game_wire::{
     Accepted, GameId, GameLink, GameMessage, GameUpdate, GameView, LinkError, NewSeat, SeatId,
-    SubmitError, accepted_from_dto, game_from_dto,
+    SubmitError, game_from_dto,
 };
 use rules_shared::{MoveCandidate, Tile};
 
@@ -285,15 +285,25 @@ impl Client {
         view_of(&dto)
     }
 
-    /// Follows an invitation's link (`POST /invitations/{id}/claim`).
-    pub async fn claim(&self, invitation_id: &str) -> Result<Accepted, SubmitError> {
-        let dto: AcceptedDto = self
+    /// Accepts by an invitation's emailed link
+    /// (`POST /invitations/{id}/accept`): the game, and the seat taken.
+    pub async fn accept_link(
+        &self,
+        invitation_id: &str,
+    ) -> Result<(GameView, SeatId), SubmitError> {
+        let dto: InvitationAcceptedDto = self
             .session()
-            .post(&format!("/invitations/{invitation_id}/claim"), &())
+            .post(&format!("/invitations/{invitation_id}/accept"), &())
             .await?;
-        accepted_from_dto(&dto).map_err(|error| {
-            SubmitError::Refused(Box::new(synthetic(0, &format!("unreadable: {error}"))))
-        })
+        Ok((view_of(&dto.game)?, SeatId(dto.seat)))
+    }
+
+    /// Declines by an invitation's emailed link
+    /// (`POST /invitations/{id}/decline`).
+    pub async fn decline_link(&self, invitation_id: &str) -> Result<(), SubmitError> {
+        self.session()
+            .post_for_no_content(&format!("/invitations/{invitation_id}/decline"))
+            .await
     }
 
     /// Any message, as this account.

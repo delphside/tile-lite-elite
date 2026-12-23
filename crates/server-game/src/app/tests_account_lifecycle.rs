@@ -573,12 +573,58 @@ async fn cannot_delete_a_player_with_an_unanswered_invitation() {
     assert_deleted(app, &state, &bob.player_id).await;
 }
 
-/// DEL-2's "a seat that names it", for an email seat. Following the link names
-/// the account the seat's addressee, and no other row then names it: the seat
+/// DEL-2's "a seat that names it", for an email seat. Where the seat's
+/// addressee is an account (#439 is to name it), no other row names it: the seat
 /// has no player, the invitation names no invited player and the log names
 /// nobody. Only the seat does.
 #[tokio::test]
-async fn cannot_delete_the_player_whose_link_claimed_an_email_seat() {
+async fn cannot_delete_the_addressee_of_an_email_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+
+    let alice = register_player(app.clone(), "Alice").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            human(
+                "carol@example.com",
+                Some(SeatClaim::Email {
+                    email: "carol@example.com".to_string(),
+                }),
+            ),
+        ],
+    )
+    .await;
+    {
+        let mut held = state.lock_game(&game.id).await.expect("the game");
+        match &mut held.seats_mut()[1].state {
+            SeatState::Invited { addressee, .. } => {
+                *addressee = Some(PlayerId(carol.player_id.clone()));
+            }
+            other => panic!("an invited seat, not {other:?}"),
+        }
+        persistence::save_game(&state.db, &held)
+            .await
+            .expect("the game saves");
+    }
+    log_out(app.clone(), &carol.session_token).await;
+
+    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
+
+    abort(app.clone(), &game.id, &alice.session_token).await;
+    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
+    sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
+
+    assert_deleted(app, &state, &carol.player_id).await;
+}
+
+/// INV-2: a decline by link names nobody, whoever sends it, so it holds no
+/// account against deletion and puts the game in nobody's list.
+#[tokio::test]
+async fn a_decline_by_link_holds_no_account_and_lists_the_game_to_nobody() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
 
@@ -602,16 +648,22 @@ async fn cannot_delete_the_player_whose_link_claimed_an_email_seat() {
         .await
         .expect("invitations should load")
         .remove(0);
-    let claimed = send_claim(app.clone(), Some(&carol.session_token), &invitation.id).await;
-    assert_eq!(claimed.status(), StatusCode::OK);
+    let declined =
+        send_decline_by_link(app.clone(), Some(&carol.session_token), &invitation.id).await;
+    assert_eq!(declined.status(), StatusCode::NO_CONTENT);
+
+    let listed: Vec<api::game::GameSummaryDto> = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            "/games",
+            Some(&carol.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert!(listed.is_empty(), "the game is not in Carol's list");
     log_out(app.clone(), &carol.session_token).await;
-
-    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
-
-    abort(app.clone(), &game.id, &alice.session_token).await;
-    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
-    sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
-
     assert_deleted(app, &state, &carol.player_id).await;
 }
 

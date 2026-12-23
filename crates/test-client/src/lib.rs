@@ -14,8 +14,8 @@
 //!   signs in, and it is the same bot the server runs over its in-process
 //!   link.
 //! - [`Client`] is the scripted driver built on a link: sign in, create, add
-//!   seats, claim, accept, decline, start, play, pass, exchange, chat,
-//!   withdraw, abort, hide, read the list, and wait for the next update with a
+//!   seats, accept and decline (by message or by link), start, play, pass,
+//!   exchange, chat, withdraw, abort, hide, read the list, and wait for the next update with a
 //!   timeout.
 //! - The `test-client` binary signs in, subscribes and logs what arrives:
 //!   #10's skeleton, which attaches an engine to it.

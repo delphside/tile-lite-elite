@@ -116,7 +116,7 @@ impl World {
                 | "/games/{game_id}/seats/{seat_number}/force-resign"
                 | "/invitations/{invitation_id}/accept"
                 | "/invitations/{invitation_id}/reject"
-                | "/invitations/{invitation_id}/claim",
+                | "/invitations/{invitation_id}/decline",
             ) => None,
             (Verb::Post, path) => match path {
                 "/auth/register" => {

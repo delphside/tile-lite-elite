@@ -1,11 +1,11 @@
-//! `POST /games/{game_id}/messages`, `POST /invitations/{invitation_id}/claim`,
+//! `POST /games/{game_id}/messages`, the emailed link's accept and decline,
 //! `GET /open-seats` and the invitation's preview, at HTTP level (71-05, *The
 //! interface layer*; 71-03's table of who may send what; 71-04, *Who may
 //! accept*; INV-2, INV-5, INV-8, GAME-10).
 //!
 //! Each kind of message is sent once where it is allowed and once where it is
-//! refused, by the status and the reason a client reads. The claim's order is
-//! tested case by case, and the log's row for it is read from the database.
+//! refused, by the status and the reason a client reads. The link's refusals
+//! are tested case by case, and the log's rows are read from the database.
 
 use super::tests::{
     create_test_state, create_two_human_game, read_json, register_player, send_empty_auth,
@@ -108,14 +108,16 @@ pub(super) async fn invitation_of(state: &AppState, game_id: &str, seat: u32) ->
         .id
 }
 
-pub(super) async fn claim(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
-    send_empty_auth(
-        build_router(state.clone()),
-        Method::POST,
-        &format!("/invitations/{invitation}/claim"),
-        token,
-    )
-    .await
+pub(super) async fn accept_link(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
+    send_accept_by_link(build_router(state.clone()), token, invitation).await
+}
+
+pub(super) async fn decline_link(
+    state: &AppState,
+    token: Option<&str>,
+    invitation: &str,
+) -> Answer {
+    send_decline_by_link(build_router(state.clone()), token, invitation).await
 }
 
 async fn preview(state: &AppState, token: Option<&str>, invitation: &str) -> Answer {
@@ -1383,10 +1385,10 @@ async fn an_invitation_is_accepted_or_declined_by_its_addressee_and_an_open_seat
     );
 }
 
-// ---- the claim -----------------------------------------------------------------------
+// ---- the emailed link ----------------------------------------------------------------
 
-/// Alice's game with a seat for an address nobody has claimed, and the link.
-async fn game_with_a_link(state: &AppState, alice: &str) -> (String, u32, String) {
+/// Alice's game with a seat for an address nobody has answered, and the link.
+pub(super) async fn game_with_a_link(state: &AppState, alice: &str) -> (String, u32, String) {
     let game_id = create(
         state,
         alice,
@@ -1406,177 +1408,365 @@ async fn game_with_a_link(state: &AppState, alice: &str) -> (String, u32, String
     (game_id, seat, link)
 }
 
-#[tokio::test]
-async fn a_claim_names_the_caller_as_the_seats_addressee_and_accepts_nothing() {
-    let state = create_test_state(&test_database_url()).await;
-    let alice = register_player(build_router(state.clone()), "Alice").await;
-    let carol = register_player(build_router(state.clone()), "Carol").await;
-    let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
-    let before = version_of(&state, &game_id).await;
-
-    let answer = accepted(claim(&state, Some(&carol.session_token), &link).await).await;
-    assert_eq!(answer.reason, None);
-    assert_eq!(answer.game.version, before + 1);
-    // Still invited, now with Carol as the addressee: not claimed, not seated.
-    assert!(matches!(
-        &seat(&answer.game, seat_of_link).state,
-        SeatStateDto::Invited { invitation: InvitationDto::Email { addressee_id: Some(addressee), .. } }
-            if *addressee == carol.player_id
-    ));
-    // The seat names nobody: Carol is only its addressee until she accepts.
-    assert_eq!(seat(&answer.game, seat_of_link).player_id, None);
-
-    // The row of the log names no account: the claim is the server's change.
-    let log = log_rows(&state, &game_id).await;
-    let (kind, actor, payload) = log.last().expect("a row").clone();
-    assert_eq!(kind, "invitation_passed");
-    assert_eq!(actor, None, "no actor");
-    assert!(!payload.contains(&carol.player_id) && !payload.contains(&alice.player_id));
-
-    // Claimed again by the account it passed to: the same answer, nothing applied.
-    let again = accepted(claim(&state, Some(&carol.session_token), &link).await).await;
-    assert_eq!(again.game.version, before + 1);
-    assert_eq!(log_rows(&state, &game_id).await.len(), log.len());
-
-    // Only then may Carol accept, as a message.
-    let seated = accepted(
-        send(
-            &state,
-            &carol.session_token,
-            &game_id,
-            M::InvitationAccepted { seat: seat_of_link },
-        )
-        .await,
-    )
-    .await;
-    assert!(matches!(
-        seat(&seated.game, seat_of_link).state,
-        SeatStateDto::Claimed
-    ));
-    // And claiming the link as the holder is still a success that changes nothing.
-    let held = accepted(claim(&state, Some(&carol.session_token), &link).await).await;
-    assert_eq!(held.game.version, seated.game.version);
+async fn taken(response: Answer) -> api::game::InvitationAcceptedDto {
+    assert_eq!(response.status(), StatusCode::OK);
+    read_json(response).await
 }
 
-#[tokio::test]
-async fn a_claim_is_refused_in_the_order_the_design_gives() {
-    let state = create_test_state(&test_database_url()).await;
-    let alice = register_player(build_router(state.clone()), "Alice").await;
-    let carol = register_player(build_router(state.clone()), "Carol").await;
-    let dave = register_player(build_router(state.clone()), "Dave").await;
-    let (c, d) = (&carol.session_token, &dave.session_token);
+async fn row_of(state: &AppState, invitation: &str) -> persistence::InvitationRecord {
+    persistence::get_invitation_by_id(&state.db, invitation)
+        .await
+        .expect("the row loads")
+        .expect("the row exists")
+}
 
-    // 401 with no session, and 404 for an id nobody holds.
-    let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
-    refused(
-        claim(&state, None, &link).await,
-        401,
-        Reason::SignInRequired,
-    )
-    .await;
-    refused(
-        claim(&state, Some(c), "no-such-invitation").await,
-        404,
-        Reason::InvitationNotFound,
-    )
-    .await;
-
-    // The first claim wins; the second account is told the seat is gone.
-    accepted(claim(&state, Some(c), &link).await).await;
-    let before = version_of(&state, &game_id).await;
-    refused(
-        claim(&state, Some(d), &link).await,
-        400,
-        Reason::InvitationNotAvailable,
-    )
-    .await;
-    assert_eq!(
-        version_of(&state, &game_id).await,
-        before,
-        "nothing changed"
-    );
-
-    // An open seat has no link to claim: anybody may take it as it is.
-    let open_game = alices_open_game(&state, &alice.session_token).await;
-    let open_seat = seat_id(&state, &open_game, 1).await;
-    let open_link = invitation_of(&state, &open_game, open_seat).await;
-    refused(
-        claim(&state, Some(d), &open_link).await,
-        400,
-        Reason::InvitationNotAvailable,
-    )
-    .await;
-
-    // A spent seat's link is dead.
-    let (spent_game, spent_seat, spent_link) = game_with_a_link(&state, &alice.session_token).await;
+/// Alice starts `game_id`, a bot taking the place of the `spent` seat.
+async fn start_with_a_bot(state: &AppState, alice: &str, game_id: &str) {
     accepted(
         send(
-            &state,
-            &alice.session_token,
-            &spent_game,
-            M::SeatWithdrawn { seat: spent_seat },
-        )
-        .await,
-    )
-    .await;
-    refused(
-        claim(&state, Some(d), &spent_link).await,
-        400,
-        Reason::InvitationNotAvailable,
-    )
-    .await;
-
-    // A game that has started refuses before the seat is looked at.
-    let (started_game, started_seat, started_link) =
-        game_with_a_link(&state, &alice.session_token).await;
-    accepted(
-        send(
-            &state,
-            &alice.session_token,
-            &started_game,
-            M::SeatWithdrawn { seat: started_seat },
-        )
-        .await,
-    )
-    .await;
-    accepted(
-        send(
-            &state,
-            &alice.session_token,
-            &started_game,
+            state,
+            alice,
+            game_id,
             M::SeatAdded {
                 seat: NewSeatDto::Bot {
-                    player_id: greedy_account(&state),
+                    player_id: greedy_account(state),
                 },
             },
         )
         .await,
     )
     .await;
-    accepted(send(&state, &alice.session_token, &started_game, M::Start).await).await;
-    refused(
-        claim(&state, Some(c), &started_link).await,
-        400,
-        Reason::GameNotWaiting,
-    )
-    .await;
-
-    // An aborted game says so before anything else about the seat, to the
-    // seat's addressee, to a later claimant and for a link already dead.
-    accepted(send(&state, &alice.session_token, &game_id, M::Abort).await).await;
-    for token in [c, d] {
-        refused(
-            claim(&state, Some(token), &link).await,
-            400,
-            Reason::GameAborted,
-        )
-        .await;
-    }
-    let _ = seat_of_link;
+    accepted(send(state, alice, game_id, M::Start).await).await;
 }
 
 #[tokio::test]
-async fn a_get_never_passes_an_invitation() {
+async fn an_accept_by_link_gives_the_caller_the_seat_in_one_change() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
+    let before = version_of(&state, &game_id).await;
+    let rows = log_rows(&state, &game_id).await.len();
+
+    let answer = taken(accept_link(&state, Some(&carol.session_token), &link).await).await;
+    assert_eq!(answer.seat, seat_of_link);
+    assert_eq!(answer.game.id, game_id);
+    assert_eq!(answer.game.version, before + 1);
+    let held = seat(&answer.game, seat_of_link);
+    assert_eq!(held.state, SeatStateDto::Claimed);
+    assert_eq!(held.player_id.as_deref(), Some(carol.player_id.as_str()));
+    let stored = state.read_game(&game_id).await.unwrap();
+    assert_eq!(stored.seats()[1].display_name, "Carol");
+    drop(stored);
+
+    let log = log_rows(&state, &game_id).await;
+    assert_eq!(log.len(), rows + 1);
+    let (kind, actor, _) = log.last().expect("a row");
+    assert_eq!(kind, "invitation_accepted");
+    assert_eq!(actor.as_deref(), Some(carol.player_id.as_str()));
+    let row = row_of(&state, &link).await;
+    assert_eq!(row.status, "accepted");
+    assert_eq!(
+        row.invited_player_id.as_deref(),
+        Some(carol.player_id.as_str())
+    );
+    assert!(row.responded_at.is_some());
+
+    // The holder follows it again: the same answer, nothing changed.
+    let again = taken(accept_link(&state, Some(&carol.session_token), &link).await).await;
+    assert_eq!((again.seat, again.game.version), (seat_of_link, before + 1));
+    assert_eq!(version_of(&state, &game_id).await, before + 1);
+    assert_eq!(log_rows(&state, &game_id).await.len(), rows + 1);
+}
+
+#[tokio::test]
+async fn a_decline_by_link_takes_no_account_and_names_nobody() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+
+    // With no token, a valid one and a made-up one: the same answer.
+    for token in [None, Some(carol.session_token.as_str()), Some("made-up")] {
+        let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
+        let before = version_of(&state, &game_id).await;
+        let rows = log_rows(&state, &game_id).await.len();
+
+        let answer = decline_link(&state, token, &link).await;
+        assert_eq!(answer.status(), StatusCode::NO_CONTENT, "{token:?}");
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
+
+        assert_eq!(version_of(&state, &game_id).await, before + 1);
+        let game = state.read_game(&game_id).await.unwrap();
+        let held = game
+            .seats()
+            .iter()
+            .find(|held| held.id.0 == seat_of_link)
+            .unwrap();
+        assert_eq!(held.state, SeatState::Declined);
+        assert_eq!(held.player, None);
+        assert_eq!(held.display_name, "carol@example.com", "it keeps its name");
+        drop(game);
+        let log = log_rows(&state, &game_id).await;
+        assert_eq!(log.len(), rows + 1);
+        let (kind, actor, payload) = log.last().expect("a row");
+        assert_eq!(kind, "invitation_declined");
+        assert_eq!(actor, &None, "{token:?}");
+        assert!(!payload.contains(&carol.player_id) && !payload.contains("@"));
+        let row = row_of(&state, &link).await;
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.invited_player_id, None);
+        assert!(row.responded_at.is_some());
+
+        // Answered once.
+        refused(
+            decline_link(&state, token, &link).await,
+            400,
+            Reason::InvitationNotAvailable,
+        )
+        .await;
+        assert_eq!(version_of(&state, &game_id).await, before + 1);
+    }
+}
+
+/// The creator alone is shown the address a declined seat was invited at
+/// (INV-6).
+#[tokio::test]
+async fn only_the_creator_sees_the_address_on_a_declined_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let bob = register_player(build_router(state.clone()), "Bob").await;
+    let game_id = create(
+        &state,
+        &alice.session_token,
+        vec![
+            human("Alice", SeatClaim::Creator),
+            human("Open seat", SeatClaim::Open),
+            human(
+                "carol@example.com",
+                SeatClaim::Email {
+                    email: "carol@example.com".to_string(),
+                },
+            ),
+        ],
+    )
+    .await;
+    let open = seat_id(&state, &game_id, 1).await;
+    let emailed = seat_id(&state, &game_id, 2).await;
+    let link = invitation_of(&state, &game_id, emailed).await;
+    accepted(
+        send(
+            &state,
+            &bob.session_token,
+            &game_id,
+            M::InvitationAccepted { seat: open },
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        decline_link(&state, None, &link).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    for (token, address) in [
+        (&alice.session_token, Some("carol@example.com".to_string())),
+        (&bob.session_token, None),
+    ] {
+        let view: api::game::GameStateDto = read_json(
+            send_empty_auth(
+                build_router(state.clone()),
+                Method::GET,
+                &format!("/games/{game_id}"),
+                Some(token),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            seat(&view, emailed).state,
+            SeatStateDto::Declined { address }
+        );
+    }
+}
+
+/// Refusals of accept and decline, in the order the design gives (71-04; INV-3).
+#[tokio::test]
+async fn an_answer_by_link_is_refused_in_the_order_the_design_gives() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let dave = register_player(build_router(state.clone()), "Dave").await;
+    let (a, c, d) = (
+        &alice.session_token,
+        &carol.session_token,
+        &dave.session_token,
+    );
+    let both = |link: String, status: u16, reason: Reason| {
+        let (state, token) = (state.clone(), d.clone());
+        async move {
+            refused(
+                accept_link(&state, Some(&token), &link).await,
+                status,
+                reason,
+            )
+            .await;
+            refused(decline_link(&state, None, &link).await, status, reason).await;
+        }
+    };
+
+    // No session, before anything else; and an id nobody holds.
+    let (game_id, _, link) = game_with_a_link(&state, a).await;
+    for invitation in [link.as_str(), "no-such-invitation"] {
+        refused(
+            accept_link(&state, None, invitation).await,
+            401,
+            Reason::SignInRequired,
+        )
+        .await;
+    }
+    refused(
+        accept_link(&state, Some("made-up"), &link).await,
+        401,
+        Reason::SessionExpired,
+    )
+    .await;
+    both(
+        "no-such-invitation".to_string(),
+        404,
+        Reason::InvitationNotFound,
+    )
+    .await;
+
+    // A named seat's invitation and an open seat's are no link's to answer, by
+    // the named player either.
+    let other_game = create(
+        &state,
+        a,
+        vec![
+            human("Alice", SeatClaim::Creator),
+            human(
+                "Carol",
+                SeatClaim::Named {
+                    display_name: "Carol".to_string(),
+                },
+            ),
+            human("Open seat", SeatClaim::Open),
+        ],
+    )
+    .await;
+    for number in [1, 2] {
+        let seat = seat_id(&state, &other_game, number).await;
+        let link = invitation_of(&state, &other_game, seat).await;
+        both(link.clone(), 400, Reason::InvitationNotAvailable).await;
+    }
+    let named = invitation_of(&state, &other_game, seat_id(&state, &other_game, 1).await).await;
+    refused(
+        accept_link(&state, Some(c), &named).await,
+        400,
+        Reason::InvitationNotAvailable,
+    )
+    .await;
+
+    // Held by another; and a held seat is not declined, even by its holder.
+    taken(accept_link(&state, Some(c), &link).await).await;
+    let before = version_of(&state, &game_id).await;
+    both(link.clone(), 400, Reason::InvitationNotAvailable).await;
+    refused(
+        decline_link(&state, Some(c), &link).await,
+        400,
+        Reason::InvitationNotAvailable,
+    )
+    .await;
+    assert_eq!(version_of(&state, &game_id).await, before);
+
+    // A spent seat.
+    let (spent_game, spent_seat, spent_link) = game_with_a_link(&state, a).await;
+    accepted(
+        send(
+            &state,
+            a,
+            &spent_game,
+            M::SeatWithdrawn { seat: spent_seat },
+        )
+        .await,
+    )
+    .await;
+    both(spent_link.clone(), 400, Reason::InvitationNotAvailable).await;
+
+    // The game started: too late to answer, for a seat it dropped or kept, as
+    // the preview says.
+    start_with_a_bot(&state, a, &spent_game).await;
+    both(spent_link, 400, Reason::GameNotWaiting).await;
+    let (started, _, started_link) = game_with_a_link(&state, a).await;
+    taken(accept_link(&state, Some(c), &started_link).await).await;
+    accepted(send(&state, a, &started, M::Start).await).await;
+    both(started_link, 400, Reason::GameNotWaiting).await;
+
+    // An aborted game says so, whatever the seat.
+    accepted(send(&state, a, &game_id, M::Abort).await).await;
+    both(link.clone(), 400, Reason::GameAborted).await;
+    refused(
+        accept_link(&state, Some(c), &link).await,
+        400,
+        Reason::GameAborted,
+    )
+    .await;
+}
+
+/// A seat whose addressee is an account (#439 is to name one) is theirs alone
+/// (INV-4, INV-5).
+#[tokio::test]
+async fn an_addressed_seats_link_is_its_addressees_alone() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let dave = register_player(build_router(state.clone()), "Dave").await;
+    let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
+    {
+        let mut held = state.lock_game(&game_id).await.expect("the game");
+        match &mut held.seats_mut()[1].state {
+            SeatState::Invited { addressee, .. } => {
+                *addressee = Some(PlayerId(carol.player_id.clone()));
+            }
+            other => panic!("an invited seat, not {other:?}"),
+        }
+    }
+    refused(
+        accept_link(&state, Some(&dave.session_token), &link).await,
+        400,
+        Reason::InvitationNotAvailable,
+    )
+    .await;
+    refused(
+        decline_link(&state, None, &link).await,
+        400,
+        Reason::InvitationNotAvailable,
+    )
+    .await;
+    let answer = taken(accept_link(&state, Some(&carol.session_token), &link).await).await;
+    assert_eq!(answer.seat, seat_of_link);
+}
+
+#[tokio::test]
+async fn after_a_decline_by_link_the_start_drops_the_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
+    assert_eq!(
+        decline_link(&state, None, &link).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    start_with_a_bot(&state, &alice.session_token, &game_id).await;
+    let game = state.read_game(&game_id).await.unwrap();
+    assert_eq!(game.seats().len(), 2);
+    assert!(game.seats().iter().all(|held| held.id.0 != seat_of_link));
+}
+
+#[tokio::test]
+async fn a_get_never_answers_an_invitation() {
     let state = create_test_state(&test_database_url()).await;
     let alice = register_player(build_router(state.clone()), "Alice").await;
     let carol = register_player(build_router(state.clone()), "Carol").await;
@@ -1589,6 +1779,17 @@ async fn a_get_never_passes_an_invitation() {
     assert_eq!(seen.status(), StatusCode::OK);
     let list = open_seats(&state, Some(&carol.session_token)).await;
     assert_eq!(list.status(), StatusCode::OK);
+    // Neither answer takes a GET.
+    for answer in ["accept", "decline"] {
+        let got = send_empty_auth(
+            build_router(state.clone()),
+            Method::GET,
+            &format!("/invitations/{link}/{answer}"),
+            Some(&carol.session_token),
+        )
+        .await;
+        assert_eq!(got.status(), StatusCode::METHOD_NOT_ALLOWED, "{answer}");
+    }
     let game = state.read_game(&game_id).await.unwrap();
     assert!(matches!(
         game.seats()[1].state,
@@ -1600,15 +1801,6 @@ async fn a_get_never_passes_an_invitation() {
     drop(game);
     assert_eq!(version_of(&state, &game_id).await, before);
     assert_eq!(log_rows(&state, &game_id).await.len(), rows);
-    // The route takes no other method: a GET of the claim is not a claim.
-    let got = send_empty_auth(
-        build_router(state.clone()),
-        Method::GET,
-        &format!("/invitations/{link}/claim"),
-        Some(&carol.session_token),
-    )
-    .await;
-    assert_eq!(got.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 
 // ---- the preview ----------------------------------------------------------------------
@@ -1648,8 +1840,19 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
         );
     }
 
-    // Once Carol has claimed it, it is hers, and spent for everybody else.
-    accepted(claim(&state, Some(&carol.session_token), &link).await).await;
+    // An open seat's preview names no address.
+    let open_game = alices_open_game(&state, &alice.session_token).await;
+    let open_link = invitation_of(&state, &open_game, seat_id(&state, &open_game, 1).await).await;
+    assert!(matches!(
+        read(preview(&state, None, &open_link).await).await,
+        Preview::Open {
+            invited_email: None,
+            ..
+        }
+    ));
+
+    // Once Carol has accepted it, it is hers, and spent for everybody else.
+    taken(accept_link(&state, Some(&carol.session_token), &link).await).await;
     assert_eq!(
         read(preview(&state, Some(&carol.session_token), &link).await).await,
         Preview::Yours {
@@ -1672,8 +1875,9 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
             inviter: "Alice".to_string()
         }
     );
-    // Never who took it (INV-8).
+    // Never who took it, nor the address it was sent to (INV-8).
     assert!(!body.contains("Carol") && !body.contains(&carol.player_id));
+    assert!(!body.contains("@"));
     assert_eq!(
         read(preview(&state, None, &link).await).await,
         Preview::Spent {
@@ -1681,10 +1885,10 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
         }
     );
 
-    // The game aborted, or started, whatever the seat's state.
+    // The game aborted, or started, to whoever holds no seat by the link.
     accepted(send(&state, &alice.session_token, &game_id, M::Abort).await).await;
     assert_eq!(
-        read(preview(&state, Some(&carol.session_token), &link).await).await,
+        read(preview(&state, Some(&dave.session_token), &link).await).await,
         Preview::Aborted {
             inviter: "Alice".to_string()
         }
@@ -1722,6 +1926,62 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
             inviter: "Alice".to_string()
         }
     );
+}
+
+/// The seat's holder is told it is theirs in every status of the game;
+/// anybody else is told what the game has come to.
+#[tokio::test]
+async fn the_preview_says_yours_to_the_holder_whatever_the_games_status() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let dave = register_player(build_router(state.clone()), "Dave").await;
+    let a = &alice.session_token;
+
+    for status in ["waiting", "active", "finished", "aborted"] {
+        let (game_id, seat_of_link, link) = game_with_a_link(&state, a).await;
+        taken(accept_link(&state, Some(&carol.session_token), &link).await).await;
+        match status {
+            "waiting" => {}
+            "active" => {
+                accepted(send(&state, a, &game_id, M::Start).await).await;
+            }
+            "finished" => {
+                accepted(send(&state, a, &game_id, M::Start).await).await;
+                accepted(send(&state, a, &game_id, M::Resign { seat: 0 }).await).await;
+            }
+            _ => {
+                accepted(send(&state, a, &game_id, M::Abort).await).await;
+            }
+        }
+        let inviter = "Alice".to_string();
+        let others = match status {
+            "waiting" => Preview::Spent { inviter },
+            "aborted" => Preview::Aborted { inviter },
+            _ => Preview::Started { inviter },
+        };
+        let yours = Preview::Yours {
+            game_id,
+            seat: seat_of_link,
+        };
+        for (who, token, expected) in [
+            ("the holder", Some(carol.session_token.as_str()), &yours),
+            (
+                "another account",
+                Some(dave.session_token.as_str()),
+                &others,
+            ),
+            ("no session", None, &others),
+        ] {
+            let response = preview(&state, token, &link).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                &read_json::<Preview>(response).await,
+                expected,
+                "{who}, {status}"
+            );
+        }
+    }
 }
 
 // ---- the open seats ------------------------------------------------------------------
@@ -2047,8 +2307,8 @@ async fn forget_activity(state: &AppState, game_id: &str) {
 }
 
 /// RET-3's countdown reads `games.last_activity_at`, which the save writes with
-/// the snapshot: a seat added, withdrawn, reordered, accepted, declined or
-/// claimed, and a keep on a waiting game, each set it (71-test-wp-a, RET-3).
+/// the snapshot: a seat added, withdrawn, reordered, accepted or declined, by
+/// message or by link, and a keep on a waiting game, each set it (71-test-wp-a, RET-3).
 #[tokio::test]
 async fn a_seat_change_and_a_keep_on_a_waiting_game_set_the_last_activity() {
     let state = create_test_state(&test_database_url()).await;
@@ -2084,6 +2344,12 @@ async fn a_seat_change_and_a_keep_on_a_waiting_game_set_the_last_activity() {
                     email: "carol@example.com".to_string(),
                 },
             ),
+            human(
+                "frank@example.com",
+                SeatClaim::Email {
+                    email: "frank@example.com".to_string(),
+                },
+            ),
         ],
     )
     .await;
@@ -2105,14 +2371,16 @@ async fn a_seat_change_and_a_keep_on_a_waiting_game_set_the_last_activity() {
         .await
         .unwrap();
     let seat = |n| seat_id(&state, &game_id, n);
-    let (alice_seat, bob_seat, dan_seat, open_seat, link_seat) = (
+    let (alice_seat, bob_seat, dan_seat, open_seat, link_seat, declined_seat) = (
         seat(0).await,
         seat(1).await,
         seat(2).await,
         seat(3).await,
         seat(4).await,
+        seat(5).await,
     );
     let link = invitation_of(&state, &game_id, link_seat).await;
+    let declined_link = invitation_of(&state, &game_id, declined_seat).await;
 
     // Each change is made with the column put back to 0, and sets it.
     for (name, token, message) in [
@@ -2143,15 +2411,17 @@ async fn a_seat_change_and_a_keep_on_a_waiting_game_set_the_last_activity() {
         ),
         ("withdrawn", a, Some(M::SeatWithdrawn { seat: open_seat })),
         ("kept", a, Some(M::KeepRequested)),
-        ("claimed", e, None),
+        ("accepted by link", e, None),
+        ("declined by link", e, None),
     ] {
         forget_activity(&state, &game_id).await;
         let before = now_unix_seconds();
         let answer = match message {
             Some(message) => send(&state, token, &game_id, message).await,
-            None => claim(&state, Some(token), &link).await,
+            None if name == "accepted by link" => accept_link(&state, Some(token), &link).await,
+            None => decline_link(&state, None, &declined_link).await,
         };
-        assert_eq!(answer.status(), StatusCode::OK, "{name}");
+        assert!(answer.status().is_success(), "{name}");
         assert!(
             activity_of(&state, &game_id).await >= before,
             "{name} sets last_activity_at to the time of the change"

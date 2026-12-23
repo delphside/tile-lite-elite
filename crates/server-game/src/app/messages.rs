@@ -174,7 +174,7 @@ async fn resolve(
     })
 }
 
-async fn callers_name(state: &AppState, caller: &str) -> Result<String, ApiProblem> {
+pub(crate) async fn callers_name(state: &AppState, caller: &str) -> Result<String, ApiProblem> {
     persistence::get_player_by_id(&state.db, caller)
         .await
         .map_err(ApiProblem::from_sqlx)?
@@ -330,7 +330,10 @@ impl Followup {
             Self::Answered {
                 invitation: Some(invitation),
                 status,
-            } => record_answer_of_saved_change(state, game_id, &invitation, status, caller).await,
+            } => {
+                record_answer_of_saved_change(state, game_id, &invitation, status, Some(caller))
+                    .await
+            }
             Self::Answered {
                 invitation: None, ..
             } => {}

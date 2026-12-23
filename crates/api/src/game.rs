@@ -144,14 +144,14 @@ pub enum InfoReason {
 /// What the page behind an invitation's link shows
 /// (`GET /invitations/{invitation_id}/preview`), tagged by `kind`. The link is
 /// a bearer credential and the page is public, so it holds only what the
-/// visitor needs to decide whether to sign in and claim: never who took a seat
+/// visitor needs to decide how to answer it: never who took a seat
 /// (INV-8), and the game's own ID only to the addressee and for a seat anybody
 /// may take. `inviter` is the creator's display name, as the old preview gave.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InvitationPreviewDto {
-    /// The seat can be had: no addressee has claimed the link yet, or it is
-    /// open to anybody.
+    /// The seat can be had: an emailed seat still unanswered and addressed to
+    /// nobody, or a seat open to anybody.
     Open {
         inviter: String,
         /// The address the link was sent to, for an emailed seat; `None` for
@@ -164,13 +164,15 @@ pub enum InvitationPreviewDto {
         seats_filled: u8,
         seats_total: u8,
     },
-    /// The visitor is signed in as the seat's addressee, or already holds it.
+    /// The visitor is signed in as the seat's holder, whatever the game's
+    /// status, or as its addressee while the game is waiting.
     Yours { game_id: String, seat: u32 },
-    /// The seat has another addressee, or is held or spent.
+    /// The seat has another addressee, is held by another account, or is
+    /// spent.
     Spent { inviter: String },
-    /// The game was aborted.
+    /// The game was aborted, and the visitor holds no seat by this link.
     Aborted { inviter: String },
-    /// The game has started.
+    /// The game has started, and the visitor holds no seat by this link.
     Started { inviter: String },
 }
 
@@ -212,7 +214,8 @@ pub struct SeatDto {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SeatStateDto {
-    /// Pending. The invitation's id is never here: a link claims with it.
+    /// Pending. The invitation's id is never here: whoever has it may answer
+    /// an emailed invitation by its link.
     Invited {
         invitation: InvitationDto,
     },
@@ -435,9 +438,6 @@ pub enum GameEventDto {
         seat: u8,
     },
     Created,
-    InvitationPassed {
-        seat: u32,
-    },
     InvitationAccepted {
         seat: u32,
     },
@@ -629,8 +629,8 @@ mod tests {
         match e {
             E::Placed { .. } | E::Passed { .. } | E::Exchanged { .. } | E::Resigned { .. } => {}
             E::ForceResigned { .. } | E::TimedOut { .. } | E::Created => {}
-            E::InvitationPassed { .. } | E::InvitationAccepted { .. } => {}
-            E::InvitationDeclined { .. } | E::SeatWithdrawn { .. } | E::SeatAdded { .. } => {}
+            E::InvitationAccepted { .. } | E::InvitationDeclined { .. } => {}
+            E::SeatWithdrawn { .. } | E::SeatAdded { .. } => {}
             E::SeatsSwapped { .. } | E::KeepRequested | E::SeatHidden { .. } => {}
             E::ReminderSent { .. } | E::Started | E::Aborted => {}
             E::UserDetailsUpdated { .. } | E::ChatPosted { .. } | E::Unknown => {}
@@ -827,7 +827,6 @@ mod tests {
                 (E::ForceResigned { seat: 0 }, "force_resigned"),
                 (E::TimedOut { seat: 0 }, "timed_out"),
                 (E::Created, "created"),
-                (E::InvitationPassed { seat: 1 }, "invitation_passed"),
                 (E::InvitationAccepted { seat: 1 }, "invitation_accepted"),
                 (E::InvitationDeclined { seat: 1 }, "invitation_declined"),
                 (E::SeatWithdrawn { seat: 1 }, "seat_withdrawn"),
@@ -851,7 +850,7 @@ mod tests {
                 ),
                 (E::Unknown, "unknown"),
             ],
-            21,
+            20,
         );
         pin(
             &[

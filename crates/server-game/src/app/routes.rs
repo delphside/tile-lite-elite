@@ -134,7 +134,8 @@ pub(super) fn all() -> Vec<Route> {
         // Game Invitations
         row(Get,  "/players/{player_id}/invitations",       Owner,   Authenticated, list_player_invitations),
         row(Get,  "/invitations/{invitation_id}/preview",   Public,  Authenticated, preview_invitation),
-        row(Post, "/invitations/{invitation_id}/claim",     Session, Authenticated, claim_invitation),
+        row(Post, "/invitations/{invitation_id}/accept",    Session, Authenticated, accept_invitation_by_link),
+        row(Post, "/invitations/{invitation_id}/decline",   Public,  Authenticated, decline_invitation_by_link),
         // Admin routes are for operating the server, not for players: no
         // token or account, just "you're on the same machine as the server".
         // `build_router` puts the loopback guard on every `Loopback` row,

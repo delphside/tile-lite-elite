@@ -1,6 +1,6 @@
-//! The invitation messages (71-03, *One version, moved in one place*; 71-04,
-//! *Who may accept*): what accepting, declining and passing an invitation do
-//! to a game.
+//! The answers to an invitation (71-03, *One version, moved in one place*;
+//! 71-04, *Who may accept*): what accepting and declining one, by message or
+//! by its emailed link, do to a game.
 //!
 //! Each is called only by `apply`. They decide who wins a race for a seat, in
 //! the one place that can, under the game's lock (71-04, principle 8), so the
@@ -15,9 +15,8 @@ use api::GameStatus;
 
 impl GameSession {
     /// The checks an answer to an invitation makes before it looks at the
-    /// seat: the abort first, so a seat already declined or withdrawn, or a
-    /// link already claimed, still says the game was aborted (71-04), then the
-    /// start.
+    /// seat: the abort first, so a seat already held, declined or withdrawn
+    /// still says the game was aborted (71-04), then the start.
     fn check_invitations_open(&self) -> Result<(), ApplyError> {
         match self.status {
             GameStatus::Waiting => Ok(()),
@@ -39,9 +38,8 @@ impl GameSession {
     /// (GAME-10). The seat holds them from now on and shows the name they
     /// give, which `resolved` carries because a game holds no accounts.
     ///
-    /// An emailed link nobody has claimed has no addressee and is nobody's to
-    /// accept: the link is claimed first (`InvitationPassed`), and passing
-    /// never accepts for the player (INV-5).
+    /// An emailed seat with no addressee is nobody's to accept by message: its
+    /// link accepts it ([`Self::accept_by_link`]).
     pub(super) fn accept_invitation(
         &mut self,
         id: SeatId,
@@ -61,14 +59,7 @@ impl GameSession {
             SeatState::Declined | SeatState::Withdrawn => return Err(ApplyError::SeatSpent),
             _ => return Err(ApplyError::InvitationNotAvailable),
         };
-        seat.player = Some(player);
-        seat.state = SeatState::Claimed;
-        if let Some(name) = resolved
-            .map(|lookup| lookup.display_name)
-            .filter(|name| !name.is_empty())
-        {
-            seat.display_name = name;
-        }
+        take(seat, player, resolved.map(|lookup| lookup.display_name));
         Ok(GameEvent::InvitationAccepted { seat: id })
     }
 
@@ -97,36 +88,57 @@ impl GameSession {
         Ok(GameEvent::InvitationDeclined { seat: id })
     }
 
-    /// A link followed or an address verified names `to` as the seat's
-    /// addressee (INV-2, INV-3). `None` where `to` already is, or already holds
-    /// the seat: a second claim by the same account changes nothing. Refused
-    /// where the seat has another addressee, which is how the second of two
-    /// claims at once loses, or is held or spent.
-    pub(super) fn pass_invitation(
+    /// The link's holder, signed in as `by`, takes an emailed seat that is
+    /// still `Invited` and addressed to nobody else (INV-2, INV-3). `None`
+    /// where `by` already holds the seat: nothing changes.
+    pub(super) fn accept_by_link(
         &mut self,
         id: SeatId,
-        to: &PlayerId,
+        by: &PlayerId,
+        display_name: String,
     ) -> Result<Option<GameEvent>, ApplyError> {
         self.check_invitations_open()?;
         let seat = self.seat_mut(id)?;
-        match &mut seat.state {
-            SeatState::Invited { addressee, .. } => match addressee {
-                Some(existing) if existing == to => Ok(None),
-                Some(_) => Err(ApplyError::InvitationNotAvailable),
-                // An open seat has no link to claim: anyone may take it, so it
-                // is accepted directly and never locked to somebody by a pass
-                // (71-04, *Who may accept*).
-                None if matches!(seat.invitation, Some(Invitation::Open)) => {
-                    Err(ApplyError::InvitationNotAvailable)
-                }
-                None => {
-                    *addressee = Some(to.clone());
-                    Ok(Some(GameEvent::InvitationPassed { seat: id }))
-                }
-            },
-            SeatState::Claimed if seat.player.as_ref() == Some(to) => Ok(None),
-            _ => Err(ApplyError::InvitationNotAvailable),
+        if seat.holder() == Some(by.0.as_str()) {
+            return Ok(None);
         }
+        match (&seat.invitation, &seat.state) {
+            (Some(Invitation::ByEmail { .. }), SeatState::Invited { addressee, .. })
+                if addressee.as_ref().is_none_or(|addressee| addressee == by) => {}
+            _ => return Err(ApplyError::InvitationNotAvailable),
+        }
+        take(seat, by.clone(), Some(display_name));
+        Ok(Some(GameEvent::InvitationAccepted { seat: id }))
+    }
+
+    /// The link's holder says no, with no account, so the spent seat names
+    /// nobody and keeps its own name. Only an emailed seat still `Invited` and
+    /// addressed to nobody: one associated with an account is that player's to
+    /// answer (INV-4, INV-5).
+    pub(super) fn decline_by_link(&mut self, id: SeatId) -> Result<GameEvent, ApplyError> {
+        self.check_invitations_open()?;
+        let seat = self.seat_mut(id)?;
+        match (&seat.invitation, &seat.state) {
+            (
+                Some(Invitation::ByEmail { .. }),
+                SeatState::Invited {
+                    addressee: None, ..
+                },
+            ) => {}
+            _ => return Err(ApplyError::InvitationNotAvailable),
+        }
+        seat.state = SeatState::Declined;
+        Ok(GameEvent::InvitationDeclined { seat: id })
+    }
+}
+
+/// The seat is `player`'s from now on, under the name they give; an empty one
+/// leaves the seat's.
+fn take(seat: &mut Seat, player: PlayerId, name: Option<String>) {
+    seat.player = Some(player);
+    seat.state = SeatState::Claimed;
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        seat.display_name = name;
     }
 }
 
@@ -233,14 +245,37 @@ mod tests {
         send(game, who, GameMessage::InvitationDeclined { seat })
     }
 
-    fn pass(game: &mut GameSession, seat: SeatId, to: &str) -> Result<Applied, ApplyError> {
+    fn link_accept(game: &mut GameSession, who: &str, seat: SeatId) -> Result<Applied, ApplyError> {
+        game.apply(accepting_by_link(seat, who), NOW)
+    }
+
+    fn link_decline(game: &mut GameSession, seat: SeatId) -> Result<Applied, ApplyError> {
         game.apply(
-            GameCommand::System(SystemMessage::InvitationPassed {
-                seat,
-                to: player(to),
-            }),
+            GameCommand::System(SystemMessage::LinkDeclined { seat }),
             NOW,
         )
+    }
+
+    fn accepting_by_link(seat: SeatId, who: &str) -> GameCommand {
+        GameCommand::System(SystemMessage::LinkAccepted {
+            seat,
+            by: player(who),
+            display_name: format!("{who} now"),
+        })
+    }
+
+    /// Names the seat's addressee, as a verified address is to (INV-2); no
+    /// command does yet (#439).
+    fn address(game: &mut GameSession, seat: SeatId, to: &str) {
+        let held = game
+            .seats_mut()
+            .iter_mut()
+            .find(|held| held.id == seat)
+            .unwrap();
+        match &mut held.state {
+            SeatState::Invited { addressee, .. } => *addressee = Some(player(to)),
+            other => panic!("only an invited seat has an addressee: {other:?}"),
+        }
     }
 
     fn picture(game: &GameSession) -> Picture {
@@ -331,20 +366,17 @@ mod tests {
     }
 
     #[test]
-    fn an_emailed_link_is_nobodys_to_accept_until_it_is_claimed() {
+    fn an_emailed_seat_with_no_addressee_is_nobodys_to_accept_by_message() {
         let mut game = creators_game();
         let id = emailed(&mut game);
         let before = snapshot(&game);
 
-        let unclaimed = accept(&mut game, "bob", id);
-        refused(unclaimed, &game, &before, ApplyError::NotYourInvitation);
+        let by_message = accept(&mut game, "bob", id);
+        refused(by_message, &game, &before, ApplyError::NotYourInvitation);
 
-        // INV-2, INV-5: the pass names bob and accepts nothing for him.
-        pass(&mut game, id, "bob").unwrap();
-        assert!(game.seat(id).unwrap().is_pending());
+        address(&mut game, id, "bob");
         let other = accept(&mut game, "carol", id);
         assert_eq!(other.unwrap_err(), ApplyError::NotYourInvitation);
-
         accept(&mut game, "bob", id).unwrap();
         assert_eq!(game.seat(id).unwrap().holder(), Some("bob"));
     }
@@ -412,8 +444,10 @@ mod tests {
             refused(accepted, &game, &before, ApplyError::GameAborted);
             let declined = decline(&mut game, "mallory", seat);
             refused(declined, &game, &before, ApplyError::GameAborted);
-            let passed = pass(&mut game, seat, "mallory");
-            refused(passed, &game, &before, ApplyError::GameAborted);
+            let accepted = link_accept(&mut game, "mallory", seat);
+            refused(accepted, &game, &before, ApplyError::GameAborted);
+            let declined = link_decline(&mut game, seat);
+            refused(declined, &game, &before, ApplyError::GameAborted);
         }
     }
 
@@ -430,8 +464,10 @@ mod tests {
         refused(accepted, &game, &before, why.clone());
         let declined = decline(&mut game, "bob", id);
         refused(declined, &game, &before, why.clone());
-        let passed = pass(&mut game, id, "carol");
-        refused(passed, &game, &before, why);
+        let by_link = link_accept(&mut game, "carol", id);
+        refused(by_link, &game, &before, why.clone());
+        let by_link = link_decline(&mut game, id);
+        refused(by_link, &game, &before, why);
     }
 
     // ---- declining ---------------------------------------------------------
@@ -470,7 +506,7 @@ mod tests {
         let by_name = named(&mut game, "bob");
         let open_seat = open(&mut game);
         let emailed_seat = emailed(&mut game);
-        pass(&mut game, emailed_seat, "carol").unwrap();
+        address(&mut game, emailed_seat, "carol");
         let before = snapshot(&game);
 
         let stranger = decline(&mut game, "mallory", by_name);
@@ -483,7 +519,7 @@ mod tests {
             ApplyError::NotYourInvitation,
         );
 
-        // The player a link was passed to may decline it.
+        // The addressee of an emailed seat may decline it.
         decline(&mut game, "carol", emailed_seat).unwrap();
         assert_eq!(
             game.seat(emailed_seat).unwrap().player,
@@ -501,83 +537,87 @@ mod tests {
         refused(refusal, &game, &before, ApplyError::InvitationNotAvailable);
     }
 
-    // ---- passing -----------------------------------------------------------
+    // ---- by the emailed link ------------------------------------------------
 
     #[test]
-    fn passing_names_the_addressee_and_moves_the_version_only() {
+    fn the_link_gives_the_seat_to_its_holder_in_one_change() {
         let mut game = creators_game();
         let id = emailed(&mut game);
         let invitation = game.seat(id).unwrap().invitation.clone();
-        let invitation_id = game.seat(id).unwrap().pending_invitation().cloned();
         let (version, turn) = (game.version(), game.turn());
 
-        let applied = pass(&mut game, id, "bob").unwrap();
+        let applied = link_accept(&mut game, "bob", id).unwrap();
 
         assert_eq!(
             applied.event,
-            Some(GameEvent::InvitationPassed { seat: id })
+            Some(GameEvent::InvitationAccepted { seat: id })
         );
+        assert!(applied.event.unwrap().is_activity());
         assert_eq!((applied.version, game.turn()), (version + 1, turn));
         let seat = game.seat(id).unwrap();
-        assert_eq!(
-            seat.state,
-            SeatState::Invited {
-                id: invitation_id.clone().unwrap(),
-                addressee: Some(player("bob"))
-            },
-            "still invited, now with an addressee"
-        );
+        assert_eq!(seat.state, SeatState::Claimed);
+        assert_eq!(seat.holder(), Some("bob"));
+        assert_eq!(seat.display_name, "bob now");
         assert_eq!(seat.invitation, invitation, "one invitation for life");
-        assert_eq!(seat.pending_invitation(), invitation_id.as_ref());
-        assert_eq!(seat.holder(), None, "passing accepts nothing (INV-5)");
+
+        // The holder following it again changes nothing.
+        let before = snapshot(&game);
+        let again = link_accept(&mut game, "bob", id).unwrap();
+        assert_eq!((again.event, again.version), (None, before.0));
+        assert_eq!(picture(&game), before);
+
+        // INV-3: it is answered once.
+        let other = link_accept(&mut game, "carol", id);
+        refused(other, &game, &before, ApplyError::InvitationNotAvailable);
+        let declined = link_decline(&mut game, id);
+        refused(declined, &game, &before, ApplyError::InvitationNotAvailable);
     }
 
     #[test]
-    fn of_two_claims_the_second_finds_an_addressee_and_is_refused() {
+    fn a_links_decline_spends_the_seat_and_names_nobody() {
         let mut game = creators_game();
         let id = emailed(&mut game);
-        pass(&mut game, id, "bob").unwrap();
-        let before = snapshot(&game);
+        let (version, turn) = (game.version(), game.turn());
 
-        let second = pass(&mut game, id, "carol");
-        refused(second, &game, &before, ApplyError::InvitationNotAvailable);
+        let applied = link_decline(&mut game, id).unwrap();
+
+        assert_eq!(
+            applied.event,
+            Some(GameEvent::InvitationDeclined { seat: id })
+        );
+        assert!(applied.event.unwrap().is_activity());
+        assert_eq!((game.version(), game.turn()), (version + 1, turn));
+        let seat = game.seat(id).unwrap();
+        assert_eq!(seat.state, SeatState::Declined);
+        assert_eq!(seat.player, None);
+        assert_eq!(seat.display_name, "Eve", "it keeps its name");
+        assert!(!seat.hidden_by_player, "there is no list to take it off");
+
+        let before = snapshot(&game);
+        let again = link_decline(&mut game, id);
+        refused(again, &game, &before, ApplyError::InvitationNotAvailable);
+        let accepting = link_accept(&mut game, "bob", id);
+        refused(
+            accepting,
+            &game,
+            &before,
+            ApplyError::InvitationNotAvailable,
+        );
+
+        // The start drops it.
+        let other = open(&mut game);
+        accept(&mut game, "bob", other).unwrap();
+        send(&mut game, "alice", GameMessage::Start).unwrap();
+        assert!(game.seat(id).is_none());
     }
 
     #[test]
-    fn a_claim_by_the_account_it_passed_to_succeeds_and_applies_nothing() {
+    fn a_link_gives_nothing_but_an_emailed_seat_still_invited() {
         let mut game = creators_game();
-        let id = emailed(&mut game);
-        pass(&mut game, id, "bob").unwrap();
-        let before = snapshot(&game);
-
-        let again = pass(&mut game, id, "bob").unwrap();
-        assert_eq!(again.event, None);
-        assert_eq!(again.info, None);
-        assert_eq!(again.version, game.version());
-        assert_eq!(before, picture(&game), "INV-8: nothing is applied");
-
-        // Nor is it refused once bob has taken the seat.
-        accept(&mut game, "bob", id).unwrap();
-        let version = game.version();
-        let after = pass(&mut game, id, "bob").unwrap();
-        assert_eq!((after.event, after.version), (None, version));
-    }
-
-    #[test]
-    fn a_named_seat_already_has_its_addressee_so_nobody_else_can_claim_it() {
-        let mut game = creators_game();
-        let id = named(&mut game, "bob");
-        let before = snapshot(&game);
-        let stranger = pass(&mut game, id, "mallory");
-        refused(stranger, &game, &before, ApplyError::InvitationNotAvailable);
-        assert_eq!(pass(&mut game, id, "bob").unwrap().event, None);
-    }
-
-    #[test]
-    fn a_spent_or_held_seat_cannot_be_claimed() {
-        let mut game = creators_game();
-        let held = open(&mut game);
-        accept(&mut game, "bob", held).unwrap();
+        let by_name = named(&mut game, "bob");
+        let open_seat = open(&mut game);
+        let held = emailed(&mut game);
+        link_accept(&mut game, "carol", held).unwrap();
         let spent = emailed(&mut game);
         send(
             &mut game,
@@ -586,21 +626,40 @@ mod tests {
         )
         .unwrap();
         let before = snapshot(&game);
+        let why = ApplyError::InvitationNotAvailable;
 
-        let held_seat = pass(&mut game, held, "carol");
-        refused(
-            held_seat,
-            &game,
-            &before,
-            ApplyError::InvitationNotAvailable,
-        );
-        let spent_seat = pass(&mut game, spent, "carol");
-        refused(
-            spent_seat,
-            &game,
-            &before,
-            ApplyError::InvitationNotAvailable,
-        );
+        for (seat, who) in [
+            (by_name, "bob"),
+            (by_name, "dave"),
+            (open_seat, "dave"),
+            (held, "dave"),
+            (spent, "dave"),
+        ] {
+            let accepted = link_accept(&mut game, who, seat);
+            refused(accepted, &game, &before, why.clone());
+            let declined = link_decline(&mut game, seat);
+            refused(declined, &game, &before, why.clone());
+        }
+        // A decline of a held seat is refused, though its holder follows it.
+        let declined = link_decline(&mut game, held);
+        refused(declined, &game, &before, why);
+    }
+
+    /// INV-4 and INV-5: an emailed seat with an addressee is theirs to answer.
+    #[test]
+    fn an_addressed_seats_link_is_its_addressees_alone_to_accept() {
+        let mut game = creators_game();
+        let id = emailed(&mut game);
+        address(&mut game, id, "bob");
+        let before = snapshot(&game);
+
+        let other = link_accept(&mut game, "carol", id);
+        refused(other, &game, &before, ApplyError::InvitationNotAvailable);
+        let declined = link_decline(&mut game, id);
+        refused(declined, &game, &before, ApplyError::InvitationNotAvailable);
+
+        link_accept(&mut game, "bob", id).unwrap();
+        assert_eq!(game.seat(id).unwrap().holder(), Some("bob"));
     }
 
     // ---- a keep ------------------------------------------------------------
@@ -700,7 +759,7 @@ mod tests {
     fn a_seat_by_email_shows_the_address_to_the_creator_and_the_addressee_to_the_addressee() {
         let mut game = creators_game();
         let id = emailed(&mut game);
-        pass(&mut game, id, "bob").unwrap();
+        address(&mut game, id, "bob");
         let address = Some("e@example.com".to_string());
 
         assert_eq!(
@@ -709,7 +768,7 @@ mod tests {
                 addressee: None,
                 address: address.clone()
             }),
-            "the creator sees the address they typed, and not who it passed to"
+            "the creator sees the address they typed, and not the account behind it"
         );
         assert_eq!(
             seen(&game, id, Some("bob"), false),
@@ -744,23 +803,6 @@ mod tests {
         accept(&mut game, "bob", id).unwrap();
         assert_eq!(seen(&game, id, Some("alice"), true), None);
         assert_eq!(seen(&game, SeatId(0), Some("alice"), true), None);
-    }
-
-    /// 71-04, *Who may accept*: anybody may take an open seat, so it is accepted
-    /// directly and no pass locks it to one account.
-    #[test]
-    fn a_pass_on_an_open_seat_is_refused_and_the_seat_stays_open_to_all() {
-        let mut game = creators_game();
-        let seat = open(&mut game);
-        let before = picture(&game);
-
-        assert_eq!(
-            pass(&mut game, seat, "bob").unwrap_err(),
-            ApplyError::InvitationNotAvailable
-        );
-
-        assert_eq!(picture(&game), before, "a refusal changes nothing");
-        accept(&mut game, "carol", seat).expect("anybody takes an open seat");
     }
 
     // ---- the sweep of WP A's acceptance, the second half ---------------------
@@ -854,9 +896,9 @@ mod tests {
     }
 
     /// 71-04 and 71-functional's *Once a game has left Waiting*: adding,
-    /// accepting, declining, claiming, withdrawing and swapping a seat are each
-    /// refused with `GameNotWaiting`, an accept, decline or claim on an
-    /// `Aborted` game with `GameAborted`, and each succeeds on a `Waiting` game.
+    /// accepting, declining (each by message or by link), withdrawing and
+    /// swapping a seat are each refused with `GameNotWaiting`, an accept or a
+    /// decline on an `Aborted` game with `GameAborted`, and each succeeds on a `Waiting` game.
     #[test]
     fn once_a_game_has_left_waiting_every_seat_message_is_refused_and_each_succeeds_while_it_waits()
     {
@@ -884,12 +926,10 @@ mod tests {
                     "decline",
                     GameCommand::sent_by(player("bob"), GameMessage::InvitationDeclined { seat }),
                 ),
+                ("link accept", accepting_by_link(seat, "carol")),
                 (
-                    "claim",
-                    GameCommand::System(SystemMessage::InvitationPassed {
-                        seat,
-                        to: player("carol"),
-                    }),
+                    "link decline",
+                    GameCommand::System(SystemMessage::LinkDeclined { seat }),
                 ),
                 (
                     "withdraw",
@@ -922,7 +962,9 @@ mod tests {
         )
         .expect("withdraw");
         let link = emailed(&mut waiting);
-        pass(&mut waiting, link, "erin").expect("claim");
+        link_accept(&mut waiting, "erin", link).expect("accept by link");
+        let other_link = emailed(&mut waiting);
+        link_decline(&mut waiting, other_link).expect("decline by link");
         send(
             &mut waiting,
             "alice",
@@ -932,7 +974,7 @@ mod tests {
             },
         )
         .expect("swap");
-        // (the first of the six, an add, is the open seat above)
+        // (the first of the seven, an add, is the open seat above)
 
         // Once it has left Waiting, each is refused and changes nothing.
         let under_way = || {
@@ -969,7 +1011,9 @@ mod tests {
                     .apply(command, NOW)
                     .expect_err(&format!("{what} on a game {state}"));
                 let wanted = match (state, what) {
-                    ("Aborted", "accept" | "decline" | "claim") => Reason::GameAborted,
+                    ("Aborted", "accept" | "decline" | "link accept" | "link decline") => {
+                        Reason::GameAborted
+                    }
                     _ => Reason::GameNotWaiting,
                 };
                 assert_eq!(

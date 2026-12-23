@@ -123,7 +123,8 @@ pub struct SeatView {
 /// departed seat no rack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeatState {
-    /// Pending. Never the invitation's id, which a link claims with.
+    /// Pending. Never the invitation's id: whoever has it may answer an
+    /// emailed invitation by its link.
     Invited(Invitation),
     Claimed,
     /// Terminal. `address`: the typed email of a seat by email, for the
