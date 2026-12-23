@@ -1,5 +1,6 @@
 use super::*;
 use api::game::{GameRelationship, GameStateDto, GameSummaryDto, SeatDto};
+use api::settings::MINIMUM_SEATS;
 
 /// **The caller's games** (`GET /games`): the games where a seat names them
 /// and is not hidden (a seat they hold, or held at the start, until they hide
@@ -199,7 +200,7 @@ pub(crate) async fn create_game(
     if request.seats.len() < MINIMUM_SEATS {
         return Err(ApiProblem::new(
             Reason::TooFewSeats,
-            "A game needs at least two seats",
+            format!("A game needs at least {MINIMUM_SEATS} seats"),
         ));
     }
 

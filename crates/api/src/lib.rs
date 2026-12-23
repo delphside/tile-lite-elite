@@ -121,7 +121,8 @@ pub mod settings;
 // been deleted (#66; migration 0009): a changed shape, in the same unreleased
 // 3.0, so the number does not move. It also brings `edition` on `RatingPointDto`
 // and `PlayerStatsDto`, which say which edition a rating is in (a rating is one
-// for each edition): additive on 3.0, a field a client reads or ignores.
+// for each edition), and `RatingPointDto.rating_before`: additive on 3.0, fields
+// a client reads or ignores.
 pub const API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 0 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1004,7 +1005,7 @@ pub struct PlayerStatsDto {
 }
 
 /// One point on a subject's rating-over-time graph — its rating
-/// immediately after one specific game.
+/// immediately before and after one specific game.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RatingPointDto {
     /// The game the point came from, or `None` once that game has been deleted:
@@ -1016,6 +1017,10 @@ pub struct RatingPointDto {
     /// history route returns every edition's points together.
     #[serde(default)]
     pub edition: String,
+    /// The rating the game changed. `None` only in an answer from a server
+    /// older than the field.
+    #[serde(default)]
+    pub rating_before: Option<f64>,
     pub rating_after: f64,
     pub created_at: i64,
 }

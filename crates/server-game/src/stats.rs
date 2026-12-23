@@ -421,7 +421,7 @@ pub async fn get_rating_history(
         .await?
         .unwrap_or_default();
     let rows = sqlx::query(
-        "select game_id, rating_after, created_at, edition from rating_history
+        "select game_id, rating_after, created_at, edition, rating_before from rating_history
          where player_id = ?1 order by created_at, rowid",
     )
     .bind(account)
@@ -433,6 +433,7 @@ pub async fn get_rating_history(
         .map(|row| api::RatingPointDto {
             game_id: row.get(0),
             edition: row.get(3),
+            rating_before: Some(row.get(4)),
             rating_after: row.get(1),
             created_at: row.get(2),
         })

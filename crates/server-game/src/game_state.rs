@@ -92,11 +92,6 @@ pub use apply::{
 pub use seat::{Invitation, InvitationId, Seat, SeatState, unsent_invitation_id};
 pub use view::{PlayerLookup, Viewer};
 
-/// The fewest seats a game may have. Below this the finish rule — one seat or
-/// fewer still playing means the last one standing has won — is true before
-/// anybody has left (GAME-3).
-pub const MINIMUM_SEATS: usize = 2;
-
 #[derive(Clone)]
 pub struct EngineRegistry {
     pub engines: Vec<Arc<dyn GameEngine>>,

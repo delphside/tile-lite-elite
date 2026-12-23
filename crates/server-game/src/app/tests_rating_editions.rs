@@ -249,6 +249,24 @@ async fn the_routes_label_each_rating_point_and_the_stats_rating_with_its_editio
         "every edition, oldest first"
     );
 
+    // What each game changed, as stored: the rating before it and after it.
+    for point in &history {
+        let stored: (f64, f64) = sqlx::query_as(
+            "select rating_before, rating_after from rating_history
+             where player_id = ?1 and game_id = ?2",
+        )
+        .bind(&alice.player_id)
+        .bind(&point.game_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_ne!(stored.0, stored.1, "each game moved the rating");
+        assert_eq!(
+            (point.rating_before, point.rating_after),
+            (Some(stored.0), stored.1)
+        );
+    }
+
     let stats: api::PlayerStatsDto = read_json(
         send_empty_auth(
             app.clone(),
