@@ -721,6 +721,25 @@ test('chat the server refuses is there to send again, in its own game', async ({
   await expect(box).toHaveValue('hello Carol');
 });
 
+test('a reset link that could not be asked for is not promised', async ({ page, stub }) => {
+  await stub.put(game());
+  await stub.signIn(page, 'alice');
+  await logOut(page);
+  let is_busy = true;
+  await page.route(/\/auth\/forgot-password$/, (route) =>
+    is_busy ? route.fulfill(BUSY) : route.fulfill({ ...BUSY, status: 204, json: undefined }),
+  );
+  const form = page.locator('.modal-backdrop').last();
+  await page.getByRole('button', { name: 'Forgot password?' }).click();
+  await form.getByPlaceholder(/email/i).last().fill('alice@example.test');
+  await form.getByRole('button', { name: 'Send reset link' }).click();
+  await expect(form).toContainText('The server is busy');
+  await expect(form).not.toContainText('on its way');
+  is_busy = false;
+  await form.getByRole('button', { name: 'Send reset link' }).click();
+  await expect(form).toContainText('a reset link is on its way');
+});
+
 test('the Resign dialog goes when the game ends', async ({ page, stub }) => {
   await stub.put(game());
   await stub.signIn(page, 'alice');

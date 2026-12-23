@@ -23,7 +23,7 @@ What each file holds:
 | [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
 | [`tests/bundle.spec.ts`](tests/bundle.spec.ts) | an idle tab notices a new bundle after a deploy |
 | [`tests/stub.ts`](tests/stub.ts) | what a test says to the stub server, and helpers that read the board ([*The stub server*](#the-stub-server)) |
-| [`tests/stub-play.spec.ts`](tests/stub-play.spec.ts) | the board, the rack and playback when states arrive late, together, twice or not at all; a stored session, and a change of account |
+| [`tests/stub-play.spec.ts`](tests/stub-play.spec.ts) | the board, the rack and playback when states arrive late, together, twice or not at all; refused chat, a stored session, and a change of account |
 | [`tests/stub-seats.spec.ts`](tests/stub-seats.spec.ts) | seats, invitation links, open seats, chat after the end, the brand mark and a deleted game |
 | [`tests/naming.spec.ts`](tests/naming.spec.ts) | the account-name format, with no browser or server |
 
@@ -141,11 +141,15 @@ To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
 2. Put the game as it stands. Putting it again with the move added to `moves`
    and a higher `version` is a move arriving.
 3. Sign in one of its players.
-4. Before each message the page is to send, say how it is answered. `on` is the
-   message's `kind`, or `claim` for claiming a link. `then` is the game as the
-   message leaves it, which everybody watching is sent. `refuse` answers with
-   an error in its place, and `hold` keeps the answer back until
-   `stub.release` names the same `on`.
+4. Before each message the page is to send, say how it is answered:
+
+   | Field | Holds |
+   | --- | --- |
+   | `on` | the message's `kind`, or `claim` for claiming a link |
+   | `then` | the game as the message leaves it, which everybody watching is sent |
+   | `refuse` | in place of `then`, an error's `status`, `reason` and `detail` |
+   | `hold` | `true` to keep the answer back until `stub.release` names the same `on` |
+
 5. Check the page, and what it sent.
 
 ```ts
@@ -172,6 +176,7 @@ test('a word is played', async ({ page, stub }) => {
       ...game,
       version: 2,
       current_seat: 1,
+      seats: [{ ...game.seats[0], rack: '' }, game.seats[1]],
       moves: [{ seat: 0, kind: 'place', word: 'CAT', x: 7, y: 7, score: 10 }],
     },
   });

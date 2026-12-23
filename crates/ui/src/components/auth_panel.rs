@@ -592,10 +592,11 @@ pub fn AuthPanel(
                                     // already doesn't distinguish the two
                                     // cases (see RequestPasswordResetRequest's
                                     // doc comment), so neither should this UI.
-                                    let _ = crate::app::request_password_reset(&server_url, &email_value).await;
-                                    forgot_password_message.set(Some(
-                                        "If that email is registered, a reset link is on its way.".to_string(),
-                                    ));
+                                    let asked = crate::app::request_password_reset(&server_url, &email_value).await;
+                                    forgot_password_message.set(Some(match asked {
+                                        Ok(()) => "If that email is registered, a reset link is on its way.".to_string(),
+                                        Err(error) => error,
+                                    }));
                                     is_requesting_reset.set(false);
                                 });
                             },

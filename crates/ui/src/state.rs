@@ -97,8 +97,9 @@ pub fn visible_rack(view: &GameView, seat: u8) -> Option<&Rack> {
 }
 
 /// A player's own choice of which of their seats to compose for. It holds until
-/// the turn next reaches one of their seats, which is worked out from the moves
-/// played since, so nothing has to clear it.
+/// the turn next reaches one of their seats, or one of them resigns once the
+/// turn has moved on. Both are worked out from the moves played since, so
+/// nothing has to clear it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatChoice {
     pub game: GameId,

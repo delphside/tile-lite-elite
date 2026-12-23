@@ -608,7 +608,11 @@ impl Client {
                 Some(Ok(view)) => self.on_server_state(view),
                 Some(Err(error)) => {
                     let since = self.chat_draft(&game);
-                    let unsent = [body, since].join(" ").trim_end().to_string();
+                    let unsent = if since.is_empty() {
+                        body
+                    } else {
+                        format!("{body} {since}")
+                    };
                     self.set_chat_draft(&game, unsent);
                     if !self.has_left(&game) {
                         self.error_message.set(Some(error));
