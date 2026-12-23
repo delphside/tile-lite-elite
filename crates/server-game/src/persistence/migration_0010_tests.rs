@@ -9,10 +9,10 @@ use super::*;
 /// One row of `pragma_foreign_key_list`: the table it points at and what a
 /// delete of the parent does.
 async fn foreign_keys(pool: &Pool<Sqlite>, table: &str) -> Vec<(String, String, String, String)> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select \"table\", \"from\", \"to\", on_delete from pragma_foreign_key_list('{table}')
          order by \"from\""
-    ))
+    )))
     .fetch_all(pool)
     .await
     .unwrap()
@@ -23,9 +23,9 @@ async fn columns(
     pool: &Pool<Sqlite>,
     table: &str,
 ) -> Vec<(String, String, i64, Option<String>, i64)> {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "select name, type, \"notnull\", dflt_value, pk from pragma_table_info('{table}')"
-    ))
+    )))
     .fetch_all(pool)
     .await
     .unwrap()
@@ -148,10 +148,11 @@ async fn a_database_migrated_to_the_end_has_the_columns_tables_and_keys_71_08_de
         .await
         .unwrap();
     for table in ["push_subscriptions", "notification_preferences"] {
-        let left: i64 = sqlx::query_scalar(&format!("select count(*) from {table}"))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let left: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(left, 0, "{table}");
     }
 }
@@ -169,10 +170,10 @@ async fn dump(pool: &Pool<Sqlite>, table: &str, only: Option<&[String]>) -> Stri
         .map(|name| format!("quote({name})"))
         .collect::<Vec<_>>()
         .join(" || ',' || ");
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "select coalesce(group_concat(row, char(10)), '') from
          (select {row} as row from {table} order by 1)"
-    ))
+    )))
     .fetch_one(pool)
     .await
     .unwrap()

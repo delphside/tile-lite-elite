@@ -2,11 +2,20 @@ name: CI
 
 # The `check` job (fmt · clippy · test · wasm) runs on every push (any branch),
 # on pull requests, and on demand. The heavier `e2e` job (Playwright against the
-# preview Docker stack) is gated to main pushes, PRs, and manual runs — it does a
-# full image build, so it doesn't run on every branch push. See
-# docs/4.3.3-testing-ci-and-release.md for how this fits alongside local preview.
+# preview Docker stack) runs on pull requests, manual runs and pushes to the
+# branches whose run is the CI verdict — it does a full image build, so it
+# doesn't run on every branch push. See docs/4.3.7-how-testing-and-release-work.md
+# §3 for the jobs, and docs/4.3.3-testing-ci-and-release.md for how this fits
+# alongside local preview.
+#
+# **No run on a tag push** (delphside/programme#348, D3). A tag names a commit
+# that a branch push has already run, and the gates read only the run the
+# technical profile's `[release.verdict]` names (a push to one of its
+# branches), so a tag's run tested nothing anybody reads, twice per release.
+# Naming `branches` and no `tags` is what leaves tags out.
 on:
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
 
@@ -25,9 +34,13 @@ on:
 # each merge on the branch tip's own run. Two merges in quick succession would
 # cancel the first run, leaving the commit it judged with no verdict at all:
 # the same failure as 0.5.0's, reached by merging rather than by deploying.
+#
+# **And except on an emergency branch** (delphside/programme#348): its push run
+# is the verdict the emergency release is gated on, so a cancelled one would
+# leave the fix with none.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && !startsWith(github.ref, 'refs/heads/emergency-') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -117,7 +130,7 @@ jobs:
           --check
 
       # This repository's own Python tests, on the standard library's runner
-      # (docs/4.3.3 §2.4): checks of its own files in scripts/tests/test_*.py. The
+      # (docs/4.3.7 §2): checks of its own files in scripts/tests/test_*.py. The
       # board model's tests, and the programme scripts' and hooks', are the
       # programme repository's, run by its own CI (#485): a change to them reaches
       # this repository only by moving the `programme/` pin, which this job then
@@ -136,7 +149,7 @@ jobs:
       # ran, which is how two of them came to fail open and a third to refuse
       # every rehearsal for a day.
       #
-      # bats-core runs the shell tooling's tests (docs/4.3.3 §2.2), with the
+      # bats-core runs the shell tooling's tests (docs/4.3.7 §2), with the
       # standard bats-support and bats-assert helpers. None is on the image.
       # Every *.bats in the directory, not a list: the list CI once kept by
       # hand had lost three suites, including one a project's post-deployment
@@ -210,12 +223,12 @@ jobs:
         run: cargo build -p game-wire --target wasm32-unknown-unknown
 
   # End-to-end UI tests: build + run the preview Docker stack (the same images
-  # scripts/deliver/deploy.sh ships — so the fragile dx/wasm-bindgen packaging is done
+  # Turpin's build hook ships — so the fragile dx/wasm-bindgen packaging is done
   # inside the Dockerfile, not reproduced on the runner) and drive the real
   # client in a browser with Playwright. Heavier than `check` (a full image
-  # build), so it's gated to main pushes / PRs / manual runs, and only after
-  # `check` passes — no point burning a build if the code doesn't lint. See
-  # docs/4.3.3's runbook step 3 and e2e/README.md.
+  # build), so it's gated to verdict-branch pushes / PRs that reach the image /
+  # manual runs, and only after `check` passes — no point burning a build if
+  # the code doesn't lint. See docs/4.3.7 §3 and e2e/README.md.
   stamp:
     name: commit stamp (app/api versions)
     runs-on: ubuntu-latest
@@ -235,7 +248,7 @@ jobs:
       # `pull_request` event `github.sha` is GitHub's merge of the branch with
       # its base, and `before` is the branch's previous head — so the range
       # above took in everything on `main` the branch did not have. Found on
-      # 2026-10-02 by a branch cut from a `prod-*` tag (docs/4.3.3 §1.13): the
+      # 2026-10-02 by a branch cut from a `prod-*` tag (docs/4.3.6 §3): the
       # job reported a stampless commit from `main`, and would have refused
       # every emergency for a commit that was not the emergency's.
       - name: Check the version stamp on each new commit
@@ -251,32 +264,63 @@ jobs:
             ./scripts/deliver/check-commit-stamp.sh "$before..${{ github.sha }}"
           fi
 
-  # Whether a pull request's diff reaches the image, per scripts/deliver/shipping-paths.sh
+  # Whether the change reaches the image, per scripts/deliver/shipping-paths.sh
   # (#348) — one definition, shared with the pre-commit hook and deploy.sh's
-  # manifest, rather than a second copy of NON_SHIPPING in this file. Only
-  # pull requests ask: R2 applies the condition to pushes unconditionally,
-  # because merge-to-release.sh reads the release branch tip's run with
-  # `--require e2e`, and a push that happened to carry only documents must
-  # still produce a real verdict rather than a correctly-skipped one.
+  # manifest, rather than a second copy of NON_SHIPPING in this file.
+  #
+  # - A pull request asks whether its diff reaches the image (`touches`), and
+  #   e2e does not run where it does not.
+  # - A push to a branch whose run is the CI verdict (`[release.verdict]`'s
+  #   branches: `main`, `release/*`, `emergency-*`; an emergency's base
+  #   branch is named `base-for-emergency-*` so that it is none of them:
+  #   docs/4.3.6) asks whether e2e must run
+  #   the suite (`run_e2e`), by `scripts/deliver/e2e-needed.sh`
+  #   (delphside/programme#348, D4 and D5): not where nothing the push brings
+  #   ships and the previous tip's verdict passed, as the version bump after a
+  #   release does. e2e still runs as a job there and concludes `success`
+  #   having run only a note, so the verdict keeps one rule: only `success`
+  #   passes. The previous tip's verdict is read from GitHub, hence the token.
   touches-image:
-    name: does this pull request reach the image?
+    name: does this change reach the image?
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: >
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/heads/release/') ||
+      startsWith(github.ref, 'refs/heads/emergency-')))
+    permissions:
+      contents: read
+      actions: read
     outputs:
       touches: ${{ steps.check.outputs.touches }}
+      run_e2e: ${{ steps.check.outputs.run_e2e }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: true   # shipping-paths.sh calls programme/scripts/board
       - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TURPIN_GH_REPO: ${{ github.repository }}
         run: |
-          source scripts/deliver/shipping-paths.sh
-          if touches_image_range "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}"; then
-            echo "touches=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "touches=false" >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            source scripts/deliver/shipping-paths.sh
+            if touches_image_range "${{ github.event.pull_request.base.sha }}" "${{ github.sha }}"; then
+              echo "touches=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "touches=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
           fi
+          status=0
+          ./scripts/deliver/e2e-needed.sh "${{ github.event.before }}" "${{ github.sha }}" || status=$?
+          case "$status" in
+            0) echo "run_e2e=true" >> "$GITHUB_OUTPUT" ;;
+            10) echo "run_e2e=false" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
 
   e2e:
     name: e2e (Playwright · preview stack)
@@ -286,29 +330,45 @@ jobs:
     # release branch already runs e2e when it reaches the image, because
     # `pull_request` matches whatever the base is; what the push branch of the
     # condition covers is the **push** the merge itself makes, unconditionally
-    # — #344 R2's own reason: merge-to-release.sh reads that run with
-    # `--require e2e`, and a push that happened to carry only documents must
-    # still produce a real verdict rather than a correctly-skipped one.
+    # — #344 R2's own reason: merge-to-release.sh judges the tip by that run's
+    # verdict, so every such push must produce one. Where it ships nothing,
+    # the job still runs and concludes `success` (below), never `skipped`.
     #
-    # `always()` because `touches-image` only runs for pull requests (#348) and
-    # is otherwise skipped — without it, a job-level `if` treats a skipped need
-    # the same as a failed one and this would never run on a push. The
+    # `always()` because `touches-image` does not run for a manual dispatch and
+    # is then skipped — without it, a job-level `if` treats a skipped need the
+    # same as a failed one and this would never run on a dispatch. The
     # `needs.check.result == 'success'` clause restores the "only after check
-    # passes" gate that `always()` would otherwise remove.
+    # passes" gate that `always()` would otherwise remove. On a push,
+    # `touches-image` must have answered: where it failed, this job is skipped,
+    # and a skipped job is a failure to the verdict, so an unanswered question
+    # never reads as "nothing ships".
     if: >
       always() &&
       needs.check.result == 'success' &&
       (
         github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'pull_request' && needs.touches-image.outputs.touches == 'true') ||
-        (github.event_name == 'push' &&
+        (github.event_name == 'push' && needs.touches-image.result == 'success' &&
         (github.ref == 'refs/heads/main' ||
-        startsWith(github.ref, 'refs/heads/release/')))
+        startsWith(github.ref, 'refs/heads/release/') ||
+        startsWith(github.ref, 'refs/heads/emergency-')))
       )
+    # Whether the suite runs: always, except on a push `touches-image` answered
+    # `run_e2e=false` for. Compared with 'false', so an empty answer runs the
+    # suite. Every step below but the note is conditional on it.
+    env:
+      E2E_RUN: ${{ github.event_name != 'push' || needs.touches-image.outputs.run_e2e != 'false' }}
     steps:
+      - name: Note that the suite is not run
+        if: env.E2E_RUN != 'true'
+        run: |
+          echo "Nothing this push brings ships and the previous tip's CI verdict passed (delphside/programme#348, D5): the suite is not run, and the job concludes success."
+
       - uses: actions/checkout@v7
+        if: env.E2E_RUN == 'true'
 
       - name: Set up Docker Buildx
+        if: env.E2E_RUN == 'true'
         uses: docker/setup-buildx-action@v4
 
       # Build the preview images with a GitHub Actions layer cache. The big,
@@ -325,9 +385,11 @@ jobs:
       # Dockerfile allows (#545 §2.5). The e2e stack mounts `./Caddyfile.preview`
       # from this checkout, so the working directory stays the checkout.
       - name: Stage the empty payload
+        if: env.E2E_RUN == 'true'
         run: mkdir -p .turpin-payload
 
       - name: Build the preview images (cached)
+        if: env.E2E_RUN == 'true'
         uses: docker/bake-action@v7
         with:
           # Build from the checked-out working directory. Required from v6
@@ -346,11 +408,13 @@ jobs:
           TILE_LITE_ELITE_BUILD_ID: ${{ github.sha }}
 
       - name: Start the preview stack
+        if: env.E2E_RUN == 'true'
         env:
           TILE_LITE_ELITE_BUILD_ID: ${{ github.sha }}
         run: docker compose -f docker-compose.preview.yml up -d --no-build
 
       - name: Wait for preview to be healthy
+        if: env.E2E_RUN == 'true'
         run: |
           for i in $(seq 1 60); do
             if curl -sf http://localhost:8081/health >/dev/null; then
@@ -364,24 +428,27 @@ jobs:
           exit 1
 
       - name: Set up Node
+        if: env.E2E_RUN == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 22
 
       - name: Install E2E dependencies
+        if: env.E2E_RUN == 'true'
         working-directory: e2e
         run: |
           npm ci
           npx playwright install --with-deps chromium
 
       - name: Run Playwright suite
+        if: env.E2E_RUN == 'true'
         working-directory: e2e
         env:
           PLAYWRIGHT_BASE_URL: http://localhost:8081
         run: npm test
 
       - name: Upload Playwright report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.E2E_RUN == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: playwright-report
@@ -389,5 +456,5 @@ jobs:
           retention-days: 7
 
       - name: Tear down the preview stack
-        if: always()
+        if: ${{ always() && env.E2E_RUN == 'true' }}
         run: docker compose -f docker-compose.preview.yml down -v

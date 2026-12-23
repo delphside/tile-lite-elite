@@ -5332,9 +5332,9 @@ async fn deleting_a_game_deletes_its_children_and_only_its_own_and_unlinks_its_r
     let count = |table: &'static str, game: String| {
         let state = state.clone();
         async move {
-            sqlx::query_scalar::<_, i64>(&format!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
                 "select count(*) from {table} where game_id = ?1"
-            ))
+            )))
             .bind(game)
             .fetch_one(&state.db)
             .await
@@ -5625,29 +5625,33 @@ async fn admin_deleting_a_user_removes_their_rating_rows_and_reset_tokens() {
     .await;
     assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
 
+    // `table` and `column` come only from the literals below, which is the
+    // audit the `AssertSqlSafe`s rely on.
     for (table, column) in [
         ("player_ratings", "player_id"),
         ("rating_history", "player_id"),
         ("password_reset_tokens", "player_id"),
     ] {
-        let remaining: i64 =
-            sqlx::query_scalar(&format!("select count(*) from {table} where {column} = ?1"))
-                .bind(&alice.player_id)
-                .fetch_one(&state.db)
-                .await
-                .expect("count should succeed");
+        let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where {column} = ?1"
+        )))
+        .bind(&alice.player_id)
+        .fetch_one(&state.db)
+        .await
+        .expect("count should succeed");
         assert_eq!(
             remaining, 0,
             "{table} should have no rows for a deleted user"
         );
 
         // The delete is scoped to the one account, not the whole table.
-        let untouched: i64 =
-            sqlx::query_scalar(&format!("select count(*) from {table} where {column} = ?1"))
-                .bind(&bystander.player_id)
-                .fetch_one(&state.db)
-                .await
-                .expect("count should succeed");
+        let untouched: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where {column} = ?1"
+        )))
+        .bind(&bystander.player_id)
+        .fetch_one(&state.db)
+        .await
+        .expect("count should succeed");
         assert_eq!(untouched, 1, "{table} must keep other players' rows");
     }
 }

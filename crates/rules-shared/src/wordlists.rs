@@ -1,9 +1,10 @@
 //! Two lists with different subjects: words nobody may play, and words no
 //! engine will choose.
 //!
-//! See `wordlists/README.md` for why they exist, why the first is deliberately
-//! narrow, and where the contents should come from. This module is only the
-//! mechanism — parsing, and matching whole words exactly.
+//! See docs/4.1.0-rules.md, *Rude words*, for why they exist and why the first
+//! is deliberately narrow, and docs/4.3.5 for where the contents come from.
+//! This module is only the mechanism — parsing, and matching whole words
+//! exactly.
 
 use std::collections::HashSet;
 

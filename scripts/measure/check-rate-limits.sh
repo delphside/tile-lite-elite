@@ -16,7 +16,7 @@ set -euo pipefail
 # What it asserts, in the order the layers are applied:
 #
 #   1. /health never refuses, however hard anything else is being refused.
-#      deploy.sh smoke-tests this, so a health check that fails under load
+#      Each deploy smoke-tests it, so a health check that fails under load
 #      would roll back a release that was merely busy.
 #   2. Registering repeatedly from one address is refused with 429.
 #      **This creates no accounts.** The body sent is `{}`, which the limiter

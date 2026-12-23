@@ -94,6 +94,8 @@ mod tests_rating_editions;
 #[cfg(test)]
 mod tests_rename;
 #[cfg(test)]
+mod tests_retirement;
+#[cfg(test)]
 mod tests_routes;
 #[cfg(test)]
 mod tests_send;

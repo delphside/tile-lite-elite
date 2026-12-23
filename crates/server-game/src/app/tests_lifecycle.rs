@@ -1903,11 +1903,13 @@ async fn the_admin_deletes_a_game_not_started_and_a_game_over_and_refuses_one_in
                 "game_events",
             ] {
                 let key = if table == "games" { "id" } else { "game_id" };
-                let rows_of = sqlx::query(&format!("select * from {table} where {key} = ?1"))
-                    .bind(&game)
-                    .fetch_all(&state.db)
-                    .await
-                    .unwrap();
+                let rows_of = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "select * from {table} where {key} = ?1"
+                )))
+                .bind(&game)
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
                 rows.push((table, rows_of.len()));
             }
             let stored: String =

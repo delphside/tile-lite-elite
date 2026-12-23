@@ -72,6 +72,50 @@ commit_file() {   # <path> <message>
   assert_success
 }
 
+# A push's tip run is the only run the commits it brings get, so ships_since
+# asks each of them (delphside/programme#348, D4): a docs tip over a crate
+# change ships, a release's bump alone does not.
+@test "a push ships if any commit it brings ships, not only its tip" {
+  commit_file crates/ui/src/x.rs "the image changes"
+  commit_file docs/b.md "docs on top"
+  run ships_since "$BASE_SHA" HEAD
+  assert_success
+}
+
+@test "a push bringing only a version bump and documents ships nothing" {
+  printf '[workspace.package]\nversion = "0.9.0"\n' > "$REPO_DIR/Cargo.toml"
+  git -C "$REPO_DIR" add -A; git -C "$REPO_DIR" commit -q -m "release 0.9.0"
+  local before; before="$(git -C "$REPO_DIR" rev-parse HEAD)"
+  sed -i 's/0.9.0/0.9.1/' "$REPO_DIR/Cargo.toml"
+  git -C "$REPO_DIR" add -A; git -C "$REPO_DIR" commit -q -m "bump to 0.9.1"
+  commit_file docs/b.md "docs"
+  run ships_since "$before" HEAD
+  assert_equal "$status" 1
+}
+
+@test "a push that does not descend from the previous tip (a force push back) is taken to ship" {
+  commit_file docs/b.md "docs only"
+  local ahead; ahead="$(git -C "$REPO_DIR" rev-parse HEAD)"
+  run ships_since "$ahead" "$BASE_SHA"
+  assert_success
+}
+
+@test "a push with no previous tip to compare from is taken to ship" {
+  commit_file docs/b.md "docs only"
+  for before in "" 0000000000000000000000000000000000000000 1234567890123456789012345678901234567890; do
+    run ships_since "$before" HEAD
+    assert_success
+  done
+}
+
+@test "an unreadable profile stops ships_since" {
+  commit_file docs/b.md "docs only"
+  printf 'application = "widget"\n' > "$BATS_TEST_TMPDIR/bare.toml"
+  export PROGRAMME_PROFILE="$BATS_TEST_TMPDIR/bare.toml"
+  run ships_since "$BASE_SHA" HEAD
+  assert_equal "$status" 70
+}
+
 # What ships is the technical profile's list (#485), so the same commits answer
 # differently under another profile.
 @test "the answer is the profile's: under another one docs/ ships and spec/ does not" {

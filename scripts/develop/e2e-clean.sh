@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 # The suite's own prefix by default — every run's accounts. The global teardown
-# overrides it with `T-e2e-<run>_`, so a run cleans only what it made (#252 R1);
+# overrides it with `T-e2e-<run>-`, so a run cleans only what it made (#252 R1);
 # by hand, wanting all of them is the normal case.
 PREFIX="${E2E_PREFIX:-T-e2e-}"
 DB="${E2E_DB_FILE:-$REPO_DIR/data/tile-lite-elite.sqlite3}"

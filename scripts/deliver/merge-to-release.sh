@@ -26,9 +26,11 @@ set -euo pipefail
 # its base at that moment. So (2) is not paranoia, it is the only thing standing
 # between "each part was fine" and "the whole is fine".
 #
-# Both are asked through `ci-status.sh`, so this gate and `deploy.sh`'s cannot
-# answer differently — the defect that made #144 worth raising existed twice
-# for want of one copy.
+# (1) is asked through `ci-status.sh`, naming the pull request's run. (2) is the
+# tip's **CI verdict**, the one answer every gate and report asks for
+# (delphside/programme#348): `board-release.py checks`, which reads the run the
+# technical profile's `[release.verdict]` names and the checks it requires, so
+# this gate and Turpin's `ci-passed` cannot answer differently about a commit.
 #
 # Usage:
 #   ./scripts/deliver/merge-to-release.sh <pr-number>
@@ -41,8 +43,10 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_NWO="${REPO_NWO:-delphside/tile-lite-elite}"
 CI_STATUS="${CI_STATUS:-$HERE/ci-status.sh}"
-# Overridable for the same reason `CI_STATUS` is: the test needs to know it
-# was called without it reaching GitHub.
+# Overridable for the same reason `CI_STATUS` is: the tests need to know they
+# were called without reaching GitHub.
+BOARD_RELEASE="${BOARD_RELEASE:-$HERE/../../programme/scripts/board/board-release.py}"
+BOARD_PROFILE="${BOARD_PROFILE:-$HERE/../../programme/scripts/board/board-profile.py}"
 SYNC_PR_STATE="${SYNC_PR_STATE:-$HERE/../../programme/scripts/board/board-pr-state.py}"
 
 PR=""
@@ -83,8 +87,9 @@ Refuses (exit 1) when:
     -> "error: #... targets '...', which is not a release branch."
   - the release branch's current tip can't be read
     -> "error: cannot read the tip of ..."
-  - either the pull request's own run or the release branch tip's run
-    is missing (unless --allow-missing-run) or did not pass CI with e2e
+  - the pull request's own run, or the release branch tip's CI verdict
+    (the run the technical profile's [release.verdict] names), is
+    missing (unless --allow-missing-run) or did not pass CI
     -> "error: refusing — a missing run is not a passing one." /
        "error: refusing — ... did not pass CI."
 
@@ -169,8 +174,37 @@ judge() {  # $1 = what, $2 = run spec, $3 = sha
   echo "==> $what: '$spec' passed, with e2e"
 }
 
+# The tip's CI verdict: each required check from the source the profile names.
+# A check with no result (`missing`) is the absence R5 refuses, unless
+# --allow-missing-run; anything else but `success` refuses outright.
+judge_tip() {  # $1 = sha
+  local sha="$1" required=() out status=0 bad missing
+  mapfile -t required < <("$BOARD_PROFILE" get release.required_checks || true)
+  (( ${#required[@]} )) || { echo "error: the profile's required_checks could not be read" >&2; return 1; }
+  # The repository gh is asked about, so the verdict is read from the same one.
+  out="$(TURPIN_GH_REPO="$REPO_NWO" "$BOARD_RELEASE" checks "$sha" --require "${required[@]}")" || status=$?
+  if (( status == 0 )); then
+    echo "==> the tip of $BASE_REF: its CI verdict passed"
+    return 0
+  fi
+  bad="$(printf '%s' "$out" | jq -r '(.checks // {}) | to_entries[] | select(.value != "success" and .value != "missing") | "\(.key) \(.value)"' 2>/dev/null || true)"
+  missing="$(printf '%s' "$out" | jq -r '(.checks // {}) | to_entries[] | select(.value == "missing") | .key' 2>/dev/null || true)"
+  if (( status == 1 )) && [[ -z "$bad" && -n "$missing" ]]; then
+    echo "==> No result for the tip of $BASE_REF ($(printf '%s' "$sha" | cut -c1-7)) in the verdict's source: $(echo $missing)"
+    if (( ALLOW_MISSING )); then
+      echo "    continuing anyway (--allow-missing-run)"
+      return 0
+    fi
+    echo "error: refusing — a missing run is not a passing one." >&2
+    echo "       --allow-missing-run if you have decided it is genuinely absent." >&2
+    return 1
+  fi
+  echo "error: refusing — the tip of $BASE_REF did not pass CI: ${bad:-$out}" >&2
+  return 1
+}
+
 judge "the pull request" "pull_request" "$HEAD_SHA"
-judge "the tip of $BASE_REF" "push:$BASE_REF" "$BASE_SHA"
+judge_tip "$BASE_SHA"
 
 if (( CHECK_ONLY )); then
   echo "==> Both checks passed. Not merging (--check-only)."

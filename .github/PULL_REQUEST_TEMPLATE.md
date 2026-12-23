@@ -27,18 +27,15 @@ edits one; keep it current.
 - not owed: replace everything under *Review*, *Any other comments* included,
   with a first line `No review owed:` and the reason.
 
-*Review rounds* is the review record, in the form
-[1.1](https://github.com/delphside/programme/blob/main/docs/1.1-programme-tooling.md#the-review-record)
-gives:
+*Review rounds* is the review record, which `board-review-record.py` writes
+([1.1](https://github.com/delphside/programme/blob/main/docs/1.1-programme-tooling.md#the-review-record)):
+add the section with the helper and never by hand. Whether a pull request may
+leave it out is
+[1.1](https://github.com/delphside/programme/blob/main/docs/1.1-programme-tooling.md#how-a-review-runs)'s
+*what owes none*.
 
-- keep `None owed:` where 1.1's *what owes none* row covers the change and no
-  rounds ran;
-- where one review covers two pull requests and the other holds the record,
-  replace it with `Recorded on <owner>/<repo>#<N>`;
-- otherwise replace it with the record.
-
-The board tooling reads the `##` headings, the `No review owed`, `None owed` and
-`Recorded on` openings and the `Claims:` line, so keep them as written
+The board tooling reads the `##` headings, the `No review owed` opening and the
+`Claims:` line, so keep them as written
 ([1.6](https://github.com/delphside/programme/blob/main/docs/1.6-github-project-board.md#what-the-tooling-reads-and-would-break-on)
 says what reads each).
 -->
@@ -78,7 +75,3 @@ Anything outside the items, such as approval of the whole, or what nobody
 thought to ask about.
 
 >
-
-## Review rounds
-
-None owed:

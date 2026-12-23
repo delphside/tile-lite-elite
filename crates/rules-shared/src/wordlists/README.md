@@ -15,15 +15,10 @@ denylist, whose words are removed from the dictionaries.
 owns how the mature list is generated, how the denylist is curated and the
 runbooks for changing them.
 
-**Who plays a rude word decides whether it is allowed.** A player who plays a
-rude word is expressing themselves; an engine that does it reads as the game
-insulting the player.
-
-**The owner keeps the denylist narrow.** Widen it towards *rude* and it refuses
-words with ordinary meanings (`BITCH` is a female dog, `ASS` is a donkey), and
-a player blocked from a legitimate high-scoring word blames the game. The
-narrow line is the one the
-[slur removals](#what-rustrict-flags-in-sowpods) drew.
+WORD-1 to WORD-3 in
+[4.1.0 *Rude words*](../../../../docs/4.1.0-rules.md#rude-words) say who may
+play a word on each list, and why the denylist is narrow; the table's two
+right-hand columns follow them.
 
 ## Format
 
@@ -38,8 +33,8 @@ narrow line is the one the
 [4.3.5](../../../../docs/4.3.5-word-lists-and-dictionaries.md#generating-the-mature-list)
 gives.
 
-**A word is matched whole, never as a substring.** A substring match of `CUNT`
-and `ASS` removes `SCUNTHORPE` and `ASSASSIN`, silently.
+A word is matched whole, never as a substring
+([4.1.0 WORD-4](../../../../docs/4.1.0-rules.md#rude-words));
 `matching_is_whole_word_never_substring`
 (`crates/rules-shared/src/wordlists.rs`) guards it.
 
@@ -76,15 +71,15 @@ Why these results confine `rustrict` to the mature list is in
 
 ## Rejecting a denied word as not a word
 
-A denied word produces the message every other invalid word produces. A
-player told a word is *banned* has learned where the boundary is and can probe
-it; a player told it is not in the dictionary has learned nothing.
+Why a denied word gets the ordinary invalid-word message is
+[4.1.0 WORD-5](../../../../docs/4.1.0-rules.md#rude-words).
 
 ## Languages
 
 Both lists are drawn from English words, because only a reviewer who speaks a
 language can review its candidates. A denied word is still removed from all four
-dictionaries, German and Spanish included.
+dictionaries, German and Spanish included
+([4.1.0 WORD-1](../../../../docs/4.1.0-rules.md#rude-words)).
 
 ## Design notes
 

@@ -22,14 +22,16 @@ async fn refused(pool: &Pool<Sqlite>) -> String {
 }
 
 async fn count(pool: &Pool<Sqlite>, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("select count(*) from {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
         .fetch_one(pool)
         .await
         .unwrap()
 }
 
+/// Runs a statement a test wrote: the SQL is the test's own text, with no value
+/// from outside, which is the audit `AssertSqlSafe` relies on.
 async fn run(pool: &Pool<Sqlite>, sql: &str) {
-    sqlx::query(sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
         .execute(pool)
         .await
         .unwrap_or_else(|error| panic!("{sql}: {error}"));
@@ -170,9 +172,9 @@ async fn the_tables_declare_the_foreign_keys_71_08_lists() {
         "player_ratings",
         "rating_history",
     ] {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select \"from\", \"table\", on_delete from pragma_foreign_key_list('{table}')"
-        ))
+        )))
         .fetch_all(&pool)
         .await
         .unwrap();

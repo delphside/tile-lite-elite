@@ -80,22 +80,26 @@ async fn a_person_row_without_an_address_or_a_password_is_an_error_to_read() {
     );
 
     for column in ["email", "password_hash"] {
-        sqlx::query(&format!("update players set {column} = null where id = ?1"))
-            .bind(&alice.player_id)
-            .execute(&state.db)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update players set {column} = null where id = ?1"
+        )))
+        .bind(&alice.player_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
         assert!(
             persistence::get_player_by_id(&state.db, &alice.player_id)
                 .await
                 .is_err(),
             "a person with no {column}"
         );
-        sqlx::query(&format!("update players set {column} = 'x' where id = ?1"))
-            .bind(&alice.player_id)
-            .execute(&state.db)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update players set {column} = 'x' where id = ?1"
+        )))
+        .bind(&alice.player_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
     }
     assert!(matches!(
         persistence::get_player_by_id(&state.db, &alice.player_id)

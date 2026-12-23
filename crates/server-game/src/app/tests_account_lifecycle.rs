@@ -729,7 +729,7 @@ async fn hiding_a_game_does_not_make_its_players_deletable() {
 
 // =================================== deleting when no game is in the way
 
-async fn count(state: &AppState, sql: &str, id: &str) -> i64 {
+async fn count(state: &AppState, sql: &'static str, id: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(sql)
         .bind(id)
         .fetch_one(&state.db)
@@ -966,7 +966,7 @@ async fn cannot_delete_a_player_a_given_up_seat_names_with_no_invitation_row() {
         StatusCode::OK
     );
     for table in ["game_invitations", "game_events", "game_messages"] {
-        sqlx::query(&format!("delete from {table}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
             .execute(&state.db)
             .await
             .expect("the rows should be removable");
