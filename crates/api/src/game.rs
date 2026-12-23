@@ -146,7 +146,8 @@ pub enum InfoReason {
 /// a bearer credential and the page is public, so it holds only what the
 /// visitor needs to decide how to answer it: never who took a seat
 /// (INV-8), and the game's own ID only to the seat's holder or addressee and
-/// while the seat can still be had. `inviter` is the creator's display name, as the old preview gave.
+/// while the seat can still be had. `inviter` is the creator's display name, as
+/// the old preview gave.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InvitationPreviewDto {

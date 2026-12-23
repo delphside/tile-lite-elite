@@ -2120,6 +2120,22 @@ async fn a_link_opens_the_game_for_the_account_that_accepted_and_then_left_it() 
             inviter: "Alice".to_string()
         }
     );
+
+    // Alice's leaving ends the game, and the link still opens it for Carol.
+    let number = {
+        let game = state.read_game(&game_id).await.unwrap();
+        game.seats()
+            .iter()
+            .find(|seat| seat.holder() == Some(alice.player_id.as_str()))
+            .unwrap()
+            .number
+    };
+    accepted(send(&state, a, &game_id, M::Resign { seat: number }).await).await;
+    let game = state.read_game(&game_id).await.unwrap();
+    assert_eq!(game.status, api::GameStatus::Finished);
+    drop(game);
+    let response = preview(&state, Some(c), &link).await;
+    assert_eq!(read_json::<Preview>(response).await, yours);
 }
 
 // ---- the open seats ------------------------------------------------------------------

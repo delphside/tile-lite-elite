@@ -323,8 +323,9 @@ fn is_addressee(seat: &Seat, visitor: Option<&str>) -> bool {
 
 /// Accepts by the emailed link, for the signed-in caller (INV-2, INV-3): they
 /// take the seat, in one change. While the game is waiting, the caller already
-/// holding it is a success that changes nothing. Refused in this order: no session, no such link, an
-/// aborted game, a game that has started, a seat the link cannot give. Never a `GET`.
+/// holding it is a success that changes nothing. Refused in this order: no
+/// session, no such link, an aborted game, a game that has started, a seat the
+/// link cannot give. Never a `GET`.
 pub(crate) async fn accept_invitation_by_link(
     Path(invitation_id): Path<String>,
     State(state): State<AppState>,
