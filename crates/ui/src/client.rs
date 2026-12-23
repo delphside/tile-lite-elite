@@ -7,11 +7,13 @@
 //! or a frame, goes through [`Client::on_server_state`].
 
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
+use std::task::Poll;
 
 use api::PlayerSessionDto;
-use api::game::{AcceptedDto, GameStateDto, GameSummaryDto, OpenSeatDto};
-use dioxus::core::{ScopeId, spawn_forever};
+use api::game::{AcceptedDto, GameStateDto, GameSummaryDto, InvitationPreviewDto, OpenSeatDto};
+use dioxus::core::{ScopeId, Task, spawn_forever};
 use dioxus::prelude::*;
 use game_wire::{
     GameId, GameLink, GameMessage, GameUpdate, GameView, PlayerId, SeatId, game_from_dto,
@@ -22,7 +24,7 @@ use crate::app::{Failure, get, mark_offline, post, sleep_ms};
 use crate::components::games_panel::CustomGameSubmission;
 use crate::compose::{RackTile, in_order, move_in_order, rack_tiles, shuffle};
 use crate::link::{StreamEnd, WebLink, refusal_sentence, unreadable};
-use crate::seats::{GameList, hide_messages, seats_of};
+use crate::seats::{GameList, hide_messages, is_member};
 use crate::state::{
     Composition, CompositionKey, Drawn, MOVE_HOLD_MS, Playback, Screen, SeatChoice, current_view,
     drop_ended, seats_held_by, should_apply_update,
@@ -54,8 +56,11 @@ pub struct Client {
     /// The moves being composed, one for each game and seat.
     compositions: Signal<HashMap<CompositionKey, Composition>>,
     playback: Signal<Option<Playback>>,
-    /// A task is drawing moves one at a time.
-    stepping: Signal<bool>,
+    /// The task drawing moves one at a time, while there is one.
+    stepping: Signal<Option<Task>>,
+    /// The open game's socket is lost, or not yet open: moves may have been
+    /// missed.
+    is_cut_off: Signal<bool>,
     seat_choice: Signal<Option<SeatChoice>>,
     /// The order the player has put each rack in.
     rack_orders: Signal<HashMap<CompositionKey, Vec<usize>>>,
@@ -63,7 +68,8 @@ pub struct Client {
     /// By language, once fetched.
     pub dictionaries: Signal<HashMap<String, &'static TieredDictionary>>,
     dictionaries_asked_for: Signal<HashSet<String>>,
-    pub is_loading: Signal<bool>,
+    /// How many handlers' requests are still to be answered.
+    requests: Signal<usize>,
     pub info_message: Signal<Option<String>>,
     pub error_message: Signal<Option<String>>,
 }
@@ -85,13 +91,14 @@ pub fn use_client(server_url: impl FnOnce() -> String) -> Client {
         cache: use_held(|| None),
         compositions: use_held(HashMap::new),
         playback: use_held(|| None),
-        stepping: use_held(|| false),
+        stepping: use_held(|| None),
+        is_cut_off: use_held(|| true),
         seat_choice: use_held(|| None),
         rack_orders: use_held(HashMap::new),
         drag: use_held(|| None),
         dictionaries: use_held(HashMap::new),
         dictionaries_asked_for: use_held(HashSet::new),
-        is_loading: use_held(|| false),
+        requests: use_held(|| 0),
         info_message: use_held(|| Some("Loading games from server...".to_string())),
         error_message: use_held(|| None),
     }
@@ -112,6 +119,11 @@ impl Client {
             .read()
             .as_ref()
             .map(|session| PlayerId(session.player_id.clone()))
+    }
+
+    /// Whether something the player asked for is still being done.
+    pub fn is_loading(&self) -> bool {
+        *self.requests.read() > 0
     }
 
     pub fn selected(&self) -> Option<GameId> {
@@ -181,24 +193,26 @@ impl Client {
 
     /// Draws the moves still to be shown, one at a time, each held for
     /// `MOVE_HOLD_MS` before the next. `drew_a_move` says one has just been
-    /// drawn and is owed its hold.
+    /// drawn, and its hold starts now, whatever was being held before it.
     fn play_back(mut self, drew_a_move: bool) {
-        if *self.stepping.peek() {
+        if let Some(stepping) = *self.stepping.peek() {
+            if !drew_a_move {
+                return;
+            }
+            stepping.cancel();
+        } else if !drew_a_move && !self.step() {
             return;
         }
-        if !drew_a_move && !self.step() {
-            return;
-        }
-        self.stepping.set(true);
-        spawn_forever(async move {
+        let stepping = spawn_forever(async move {
             loop {
                 sleep_ms(MOVE_HOLD_MS).await;
                 if !self.step() {
                     break;
                 }
             }
-            self.stepping.set(false);
+            self.stepping.set(None);
         });
+        self.stepping.set(Some(stepping));
     }
 
     /// Draws the next move of the open game. Says whether there was one.
@@ -217,19 +231,20 @@ impl Client {
 
     /// Watches the open game until the task is dropped or the server says
     /// there is nothing more to watch.
-    pub async fn watch(self, game: GameId, token: Option<String>) {
+    pub async fn watch(mut self, game: GameId, token: Option<String>) {
         let url = self.server_url.peek().clone();
         let mut link = WebLink::new(url, token, game.clone(), Alphabet::latin26());
+        // The server does not say what a lost socket missed, so whatever comes
+        // until the first state of a new one is drawn whole.
+        self.is_cut_off.set(true);
         loop {
             if link.subscribe().await.is_ok() {
-                // The server does not say what a lost socket missed, so the
-                // first state after a new one is drawn whole.
-                let mut fresh = true;
                 while let Ok(update) = link.on_event().await {
                     match update {
                         GameUpdate::Game { view, .. } => {
+                            let fresh = *self.is_cut_off.peek();
+                            self.is_cut_off.set(false);
                             self.on_server_state(view, fresh);
-                            fresh = false;
                         }
                         GameUpdate::GameRemoved(removed) if removed == game => {
                             return self.leave(&game, "That game has been deleted.");
@@ -242,6 +257,7 @@ impl Client {
                 StreamEnd::Removed => return self.leave(&game, "That game has been deleted."),
                 StreamEnd::NotInGame => return self.leave(&game, "You are not in that game."),
                 StreamEnd::Lost => {
+                    self.is_cut_off.set(true);
                     mark_offline();
                 }
             }
@@ -255,9 +271,7 @@ impl Client {
             self.selected.set(None);
             self.error_message.set(Some(why.to_string()));
         }
-        spawn_forever(async move {
-            let _ = self.load_games().await;
-        });
+        spawn_forever(self.relist());
     }
 }
 
@@ -270,13 +284,37 @@ impl Client {
         // Not the calling component's own task: a page that closes itself on
         // success would cancel what is still to do.
         spawn_forever(async move {
-            self.is_loading.set(true);
+            self.requests += 1;
             self.error_message.set(None);
-            if let Err(error) = work.await {
+            if let Some(Err(error)) = self.for_this_session(work).await {
                 self.error_message.set(Some(error));
             }
-            self.is_loading.set(false);
+            self.requests -= 1;
         });
+    }
+
+    /// Does the work for as long as the session that asked for it lasts. An
+    /// answer that comes after signing out goes nowhere, and nothing more is
+    /// sent: the next person's token is not the one that asked. `None` if the
+    /// session ended first.
+    async fn for_this_session<T>(self, work: impl Future<Output = T>) -> Option<T> {
+        let asked_by = self.token_now();
+        let mut work = pin!(work);
+        poll_fn(move |context| {
+            if self.token_now() != asked_by {
+                return Poll::Ready(None);
+            }
+            work.as_mut().poll(context).map(Some)
+        })
+        .await
+    }
+
+    /// The token, for a task, which has nothing to draw again when it changes.
+    pub fn token_now(&self) -> Option<String> {
+        self.session
+            .peek()
+            .as_ref()
+            .map(|session| session.session_token.clone())
     }
 
     /// Opens a game: its last known state at once if that is held, and its
@@ -317,7 +355,9 @@ impl Client {
             // nothing to them now.
             Err(_) if self.selected.peek().as_ref() != Some(game) => Ok(()),
             Err(failure) => {
-                if matches!(failure, Failure::Refused { .. }) {
+                // Only an answer that the game is not theirs to see closes it.
+                // One the server could not give now may come next time.
+                if matches!(failure, Failure::NotTheirs { .. }) {
                     self.selected.set(None);
                 }
                 Err(failure.sentence())
@@ -325,22 +365,36 @@ impl Client {
         }
     }
 
-    /// Reads the player's games and the seats anybody may take.
+    /// Reads the player's games and the seats anybody may take. The seats it
+    /// could not read are left as they were.
     pub async fn load_games(mut self) -> Result<(), String> {
         let Some(token) = self.token() else {
             return Ok(());
         };
-        let read = async {
-            let games: Vec<GameSummaryDto> = get(&self.url("/games"), Some(&token)).await?;
-            let open: Vec<OpenSeatDto> = get(&self.url("/open-seats"), Some(&token)).await?;
-            Ok(GameList::new(&games, &open))
-        };
-        let list = read.await.map_err(|failure: Failure| failure.sentence())?;
+        let games: Vec<GameSummaryDto> = get(&self.url("/games"), Some(&token))
+            .await
+            .map_err(|failure: Failure| failure.sentence())?;
+        let open: Result<Vec<OpenSeatDto>, Failure> =
+            get(&self.url("/open-seats"), Some(&token)).await;
         // An answer for an account that has since signed out is not shown.
-        if self.token().as_ref() == Some(&token) && *self.games.peek() != list {
+        if self.token_now().as_ref() != Some(&token) {
+            return Ok(());
+        }
+        let mut list = GameList::new(&games, open.as_deref().unwrap_or_default());
+        if open.is_err() {
+            list.open_seats = self.games.peek().open_seats.clone();
+        }
+        if *self.games.peek() != list {
             self.games.set(list);
         }
-        Ok(())
+        open.map(|_| ()).map_err(|failure| failure.sentence())
+    }
+
+    /// Reads the list again after something that may have changed it. What was
+    /// asked for is done whether or not this can be read, so a failure is not
+    /// reported as that one's; the list is read again before long anyway.
+    async fn relist(self) {
+        let _ = self.load_games().await;
     }
 
     /// Reads everything on the screen again: at the start, after signing in
@@ -352,18 +406,19 @@ impl Client {
             return Ok(());
         }
         self.load_games().await?;
+        let fresh = *self.is_cut_off.peek();
         let open = self.selected.peek().clone();
         let latest = self.games.peek().games.first().map(|game| game.id.clone());
         match (open, latest) {
             (Some(game), _) => {
                 self.info_message.set(None);
-                self.load_game(&game, true).await
+                self.load_game(&game, fresh).await
             }
             (None, Some(game)) => {
                 self.info_message.set(None);
                 self.playback.set(None);
                 self.selected.set(Some(game.clone()));
-                self.load_game(&game, true).await
+                self.load_game(&game, fresh).await
             }
             (None, None) => {
                 self.info_message
@@ -375,7 +430,7 @@ impl Client {
 
     /// Reads everything again after the server was out of reach.
     pub async fn reload_after_reconnect(mut self) {
-        if let Err(error) = self.load().await {
+        if let Some(Err(error)) = self.for_this_session(self.load()).await {
             self.error_message.set(Some(error));
         }
     }
@@ -425,11 +480,11 @@ impl Client {
             // Open before the start, so that the bots' moves are seen as they
             // are made, and listed, since the open game shows in its own row.
             self.open(view);
-            self.load_games().await?;
+            self.relist().await;
             if submission.start_immediately {
                 let started = self.submit(&game, GameMessage::Start).await?;
                 self.on_server_state(started, false);
-                self.load_games().await?;
+                self.relist().await;
             }
             Ok(())
         });
@@ -465,20 +520,49 @@ impl Client {
         };
         self.run(async move {
             let view = self.submit(&game, message).await?;
-            self.on_server_state(view, false);
-            self.load_games().await
+            self.answered(view);
+            self.relist().await;
+            Ok(())
         });
     }
 
-    /// Takes a turn for a seat. What was composed for it ends once the server
-    /// has taken the turn, and stays if it refuses.
+    /// Shows the game as an accepted message left it, or closes it where the
+    /// message took the player out of it. The server closes the game's socket
+    /// then too, maybe before this answer comes, and that is no error.
+    fn answered(mut self, view: GameView) {
+        if is_member(&view, self.viewer().as_ref()) {
+            self.on_server_state(view, false);
+        } else if self
+            .selected
+            .peek()
+            .as_ref()
+            .is_none_or(|open| *open == view.game_id)
+        {
+            self.selected.set(None);
+            self.error_message.set(None);
+        }
+    }
+
+    /// Takes a turn for a seat. A word that was played ends as any word does,
+    /// when the board is drawn with its squares taken, so one started since is
+    /// left alone.
     pub fn take_turn(mut self, key: CompositionKey, message: GameMessage) {
+        let exchanged = matches!(message, GameMessage::Exchange { .. })
+            .then(|| self.compositions.peek().get(&key).cloned())
+            .flatten();
         self.run(async move {
             let view = self.submit(&key.game, message).await?;
-            self.compositions.with_mut(|all| all.remove(&key));
+            // The tiles drawn may be the letters given back, so the rack does
+            // not show that the choice is spent.
+            self.compositions.with_mut(|all| {
+                if exchanged.is_some() && all.get(&key) == exchanged.as_ref() {
+                    all.remove(&key);
+                }
+            });
             self.info_message.set(None);
             self.on_server_state(view, false);
-            self.load_games().await
+            self.relist().await;
+            Ok(())
         });
     }
 
@@ -489,9 +573,11 @@ impl Client {
         };
         spawn_forever(async move {
             self.error_message.set(None);
-            match self.submit(&game, GameMessage::ChatPosted { body }).await {
-                Ok(view) => self.on_server_state(view, false),
-                Err(error) => self.error_message.set(Some(error)),
+            let sent = self.submit(&game, GameMessage::ChatPosted { body });
+            match self.for_this_session(sent).await {
+                Some(Ok(view)) => self.on_server_state(view, false),
+                Some(Err(error)) => self.error_message.set(Some(error)),
+                None => {}
             }
         });
     }
@@ -510,8 +596,8 @@ impl Client {
         if let Ok(view) = &taken {
             self.open(view.clone());
         }
-        let listed = self.load_games().await;
-        taken.and(listed)
+        self.relist().await;
+        taken.map(|_| ())
     }
 
     pub fn decline(self, game: GameId, seat: SeatId) {
@@ -519,12 +605,13 @@ impl Client {
             let view = self
                 .submit(&game, GameMessage::InvitationDeclined { seat })
                 .await?;
-            self.on_server_state(view, false);
-            self.load_games().await
+            self.answered(view);
+            self.relist().await;
+            Ok(())
         });
     }
 
-    /// Takes a game that is over off the player's list, and closes it if it is
+    /// Takes a game the player is done with off their list, and closes it if it is
     /// open.
     pub fn hide(mut self, view: GameView) {
         let Some(viewer) = self.viewer() else { return };
@@ -535,27 +622,49 @@ impl Client {
             if self.selected.peek().as_ref() == Some(&view.game_id) {
                 self.selected.set(None);
             }
-            self.load_games().await
+            self.relist().await;
+            Ok(())
         });
     }
 
     /// Claims an invitation's link, which makes the seat the visitor's to
-    /// answer and answers nothing (INV-5). Says which seat of which game.
+    /// answer and answers nothing (INV-5). Says which seat of which game, which
+    /// the link's preview knows and the claimed game does not: another of its
+    /// seats may be waiting for the same player.
     async fn claim(self, invitation: &str) -> Result<(GameId, SeatId), String> {
-        let claimed: AcceptedDto = post(
+        let _: AcceptedDto = post(
             &self.url(&format!("/invitations/{invitation}/claim")),
             self.token().as_deref(),
             &(),
         )
         .await
         .map_err(|failure| failure.sentence())?;
-        let view = game_from_dto(&claimed.game).map_err(|error| unreadable(&error).sentence())?;
-        let viewer = self.viewer();
-        seats_of(&view)
-            .into_iter()
-            .find(|seat| seat.invites(viewer.as_ref()))
-            .map(|seat| (view.game_id, seat.id))
-            .ok_or_else(|| "This invitation is no longer available.".to_string())
+        match self.preview(invitation).await? {
+            InvitationPreviewDto::Yours { game_id, seat } => Ok((GameId(game_id), SeatId(seat))),
+            _ => Err("This invitation is no longer available.".to_string()),
+        }
+    }
+
+    /// What an invitation's link is for this visitor, signed in or not.
+    pub async fn preview(self, invitation: &str) -> Result<InvitationPreviewDto, String> {
+        get(
+            &self.url(&format!("/invitations/{invitation}/preview")),
+            self.token_now().as_deref(),
+        )
+        .await
+        .map_err(|failure: Failure| failure.sentence())
+    }
+
+    /// A game's state, for something other than the open game.
+    pub async fn read_game(self, game: &GameId) -> Result<GameView, String> {
+        let answer: Result<GameStateDto, Failure> = get(
+            &self.url(&format!("/games/{}", game.0)),
+            self.token_now().as_deref(),
+        )
+        .await;
+        answer
+            .and_then(|dto| game_from_dto(&dto).map_err(|error| unreadable(&error)))
+            .map_err(|failure| failure.sentence())
     }
 
     /// Answers the invitation behind a link, claiming the link first if it is
@@ -581,11 +690,13 @@ impl Client {
             match answer {
                 LinkAnswer::Accept => self.accepted(&game, seat).await?,
                 LinkAnswer::Decline => {
-                    self.submit(&game, GameMessage::InvitationDeclined { seat })
+                    let view = self
+                        .submit(&game, GameMessage::InvitationDeclined { seat })
                         .await?;
-                    self.load_games().await?;
+                    self.answered(view);
+                    self.relist().await;
                 }
-                LinkAnswer::Later => self.load_games().await?,
+                LinkAnswer::Later => self.relist().await,
             }
             on_done();
             Ok(())

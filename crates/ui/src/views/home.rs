@@ -70,7 +70,7 @@ pub fn Home(
 /// Which game this is, and how it stands or ended.
 #[component]
 fn StatusStrip(client: Client, screen: Option<Screen>) -> Element {
-    let is_loading = (client.is_loading)();
+    let is_loading = client.is_loading();
     let working = rsx! {
         if is_loading {
             span { class: "meta-chip", "Working..." }
@@ -117,7 +117,7 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
     let names = short_names(&rows);
     let own = screen.own_seats();
     let is_active = screen.status() == GameStatus::Active;
-    let is_busy = (client.is_loading)();
+    let is_busy = client.is_loading();
     let composition = &screen.composition;
     let moves = screen.drawn.moves(view);
 
@@ -402,7 +402,7 @@ fn RackPanel(client: Client, screen: Screen, on_show_unread: EventHandler<()>) -
 /// server's to say, so an arrangement marked illegal may be sent too.
 fn can_play(client: Client, screen: &Screen) -> bool {
     IS_ONLINE()
-        && !(client.is_loading)()
+        && !client.is_loading()
         && screen.is_on_turn()
         && !screen.composition.is_exchanging()
         && !screen.composition.staged.is_empty()

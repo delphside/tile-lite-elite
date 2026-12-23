@@ -78,7 +78,7 @@ struct Refusal {
     detail: String,
 }
 
-/// A link's invitation, as its preview answers.
+/// A link's invitation. What its preview answers is read from its game.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Link {
@@ -86,9 +86,6 @@ struct Link {
     inviter: String,
     game: String,
     seat: u32,
-    /// The account it is associated with, once it is.
-    #[serde(default)]
-    addressee: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,6 +117,8 @@ struct World {
     sockets: HashMap<String, broadcast::Sender<Push>>,
     /// New sockets are turned away.
     is_down: bool,
+    /// The lists cannot be read now.
+    lists_are_busy: bool,
     /// How many sockets have been opened, for a test that none is.
     opened: usize,
     log: Vec<Value>,
@@ -139,6 +138,7 @@ impl World {
             released: HashMap::new(),
             sockets: HashMap::new(),
             is_down: false,
+            lists_are_busy: false,
             opened: 0,
             log: Vec::new(),
             unexpected: Vec::new(),
@@ -294,6 +294,9 @@ async fn games(Shared(stub): Shared<Stub>, headers: HeaderMap) -> Response {
     let Some(caller) = caller(&headers) else {
         return sign_in();
     };
+    if stub.with(&caller.world, |world| world.lists_are_busy) {
+        return refuse(503, api::Reason::ServiceBusy, "Busy.");
+    }
     let listed: Vec<Game> = stub.with(&caller.world, |world| {
         let unlisted = &world.unlisted;
         world
@@ -382,6 +385,9 @@ async fn game(Shared(stub): Shared<Stub>, Path(id): Path<String>, headers: Heade
     let Some(game) = held else {
         return refuse(404, api::Reason::GameNotFound, "There is no such game.");
     };
+    if relationship(&game, &caller.player).is_none() {
+        return refuse(403, api::Reason::NotInGame, "You are not in that game.");
+    }
     match state_of(&stub, &caller, &game) {
         Ok(state) => Json(state).into_response(),
         Err(why) => unexpected(&stub, &caller.world, why),
@@ -540,20 +546,31 @@ async fn preview(
     let preview = stub.with(&world, |held| {
         let link = held.links.iter().find(|link| link.id == id)?;
         let inviter = display_name(&link.inviter, &held.names);
+        let game = held.game(&link.game)?;
+        let seat = game.seats.iter().find(|seat| seat.id == link.seat)?;
         let game_id = format!("{world}.{}", link.game);
-        Some(match &link.addressee {
-            None => InvitationPreviewDto::Open {
-                inviter,
-                game_id,
-                variant: "official".to_string(),
-                seats_filled: 1,
-                seats_total: 2,
-            },
-            Some(addressee) if caller.as_ref() == Some(addressee) => InvitationPreviewDto::Yours {
-                game_id,
-                seat: link.seat,
-            },
-            Some(_) => InvitationPreviewDto::Spent { inviter },
+        Some(match (game.status, seat.state, &seat.player) {
+            (Status::Aborted, ..) => InvitationPreviewDto::Aborted { inviter },
+            (Status::Active | Status::Finished, ..) => InvitationPreviewDto::Started { inviter },
+            (_, State::ByEmail, None) => {
+                let (seats_filled, seats_total) = game.seats_filled_and_total();
+                InvitationPreviewDto::Open {
+                    inviter,
+                    game_id,
+                    variant: game.variant.clone(),
+                    seats_filled,
+                    seats_total,
+                }
+            }
+            (_, State::ByEmail | State::Claimed, player)
+                if player.is_some() && *player == caller =>
+            {
+                InvitationPreviewDto::Yours {
+                    game_id,
+                    seat: link.seat,
+                }
+            }
+            _ => InvitationPreviewDto::Spent { inviter },
         })
     });
     match preview {
@@ -605,6 +622,11 @@ async fn watch(stub: Stub, caller: Caller, game: String, mut socket: WebSocket) 
                 return;
             }
             Push::Removed(game_id) => ServerMessageDto::GameRemoved { game_id },
+            // As the server does: a game is nobody's to watch but its members'.
+            Push::State(game) if relationship(&game, &caller.player).is_none() => {
+                next = Push::Close(4403);
+                continue;
+            }
             Push::State(game) => match state_of(&stub, &caller, &game) {
                 Ok(game) => ServerMessageDto::State {
                     game,
@@ -669,6 +691,10 @@ enum Step {
     Down {
         is_down: bool,
     },
+    /// Whether the player's games are answered with a 503.
+    BusyLists {
+        is_busy: bool,
+    },
     /// Deletes a game, as an administrator does.
     Remove {
         game: String,
@@ -711,6 +737,7 @@ async fn step(
         Step::Release { on } => world.releases(&on).notify_one(),
         Step::Close { game, code } => world.push(&game, Push::Close(code)),
         Step::Down { is_down } => world.is_down = is_down,
+        Step::BusyLists { is_busy } => world.lists_are_busy = is_busy,
         Step::Remove { game } => {
             world.games.retain(|held| held.id != game);
             world.push(&game, Push::Removed(format!("{prefix}.{game}")));

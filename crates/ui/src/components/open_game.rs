@@ -7,7 +7,9 @@ use crate::app::IS_ONLINE;
 use crate::client::Client;
 use crate::components::games_panel::DEFAULT_ENGINE_ID;
 use crate::components::name_input::NameAutocompleteInput;
-use crate::seats::{GameRow, Standing, hide_messages, is_ready_to_start, seats_of, short_names};
+use crate::seats::{
+    GameRow, Standing, hide_messages, is_member, is_ready_to_start, seats_of, short_names,
+};
 use crate::state::Screen;
 use crate::time_format::format_relative_time;
 
@@ -24,7 +26,7 @@ pub fn OpenGame(
 ) -> Element {
     let mut confirming_abort = use_signal(|| false);
     let viewer = client.viewer();
-    let is_loading = (client.is_loading)();
+    let is_loading = client.is_loading();
     let status = screen.as_ref().map_or(game.status, Screen::status);
     let view = screen.as_ref().map(|screen| screen.view.clone());
     // Only the game's own state says who made it, so nothing is offered to its
@@ -32,17 +34,28 @@ pub fn OpenGame(
     let is_creator = viewer.is_some() && view.as_ref().map(|view| &view.creator) == viewer.as_ref();
     let seats = view.as_ref().map_or_else(|| game.seats.clone(), seats_of);
     let ready = is_ready_to_start(&seats);
-    let chat = view.clone().filter(|view| may_chat(view, viewer.as_ref()));
+    let chat = view.clone().filter(|view| is_member(view, viewer.as_ref()));
+    // A game played out here is not over until its last move has been drawn.
+    let is_drawn = view.as_ref().map(|view| view.status) == Some(status);
     let to_hide = view.clone().filter(|view| {
-        matches!(status, GameStatus::Finished | GameStatus::Aborted)
+        is_drawn
             && viewer
                 .as_ref()
                 .is_some_and(|viewer| !hide_messages(view, viewer).is_empty())
+    });
+    // Everybody in the game knows who may read its chat, a creator with no seat
+    // included (GAME-12).
+    let creator = view.as_ref().and_then(|view| {
+        let creator = view.player(&view.creator)?;
+        Some(creator.display_name.clone())
     });
 
     rsx! {
         div { class: "games-panel-detail",
             SeatTable { client, game: game.clone(), screen: screen.clone() }
+            if let Some(creator) = creator {
+                p { class: "games-panel-hint game-creator", "Created by {creator}" }
+            }
             if status == GameStatus::Waiting && is_creator {
                 AddSeat { client }
             }
@@ -111,16 +124,6 @@ pub fn OpenGame(
             }
         }
     }
-}
-
-/// Whether the player is a member of the game, which is who may chat in it
-/// (GAME-12, GAME-15). An invitation gives membership only while it can still
-/// be answered.
-fn may_chat(view: &GameView, viewer: Option<&PlayerId>) -> bool {
-    viewer == Some(&view.creator)
-        || seats_of(view).iter().any(|seat| {
-            seat.is_held_by(viewer) || (view.status == GameStatus::Waiting && seat.invites(viewer))
-        })
 }
 
 /// The game's messages, and the field for another.
@@ -281,7 +284,7 @@ fn standing_label(standing: &Standing) -> Option<&'static str> {
 fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
     let mut confirming = use_signal(|| None::<SeatAction>);
     let viewer = client.viewer();
-    let is_busy = (client.is_loading)();
+    let is_busy = client.is_loading();
     let view = screen.as_ref().map(|screen| &screen.view);
     let is_creator = viewer.is_some() && view.map(|view| &view.creator) == viewer.as_ref();
     let status = screen.as_ref().map_or(game.status, Screen::status);
@@ -540,7 +543,7 @@ impl AddedSeat {
 fn AddSeat(client: Client) -> Element {
     let mut kind = use_signal(|| AddedSeat::Named);
     let mut name = use_signal(String::new);
-    let is_busy = (client.is_loading)();
+    let is_busy = client.is_loading();
     let can_submit = !is_busy && kind().new_seat(&name()).is_some();
     // A real `<form>` rather than per-input `onkeydown`, so Enter works from the
     // name field, the email field, and the picker — and for the reason

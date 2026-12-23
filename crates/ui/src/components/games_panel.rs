@@ -292,7 +292,7 @@ pub fn GamesPanel(
         .read()
         .as_ref()
         .map(|session| session.display_name.clone());
-    let is_loading = (client.is_loading)();
+    let is_loading = client.is_loading();
     let server_url = (client.server_url)();
     let token = client.token();
     let mut drafting = use_held(|| false);
@@ -681,7 +681,7 @@ fn GameEntry(
 ) -> Element {
     let is_selected = client.selected().as_ref() == Some(&game.id);
     let viewer = client.viewer();
-    let is_loading = (client.is_loading)();
+    let is_loading = client.is_loading();
     // The open game answers from its live state. Its entry in the list is up to
     // a poll behind, and would visibly disagree with the board beside it.
     let screen = client.screen().filter(|_| is_selected);
@@ -785,7 +785,7 @@ fn GameEntry(
 /// A seat anybody may take, in a game the player is not in (GAME-10).
 #[component]
 fn OpenSeat(client: Client, open: OpenSeatRow) -> Element {
-    let is_loading = (client.is_loading)();
+    let is_loading = client.is_loading();
     rsx! {
         div { class: "open-seat",
             div { class: "game-row-top",

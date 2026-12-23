@@ -13,6 +13,20 @@ use rules_shared::{BoardCell, BoardState, FilledCell, Letter, Position, Rack, Va
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+impl Game {
+    /// How many seats somebody holds, and how many there are, less the spent
+    /// ones.
+    pub fn seats_filled_and_total(&self) -> (u8, u8) {
+        let count = |states: &[State]| {
+            let of = |seat: &&Seat| states.contains(&seat.state);
+            u8::try_from(self.seats.iter().filter(of).count()).unwrap_or(u8::MAX)
+        };
+        let filled = count(&[State::Claimed, State::Playing, State::Departed]);
+        let waiting = count(&[State::ByName, State::ByEmail, State::Open]);
+        (filled, filled + waiting)
+    }
+}
+
 fn official() -> String {
     "official".to_string()
 }

@@ -1305,8 +1305,10 @@ pub(crate) enum Failure {
     SessionEnded,
     /// A 401 on a request with no token: this needs signing in.
     NotSignedIn,
-    /// Anything else, with the sentence to show. A 403 is here: the caller is
-    /// signed in and refused, and a refusal never ends the session.
+    /// A 403 or a 404: what was asked about is not there for this caller, who is
+    /// signed in, and a refusal never ends the session.
+    NotTheirs { sentence: String },
+    /// Anything else, with the sentence to show.
     Refused { sentence: String },
 }
 
@@ -1330,7 +1332,7 @@ impl Failure {
             ),
             Self::SessionEnded => SESSION_INVALID_MESSAGE.to_string(),
             Self::NotSignedIn => NOT_SIGNED_IN_MESSAGE.to_string(),
-            Self::Refused { sentence } => sentence.clone(),
+            Self::NotTheirs { sentence } | Self::Refused { sentence } => sentence.clone(),
         }
     }
 
@@ -1364,7 +1366,12 @@ impl Failure {
             || format!("The server refused that (HTTP {status})."),
             |body| error_sentence(status, &body),
         );
-        Self::said(refusal_message(status, retry_after, sentence))
+        let sentence = refusal_message(status, retry_after, sentence);
+        if matches!(status, 403 | 404) {
+            Self::NotTheirs { sentence }
+        } else {
+            Self::said(sentence)
+        }
     }
 }
 
@@ -1450,7 +1457,9 @@ mod error_body_tests {
                 true,
                 None,
                 refused.as_str(),
-                said("Only the creator can."),
+                Failure::NotTheirs {
+                    sentence: "Only the creator can.".to_string(),
+                },
             ),
             (
                 "a dead session",

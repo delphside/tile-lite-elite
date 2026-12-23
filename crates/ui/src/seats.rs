@@ -18,6 +18,8 @@ use game_wire::{
 
 const OPEN_SEAT_NAME: &str = "Open seat";
 const EMAIL_SEAT_NAME: &str = "Invited by email";
+/// A seat declined or withdrawn, whose player nobody may be told.
+const SPENT_SEAT_NAME: &str = "Closed seat";
 
 /// How a bot's account is named, which no person's may be (docs/4.2.5
 /// *Display names*).
@@ -110,6 +112,7 @@ fn row(
         .unwrap_or_else(|| {
             match standing {
                 Standing::Invited(_) => EMAIL_SEAT_NAME,
+                Standing::Spent => SPENT_SEAT_NAME,
                 _ => OPEN_SEAT_NAME,
             }
             .to_string()
@@ -247,8 +250,8 @@ pub fn short_names(seats: &[SeatRow]) -> Vec<String> {
     distinct_names(&unmarked)
 }
 
-/// Whether every seat is settled, so that Start would be accepted. A spent seat
-/// is dropped by the start and holds nothing back.
+/// Whether no seat is still waiting for a player. A spent seat is dropped by
+/// the start and holds nothing back; if too few are left, the server says so.
 pub fn is_ready_to_start(seats: &[SeatRow]) -> bool {
     seats
         .iter()
@@ -285,16 +288,43 @@ pub fn only_invitation(seats: &[SeatRow], viewer: Option<&PlayerId>) -> Option<S
     }
 }
 
-/// The messages that take a game that is over off a player's list. A creator
-/// hides the game itself, which takes their own seats with it. Anybody else
-/// hides each seat they have in it.
+/// Whether the player is a member of the game (GAME-15), who may watch it and
+/// chat in it. An invitation gives membership only while it can still be
+/// answered.
+pub fn is_member(view: &GameView, viewer: Option<&PlayerId>) -> bool {
+    viewer == Some(&view.creator)
+        || seats_of(view).iter().any(|seat| {
+            seat.is_held_by(viewer) || (view.status == GameStatus::Waiting && seat.invites(viewer))
+        })
+}
+
+/// The messages that take a game off a player's list, or none while they are
+/// not done with it: a member may once it is over, and an inactive participant,
+/// whose every seat has left it, sooner (DEL-5). A creator hides the game
+/// itself, which takes their own seats with it. Anybody else hides each seat
+/// they have in it.
 pub fn hide_messages(view: &GameView, viewer: &PlayerId) -> Vec<GameMessage> {
+    let is_over = view.status.is_over();
     if view.creator == *viewer {
-        return vec![GameMessage::Hide { seat: None }];
+        return if is_over {
+            vec![GameMessage::Hide { seat: None }]
+        } else {
+            Vec::new()
+        };
     }
-    seats_of(view)
+    let theirs: Vec<SeatRow> = seats_of(view)
         .into_iter()
         .filter(|seat| seat.is_held_by(Some(viewer)) || seat.invites(Some(viewer)))
+        .collect();
+    if !is_over
+        && theirs
+            .iter()
+            .any(|seat| seat.standing != Standing::Departed)
+    {
+        return Vec::new();
+    }
+    theirs
+        .into_iter()
         .map(|seat| GameMessage::Hide {
             seat: Some(seat.id),
         })
@@ -478,7 +508,8 @@ mod tests {
                 ("Invited by email", false, false),
                 ("Open seat", false, false),
                 ("Bob", false, false),
-                ("Open seat", false, false),
+                // Nor is anybody told whose a closed seat was.
+                ("Closed seat", false, false),
             ]
         );
         assert_eq!(rows[5].standing, Standing::Open);
@@ -568,6 +599,58 @@ mod tests {
             [hide(Some(SeatId(2))), hide(Some(SeatId(3)))]
         );
         assert_eq!(hide_messages(&game, &player("carol")), []);
+    }
+
+    /// DEL-5: a game in play may be hidden by an inactive participant alone.
+    #[test]
+    fn a_game_in_play_is_hidden_only_by_somebody_who_has_left_it() {
+        let left = |number| {
+            let departed = SeatState::Departed {
+                score: 0,
+                how: Departure::Resigned,
+            };
+            seat(number, Some("carol"), departed)
+        };
+        let carol = player("carol");
+        let mut game = view("g", 1);
+        game.seats.push(left(2));
+        let hide = GameMessage::Hide {
+            seat: Some(SeatId(12)),
+        };
+        assert_eq!(hide_messages(&game, &carol), [hide]);
+        for playing_on in [ALICE, "bot"] {
+            assert_eq!(hide_messages(&game, &player(playing_on)), []);
+        }
+        game.seats.push(playing(3, "carol", SeatRack::Hidden(7)));
+        assert_eq!(hide_messages(&game, &carol), [], "one seat still plays");
+        game.seats.pop();
+        game.creator = carol.clone();
+        assert_eq!(
+            hide_messages(&game, &carol),
+            [],
+            "a creator stays to the end"
+        );
+    }
+
+    /// GAME-15's *member*, for each way there is of being one.
+    #[test]
+    fn a_member_holds_a_seat_made_the_game_or_may_still_answer() {
+        let mut game = waiting();
+        game.creator = player("dan");
+        let is = |game: &GameView, who: &str| is_member(game, Some(&player(who)));
+        for (who, expected) in [
+            ("dan", true),
+            (ALICE, true),
+            ("bob", true),
+            ("carol", false),
+        ] {
+            assert_eq!(is(&game, who), expected, "{who}");
+        }
+        assert!(!is_member(&game, None));
+        // An abort cancels his invitation, and he declined the other seat.
+        game.status = GameStatus::Aborted;
+        assert!(!is(&game, "bob"));
+        assert!(is(&game, ALICE));
     }
 
     #[test]

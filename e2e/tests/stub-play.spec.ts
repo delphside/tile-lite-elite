@@ -1,5 +1,5 @@
 import { expect } from '@playwright/test';
-import { drawn, Game, JUST_PLAYED, Move, PLAYED, rack, record, square, stage, STAGED, test } from './stub';
+import { drawn, Game, holds, JUST_PLAYED, Move, PLAYED, rack, record, square, stage, STAGED, test } from './stub';
 
 /// The board, the rack and playback against a scripted server (#71 WP B): what
 /// the client draws when states arrive late, together, twice or not at all,
@@ -26,6 +26,9 @@ function game(over: Partial<Game> = {}): Game {
     ...over,
   };
 }
+
+/// Every move is held for 600 ms, less what drawing it may eat.
+const HOLD_AT_LEAST = 500;
 
 const play = (page: any) => page.getByRole('button', { name: 'Play', exact: true });
 const banner = (page: any) => page.locator('.preview-banner');
@@ -274,6 +277,7 @@ test('moves arriving together are shown one at a time before staging is allowed'
     { played: 8, marked: 1, rack: 7, canStage: false, scores: '10 16' },
     { played: 11, marked: 3, rack: 7, canStage: true, scores: '10 21' },
   ]);
+  for (const hold of (await holds(page)).slice(1)) expect(hold).toBeGreaterThan(HOLD_AT_LEAST);
   await stage(page, 9, 8, 'O');
   await expect(page.locator(STAGED)).toHaveCount(1);
 });
@@ -363,4 +367,149 @@ test('a player with two seats sees both racks and which seat is on turn', async 
   await expect(page.locator('.rack-owner')).toHaveText('Alice 3');
   expect((await rack(page)).split('').sort().join('')).toBe('DGO');
   await expect(page.locator('.other-rack-name')).toHaveText('Alice 1');
+});
+
+test("the player's own move is held as long as any, whatever was being shown", async ({
+  page,
+  stub,
+}) => {
+  const start = game({ current_seat: 1 });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator('.board-cell-clickable').first()).toBeVisible();
+  await record(page);
+  await stub.put({ ...start, version: 2, moves: [FAR_DOG] });
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  // Part way through that move's hold, her own arrives with the reply to it.
+  await page.waitForTimeout(400);
+  await stub.put({
+    ...start,
+    version: 4,
+    moves: [FAR_DOG, CAT, { ...CATS, seat: 1 }],
+  });
+  await expect(page.locator(PLAYED)).toHaveCount(7);
+  expect((await drawn(page)).map((picture) => picture.played)).toEqual([0, 3, 6, 7]);
+  const [, , own] = await holds(page);
+  expect(own).toBeGreaterThan(HOLD_AT_LEAST);
+});
+
+test('a word started before the last one is answered is kept', async ({ page, stub }) => {
+  const start = game({ moves: [CAT] });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await stage(page, 9, 7, 'S');
+  await stub.answer({ on: 'place', hold: true });
+  await play(page).click();
+  await expect.poll(() => stub.said()).toEqual(['place']);
+  // The socket is quicker than the answer.
+  const played: Game = {
+    ...start,
+    version: 2,
+    current_seat: 1,
+    seats: [{ ...start.seats[0], rack: 'DOATEG' }, start.seats[1]],
+    moves: [CAT, { ...CATS, seat: 0 }],
+  };
+  await stub.put(played);
+  await expect(page.locator(PLAYED)).toHaveCount(4);
+  await expect(page.locator(STAGED)).toHaveCount(0);
+  await stage(page, 9, 8, 'O');
+  await expect(page.locator(STAGED)).toHaveCount(1);
+  await stub.release('place');
+  await expect(page.locator('.status-strip')).not.toContainText('Working');
+  await expect(page.locator(STAGED)).toHaveCount(1);
+});
+
+test('a pass keeps the word on the board and an exchange ends the choice', async ({
+  page,
+  stub,
+}) => {
+  const start = game({ moves: [CAT] });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await stage(page, 9, 7, 'S');
+  const pass: Move = { seat: 0, kind: 'pass' };
+  const passed: Game = { ...start, version: 2, current_seat: 1, moves: [CAT, pass] };
+  await stub.answer({ on: 'pass', then: passed });
+  const button = (name: string | RegExp) => page.getByRole('button', { name, exact: true });
+  await button('Pass').click();
+  await expect(page.locator('.rack-score-active')).toContainText('B');
+  await expect(page.locator('.status-strip')).not.toContainText('Working');
+  await expect(square(page, 9, 7)).toHaveClass(/board-cell-staged/);
+
+  const back: Game = {
+    ...passed,
+    version: 3,
+    current_seat: 0,
+    moves: [...passed.moves!, { ...pass, seat: 1 }],
+  };
+  await stub.put(back);
+  await button('Exchange').click();
+  await page.locator('.rack-tile').first().click();
+  // The tiles drawn are the letters given back, so the rack is as it was.
+  await stub.answer({
+    on: 'exchange',
+    then: {
+      ...back,
+      version: 4,
+      current_seat: 1,
+      moves: [...back.moves!, { seat: 0, kind: 'exchange' }],
+    },
+  });
+  await button('Confirm Exchange (1)').click();
+  await expect(button('Pass')).toBeVisible();
+  await expect(button('Cancel')).toHaveCount(0);
+});
+
+test('a word that ended does not come back with the same letters', async ({ page, stub }) => {
+  const start = game({ moves: [CAT], current_seat: 1 });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await stage(page, 9, 7, 'S');
+  await expect(page.locator(STAGED)).toHaveCount(1);
+  const without = { ...start.seats[0], rack: 'DOATEG' };
+  await stub.put({ ...start, version: 2, seats: [without, start.seats[1]] });
+  await expect(page.locator(STAGED)).toHaveCount(0);
+  await expect(page.locator('.rack-tile')).toHaveCount(6);
+  await stub.put({ ...start, version: 3 });
+  await expect(page.locator('.rack-tile')).toHaveCount(7);
+  await expect(page.locator(STAGED)).toHaveCount(0);
+});
+
+test('a play stands when the list cannot be read after it', async ({ page, stub }) => {
+  const start = game({ moves: [CAT] });
+  await stub.put(start);
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await stage(page, 9, 7, 'S');
+  await stub.busyLists(true);
+  await stub.answer({
+    on: 'place',
+    then: { ...start, version: 2, current_seat: 1, moves: [CAT, { ...CATS, seat: 0 }] },
+  });
+  const listed = page.waitForResponse((answer) => answer.url().endsWith('/games'));
+  await play(page).click();
+  expect((await listed).status()).toBe(503);
+  await expect(page.locator('.status-strip')).not.toContainText('Working');
+  await expect(page.locator(PLAYED)).toHaveCount(4);
+  await expect(page.locator('body')).not.toContainText('The server is busy');
+});
+
+test('a game the server is too busy to send again stays open', async ({ page, stub }) => {
+  await stub.put(game({ moves: [CAT] }));
+  await stub.signIn(page, 'alice');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
+  await page.route(/\/games\/[^/]+$/, (route) =>
+    route.fulfill({
+      status: 429,
+      headers: { 'access-control-allow-origin': '*' },
+      contentType: 'application/json',
+      body: JSON.stringify({ status: 429, detail: 'Too many requests.', reason: 'RATE_LIMITED' }),
+    }),
+  );
+  await page.locator('.game-row').click();
+  await expect(page.locator('body')).toContainText('Too many requests.');
+  await expect(page.locator(PLAYED)).toHaveCount(3);
 });

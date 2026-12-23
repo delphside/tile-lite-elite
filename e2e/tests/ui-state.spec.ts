@@ -40,9 +40,8 @@ async function startBotGame(page: Page) {
   await expect(page.locator(RACK_TILE).first()).toBeVisible({ timeout: 60_000 });
 }
 
-/// The panes as they look with nothing selected: `game()` is `None`, so the
-/// view falls back to `empty_live_game()` — an empty board, and a rack with
-/// no tiles in it.
+/// The panes as they look with nothing selected: an empty board, and a rack
+/// with no tiles in it.
 async function expectNothingSelected(page: Page) {
   await expect(page.locator(SELECTED_ROW)).toHaveCount(0);
   await expect(page.locator(PLAYED_TILE)).toHaveCount(0);
@@ -77,10 +76,8 @@ test('Remove clears the board and rack and leaves nothing selected', async ({ pa
   await expect(remove).toBeVisible();
   await remove.click();
 
-  // The reported defect: `on_remove_game` sets `game.set(None)` and stops
-  // there. It is the one path that changes the selection without going
-  // through `reset_composer_state`, so anything the composer was holding
-  // survives onto a board that no longer has a game behind it.
+  // The board may not go on showing a game there is no longer anything
+  // behind (#152).
   await expectNothingSelected(page);
 });
 
@@ -122,7 +119,7 @@ test('staged tiles do not survive switching to another game', async ({ page }) =
 });
 
 /// Stage a tile in the currently open game. Assumes it is this player's turn
-/// to act — `board-cell-clickable` is the client's own `can_stage_moves`, so
+/// to act: a square is `board-cell-clickable` while a tile may be staged, so
 /// waiting on it waits out the bot's opening move without guessing a delay.
 async function stageOneTile(page: Page) {
   const cell = page.locator('.board-cell-clickable').first();
@@ -176,9 +173,8 @@ test('exchange mode does not survive switching to another game', async ({ page }
 
   await startBotGame(page);
 
-  // `exchange_mode` and `exchange_selected` are the two signals the inline
-  // clear in `on_clear_staged` omits, which is why they get their own test
-  // rather than riding along with the staged-tile one above.
+  // Choosing tiles to exchange is a move being composed, as staged tiles are,
+  // and belongs to the game it was begun in.
   await expect(page.getByRole('button', { name: /^Confirm Exchange/ })).toHaveCount(0);
   await expect(page.locator('.rack-tile-selected')).toHaveCount(0);
 });
@@ -192,10 +188,7 @@ test('logging out clears the board and rack', async ({ page }) => {
   await page.getByRole('button', { name: 'Log out' }).click();
   await expect(page.locator('.auth-panel')).toBeVisible();
 
-  // `clear_session_state` already does the whole job — deselect *and* reset
-  // the composer — because the bug that prompted it was visible: the login
-  // modal appeared over the previous player's board. It is the shape the
-  // other paths should share, so it is pinned here as the reference case.
+  // The sign-in form may not appear over the previous player's board.
   await expect(page.locator(PLAYED_TILE)).toHaveCount(0);
   await expect(page.locator(STAGED_TILE)).toHaveCount(0);
   await expect(page.locator(RACK_TILE)).toHaveCount(0);

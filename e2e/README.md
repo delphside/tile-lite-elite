@@ -1,7 +1,8 @@
 # End-to-end UI tests (Playwright)
 
-Browser tests that drive the real (Wasm) web client against a running backend,
-so they catch client and server contract breaks, which the Rust tests miss. The
+Browser tests that drive the real (Wasm) web client. Most run against a running
+backend, so they catch client and server contract breaks, which the Rust tests
+miss; the `stub-*` specs run against [a scripted one](#the-stub-server). The
 suite is a Node project outside the cargo workspace.
 
 ## Layout
@@ -71,9 +72,14 @@ fails; the `build` hook and both deploy scripts set the id.
 
 Every run:
 
-- **Projects**: every spec runs in two, `chromium` (Desktop Chrome) and
-  `mobile` (Pixel 5), because layout regressions show only at phone width.
-  The `stub-*` specs' two are `stub` and `stub-mobile`.
+- **Projects**: every spec runs in two, because layout regressions show only at
+  phone width:
+
+  | Specs | Desktop Chrome | Pixel 5 |
+  | --- | --- | --- |
+  | `stub-*` | `stub` | `stub-mobile` |
+  | the others | `chromium` | `mobile` |
+
   - A test that builds its own browser contexts runs in `chromium` only.
   - The rack-width tests, which set their own viewport, run in `mobile` only.
 - **Workers and retries**: one worker and two retries in CI; Playwright's
@@ -97,24 +103,29 @@ To run `bundle.spec.ts`:
 
 The `stub-*` specs run the same web client against
 [`crates/stub-server`](../crates/stub-server/src/main.rs), which answers and
-sends only what the test scripts. Playwright starts it on port 3100 and stops
-it at the end of the run; the first run compiles it.
+sends only what the test scripts.
+
+They need the web client running (`:8080`), the Rust toolchain and a free port
+3100, and no real server. Playwright compiles and starts the stub at the
+beginning of every run against an `http` address, whichever specs it runs, and
+stops it at the end.
+
+```bash
+npx playwright test --project=stub                         # desktop
+npx playwright test --project=stub-mobile -g "a reconnect" # one test, phone
+```
 
 - **The client is the one that ships.** It keeps the server address it was
   built with, and `--host-resolver-rules` tells Chromium that the address is
   the stub's. Where one host serves both the client and the API, the stub
   fetches the client's files from it.
-- **Each test has its own *world*.** Its name begins every account, game and
-  link ID, so tests run side by side against one stub.
-- **A test fails on what it did not foresee**: a request nobody scripted, or
-  an answer scripted and never asked for.
+- **Each test has its own *world***: the accounts, games and links it scripts.
+  The world's name begins every sign-in name, game ID and link ID, so tests run
+  side by side against one stub.
+- **A test fails on what it did not foresee**: a signed-in request nobody
+  scripted, or an answer scripted and never asked for.
 - **Against an `https` address**, such as rehearsal's, the two projects do not
   run: the stub has no certificate for the name.
-
-```bash
-npx playwright test --project=stub                     # desktop
-npx playwright test --project=stub-mobile -g reconnect # one scenario, phone
-```
 
 ## Test data and cleanup
 

@@ -19,8 +19,7 @@ enum NameSearch {
 /// A "Named" seat's display-name input, with a live filtered dropdown of
 /// matching registered players (`GET /players/search`) — verifying the
 /// name actually exists is otherwise only enforced late, when the
-/// invitation is actually sent (a 404 from `invite_player_to_game`/
-/// `create_game`), which is a worse time to discover a typo than while
+/// game is created or the seat added, which is a worse time to discover a typo than while
 /// still typing.
 /// Controlled-input style (`value` + `on_change`), not a raw `Signal<String>`
 /// — the original pre-creation draft builder keeps its Named seat's name
@@ -95,11 +94,7 @@ pub fn NameAutocompleteInput(
                             r#type: "button",
                             // `onmousedown` (not `onclick`) so the
                             // selection registers before the input's own
-                            // `onblur` would otherwise hide this dropdown
-                            // first — there is no `onblur` here today, but
-                            // this is the standard-enough pattern that
-                            // adding one later won't silently break
-                            // picking a suggestion.
+                            // `onblur` puts this dropdown away.
                             onmousedown: move |event| {
                                 event.prevent_default();
                                 on_change.call(suggestion.clone());

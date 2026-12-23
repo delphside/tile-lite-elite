@@ -91,6 +91,7 @@ export class Stub {
   release = (on: string) => this.tell({ do: 'release', on });
   close = (game: string, code: number) => this.tell({ do: 'close', game, code });
   down = (is_down: boolean) => this.tell({ do: 'down', is_down });
+  busyLists = (is_busy: boolean) => this.tell({ do: 'busy_lists', is_busy });
   remove = (game: string) => this.tell({ do: 'remove', game });
   openSeats = (seats: Record<string, unknown>[]) => this.tell({ do: 'open_seats', seats });
   link = (link: Record<string, unknown>) => this.tell({ do: 'link', link });
@@ -162,12 +163,13 @@ export async function rack(page: Page): Promise<string> {
 
 /// Records every different picture of the board from now on: what is played,
 /// what is marked as just played, how many tiles the rack shows, whether a
-/// tile may be staged, and the scores. A playback is over in a second or two, so asking from here would
-/// miss some of it.
+/// tile may be staged, and the scores. A playback is over in a second or two,
+/// so asking from here would miss some of it.
 export async function record(page: Page) {
   await page.evaluate(() => {
     const seen: unknown[] = [];
-    (window as any).__drawn = seen;
+    const at: number[] = [];
+    Object.assign(window, { __drawn: seen, __drawnAt: at });
     const look = () => {
       const count = (selector: string) => document.querySelectorAll(selector).length;
       const now = {
@@ -179,7 +181,9 @@ export async function record(page: Page) {
           .map((score) => score.textContent)
           .join(' '),
       };
-      if (JSON.stringify(now) !== JSON.stringify(seen.at(-1))) seen.push(now);
+      if (JSON.stringify(now) === JSON.stringify(seen.at(-1))) return;
+      seen.push(now);
+      at.push(performance.now());
     };
     look();
     new MutationObserver(look).observe(document.body, {
@@ -202,4 +206,11 @@ export async function drawn(page: Page) {
         scores: string;
       }[],
   );
+}
+
+/// How long each recorded picture but the last was on the screen, in
+/// milliseconds.
+export async function holds(page: Page): Promise<number[]> {
+  const at = await page.evaluate(() => (window as any).__drawnAt as number[]);
+  return at.slice(1).map((time, i) => time - at[i]);
 }
