@@ -5440,7 +5440,7 @@ async fn admin_can_reset_a_password() {
     let state = create_test_state(&database_url).await;
     let app = build_router(state);
 
-    let alice: PlayerSessionDto = read_json(
+    read_json::<PlayerSessionDto>(
         send_json(
             app.clone(),
             Method::POST,
@@ -5455,8 +5455,6 @@ async fn admin_can_reset_a_password() {
         .await,
     )
     .await;
-
-    let bob = register_player(app.clone(), "Bob").await;
 
     let reset_response = send_admin(
         app.clone(),
@@ -5502,20 +5500,6 @@ async fn admin_can_reset_a_password() {
     .await;
     assert_eq!(reset_response.status(), StatusCode::NO_CONTENT);
 
-    // The reset ends every session Alice had (ACC-6), as the emailed reset and
-    // a password change do, and leaves another player's alone.
-    let alice_old_session = send_empty_auth(
-        app.clone(),
-        Method::GET,
-        "/games",
-        Some(&alice.session_token),
-    )
-    .await;
-    assert_eq!(alice_old_session.status(), StatusCode::UNAUTHORIZED);
-    let bob_session =
-        send_empty_auth(app.clone(), Method::GET, "/games", Some(&bob.session_token)).await;
-    assert_eq!(bob_session.status(), StatusCode::OK);
-
     let old_password_login = send_json(
         app.clone(),
         Method::POST,
@@ -5541,6 +5525,117 @@ async fn admin_can_reset_a_password() {
     )
     .await;
     assert_eq!(new_password_login.status(), StatusCode::OK);
+}
+
+/// An admin reset ends every session of the player, and nobody else's (ACC-6),
+/// as the emailed reset and a password change do. Alice holds two sessions,
+/// one of them remembered, as from two devices; Bob shares her game.
+#[tokio::test]
+async fn admin_reset_password_ends_every_session_of_the_player_and_no_other() {
+    let database_url = test_database_url();
+    let state = create_test_state(&database_url).await;
+    let app = build_router(state);
+
+    let TwoHumanGame { game, alice, bob } = create_two_human_game(app.clone()).await;
+    let alice_remembered: PlayerSessionDto = read_json(
+        send_json(
+            app.clone(),
+            Method::POST,
+            "/auth/login",
+            &LoginPlayerRequest {
+                display_name: "Alice".to_string(),
+                password: "correct horse battery staple".to_string(),
+                stay_logged_in: true,
+            },
+        )
+        .await,
+    )
+    .await;
+    let game_uri = format!("/games/{}", game.id);
+
+    // The status of a games list and a game-state request, for one token.
+    let statuses = |token: String| {
+        let app = app.clone();
+        let game_uri = game_uri.clone();
+        async move {
+            let list = send_empty_auth(app.clone(), Method::GET, "/games", Some(&token))
+                .await
+                .status();
+            let state = send_empty_auth(app, Method::GET, &game_uri, Some(&token))
+                .await
+                .status();
+            (list, state)
+        }
+    };
+    let accepted = (StatusCode::OK, StatusCode::OK);
+    let refused = (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED);
+
+    // A reset of an id that does not exist ends nothing.
+    let unknown = send_admin(
+        app.clone(),
+        Method::POST,
+        "/admin/users/whoever/reset-password",
+        loopback_peer(),
+        Some(&AdminResetPasswordRequest {
+            new_password: "brand-new-password".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(statuses(alice.session_token.clone()).await, accepted);
+    assert_eq!(
+        statuses(alice_remembered.session_token.clone()).await,
+        accepted
+    );
+    assert_eq!(statuses(bob.session_token.clone()).await, accepted);
+
+    let reset = send_admin(
+        app.clone(),
+        Method::POST,
+        &format!("/admin/users/{}/reset-password", alice.player_id),
+        loopback_peer(),
+        Some(&AdminResetPasswordRequest {
+            new_password: "brand-new-password".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+    assert_eq!(statuses(alice.session_token.clone()).await, refused);
+    assert_eq!(
+        statuses(alice_remembered.session_token.clone()).await,
+        refused
+    );
+    assert_eq!(statuses(bob.session_token.clone()).await, accepted);
+
+    // The reset itself: the old password is refused, the new one signs in to a
+    // session that is accepted.
+    let old_password = send_json(
+        app.clone(),
+        Method::POST,
+        "/auth/login",
+        &LoginPlayerRequest {
+            display_name: "Alice".to_string(),
+            password: "correct horse battery staple".to_string(),
+            stay_logged_in: false,
+        },
+    )
+    .await;
+    assert_eq!(old_password.status(), StatusCode::BAD_REQUEST);
+    let fresh: PlayerSessionDto = read_json(
+        send_json(
+            app.clone(),
+            Method::POST,
+            "/auth/login",
+            &LoginPlayerRequest {
+                display_name: "Alice".to_string(),
+                password: "brand-new-password".to_string(),
+                stay_logged_in: false,
+            },
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(statuses(fresh.session_token).await, accepted);
 }
 
 /// **Every player-facing auth message calls the field a User ID** — D48, and the
