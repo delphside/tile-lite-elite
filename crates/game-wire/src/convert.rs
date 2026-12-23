@@ -495,7 +495,13 @@ fn seat_to_dto(seat: &SeatView) -> SeatDto {
             None,
         ),
         SeatState::Claimed => (SeatStateDto::Claimed, None, None),
-        SeatState::Declined => (SeatStateDto::Declined, None, None),
+        SeatState::Declined { address } => (
+            SeatStateDto::Declined {
+                address: address.clone(),
+            },
+            None,
+            None,
+        ),
         SeatState::Withdrawn => (SeatStateDto::Withdrawn, None, None),
         SeatState::Playing { rack, score } => (
             SeatStateDto::Playing,
@@ -544,7 +550,9 @@ fn seat_from_dto(seat: &SeatDto) -> Result<SeatView, WireError> {
             })
         }
         (SeatStateDto::Claimed, None, None) => SeatState::Claimed,
-        (SeatStateDto::Declined, None, None) => SeatState::Declined,
+        (SeatStateDto::Declined { address }, None, None) => SeatState::Declined {
+            address: address.clone(),
+        },
         (SeatStateDto::Withdrawn, None, None) => SeatState::Withdrawn,
         (SeatStateDto::Playing, Some(rack), Some(score)) => SeatState::Playing {
             rack: match rack {

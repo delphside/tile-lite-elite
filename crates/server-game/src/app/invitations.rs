@@ -292,6 +292,7 @@ pub(crate) async fn preview_invitation(
                 let (seats_filled, seats_total) = game.seats_filled_and_total();
                 Preview::Open {
                     inviter,
+                    invited_email: seat.invited_email().map(str::to_string),
                     game_id: game.id.clone(),
                     variant: game.variant.clone(),
                     seats_filled,

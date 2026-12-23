@@ -200,7 +200,7 @@ fn participant_of(
                 wire::InvitationDto::Open => {}
             }
         }
-        State::Declined | State::Withdrawn => {
+        State::Declined { .. } | State::Withdrawn => {
             invitation_status = Some(SeatInvitationStatus::Rejected);
         }
         State::Claimed | State::Playing | State::Departed { .. } => {}
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn a_declined_or_withdrawn_seat_is_rejected_and_still_names_who_said_no() {
         let seats = [
-            seat(2, 2, Some("bob"), SeatStateDto::Declined),
+            seat(2, 2, Some("bob"), SeatStateDto::Declined { address: None }),
             seat(3, 3, None, SeatStateDto::Withdrawn),
         ];
         let rows = participants_of(&seats, &players(), GameStatus::Waiting);
@@ -755,6 +755,7 @@ mod tests {
         assert_eq!(
             read(wire::InvitationPreviewDto::Open {
                 inviter: "Alice".to_string(),
+                invited_email: None,
                 game_id: "g".to_string(),
                 variant: "official".to_string(),
                 seats_filled: 1,

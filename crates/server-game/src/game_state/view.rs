@@ -149,7 +149,12 @@ impl GameSession {
                             .unwrap_or(game_wire::Invitation::Open),
                     ),
                     SeatState::Claimed => ViewSeatState::Claimed,
-                    SeatState::Declined => ViewSeatState::Declined,
+                    SeatState::Declined => ViewSeatState::Declined {
+                        address: seat
+                            .invited_email()
+                            .filter(|_| viewer_is_creator)
+                            .map(str::to_string),
+                    },
                     SeatState::Withdrawn => ViewSeatState::Withdrawn,
                     SeatState::Playing { rack, score } => ViewSeatState::Playing {
                         rack: if viewer.is_some() && seat.holder() == viewer.map(|v| v.0.as_str()) {
