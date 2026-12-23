@@ -2,10 +2,10 @@
 //! creator's force-resign — hands the turn on with no move of a player's, so
 //! these prove the engine now on turn plays anyway (TIME-3,
 //! `docs/4.1.0-rules.md`). Both retirements are changes made through the Game
-//! service, which starts the bot of each engine seat in play and publishes the
-//! change to it (`game_service::submit`), so each case fails without that:
-//! the engine seat stays on turn until it, too, is retired for exceeding the
-//! move time limit.
+//! service, which publishes each to the game's channel
+//! (`game_service::submit`). The engine seat's bot, running from the start,
+//! hears it there, so each case fails without the publish: the engine seat stays
+//! on turn until it, too, is retired for exceeding the move time limit.
 
 use super::tests::{
     create_test_state, read_json, register_player, send_empty_auth, send_json_auth,
