@@ -2,6 +2,6 @@ Subject: {{inviter_name}} invited you to play Tile Lite Elite
 
 Hi,
 
-{{inviter_name}} has invited you to a game of Tile Lite Elite. Follow this link to see the invitation and accept or decline it. You need an account only to accept:
+{{inviter_name}} has invited you to a game of Tile Lite Elite. You need an account only to accept it. To see the invitation, and accept or decline it, follow this link:
 
 {{join_url}}

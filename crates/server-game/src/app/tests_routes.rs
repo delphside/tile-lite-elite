@@ -390,14 +390,12 @@ fn the_route_list_is_consistent() {
             "{}: /admin/* is Loopback and nothing else is",
             route.path
         );
-        if route.access == Access::Loopback {
-            assert_eq!(
-                route.limit,
-                Limit::Unlimited,
-                "{}: admin is unlimited",
-                route.path
-            );
-        }
+        assert_eq!(
+            route.limit == Limit::Unlimited,
+            route.access == Access::Loopback || route.path == "/health",
+            "{}: admin and /health are unlimited and nothing else is",
+            route.path
+        );
         if route.access == Access::Owner {
             assert!(
                 route.path.contains("{player_id}"),

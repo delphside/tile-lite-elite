@@ -90,7 +90,7 @@ impl GameSession {
 
     /// The link's holder, signed in as `by`, takes an emailed seat that is
     /// still `Invited` and addressed to nobody else (INV-2, INV-3). `None`
-    /// where `by` already holds the seat: nothing changes.
+    /// where `by` already holds the seat of a waiting game: nothing changes.
     pub(super) fn accept_by_link(
         &mut self,
         id: SeatId,

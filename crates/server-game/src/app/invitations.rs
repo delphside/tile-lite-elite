@@ -245,7 +245,7 @@ pub(crate) fn invitation_status_from_str(status: &str) -> InvitationStatus {
 /// What the page behind an invitation's link shows (71-04, *Who may accept*;
 /// INV-8): public, because the page an emailed link opens on is seen before the
 /// visitor has an account. It names the creator, and the seat's game only to
-/// its holder or addressee and for a seat anybody may take, and **never who
+/// its holder or addressee and while the seat can still be had, and **never who
 /// took a seat**: a seat the visitor cannot have is `spent`, whoever has it. A
 /// visitor signed in as the seat's holder sees `yours` whatever the game's
 /// status, and one signed in as its addressee while the game is waiting. A
@@ -322,9 +322,10 @@ fn is_addressee(seat: &Seat, visitor: Option<&str>) -> bool {
 }
 
 /// Accepts by the emailed link, for the signed-in caller (INV-2, INV-3): they
-/// take the seat, in one change. The caller already holding it is a success
-/// that changes nothing. Refused in this order: no session, no such link, an
-/// aborted game, a game that has started, a seat the link cannot give. Never a `GET`.
+/// take the seat, in one change. While the game is waiting, the caller already
+/// holding it is a success that changes nothing. Refused in this order: no
+/// session, no such link, an aborted game, a game that has started, a seat the
+/// link cannot give. Never a `GET`.
 pub(crate) async fn accept_invitation_by_link(
     Path(invitation_id): Path<String>,
     State(state): State<AppState>,
@@ -407,9 +408,7 @@ async fn linked_invitation(
         .ok_or_else(invitation_not_found)
 }
 
-/// Applies an answer by link to the row's game. The start drops spent seats,
-/// and `apply` answers for the game's state first, so a waiting game without
-/// the link's seat is a fault in the data: the link leads nowhere, a 404.
+/// Applies an answer by link to the row's game.
 async fn answer_by_link(
     state: &AppState,
     record: &persistence::InvitationRecord,
@@ -419,10 +418,7 @@ async fn answer_by_link(
         Ok(Submission::new(GameCommand::System(answer)).with_snapshot())
     })
     .await
-    .map_err(|error| match error {
-        SubmitError::Refused(ApplyError::UnknownSeatId(_)) => invitation_not_found(),
-        other => ApiProblem::from(other),
-    })
+    .map_err(ApiProblem::from)
 }
 
 /// The seats anybody may take (GAME-10): `Invited` with an `Open` invitation, in

@@ -158,7 +158,7 @@ pub enum Invitation {
         addressee: Option<PlayerId>,
         address: Option<String>,
     },
-    /// Anybody with the link: no addressee and no address.
+    /// Any signed-in player: no addressee and no address.
     Open,
 }
 
