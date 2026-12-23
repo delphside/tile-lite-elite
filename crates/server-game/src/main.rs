@@ -22,10 +22,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // which is the right moment, because a stored line has to serve every
     // future question and a rendered one serves the question being asked now.
     //
-    // Every field a line carries is declared in `docs/4.7-log-events.md`, and a
-    // test compares the two — see `tests/log_schema.rs`. Adding a field to an
-    // event without adding it there fails CI, which is what keeps
-    // "identifiers only" a property rather than an intention.
+    // `docs/4.4.7-log-events.md` lists the events and their fields, and its
+    // schema declares those of the account, email and admin routes. CI's *Log
+    // hygiene* step (`check-log-hygiene.py`) compares the test suite's log with
+    // it. A field added to a declared event without adding it there fails CI,
+    // which keeps "identifiers only" a property rather than an intention.
     tracing_subscriber::fmt()
         .json()
         .flatten_event(true)
