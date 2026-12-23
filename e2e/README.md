@@ -195,7 +195,7 @@ What the stub answers without a script:
 
 | Request | Answer |
 | --- | --- |
-| signing in and out, and checking a session | any name, as itself |
+| registering, signing in and out, and checking a session | any name, as itself |
 | the games list, a game's state, a link's preview, the open seats, a rating history | what the test has put there |
 | a search for a player | the names given with `stub.name` |
 | the dictionary | `DICTIONARY` in `main.rs`: a few words, and any other is marked illegal |
@@ -204,7 +204,7 @@ A test fails on what it did not foresee:
 
 | The failure says | Meaning |
 | --- | --- |
-| *requests the script did not foresee* | a signed-in page sent a message with no answer waiting, or asked for something the stub has no route for. The run's output has it too, on a line containing `stub-server:` |
+| *requests the script did not foresee* | a page sent a message, or answered a link, with no answer waiting, or a signed-in page asked for something the stub has no route for. The run's output has it too, on a line containing `stub-server:` |
 | *answers scripted and never asked for* | the page did not send a message the test was ready for |
 
 `stub.log()` holds every message sent, whole. `--trace on` records the page for

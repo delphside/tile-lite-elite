@@ -217,6 +217,40 @@ test('a link read while the server is away, then busy, is read again', async ({
   await expect(page.locator('body')).toContainText('Alice invited x@example.test to play');
 });
 
+test('a link that names no invitation says so', async ({ page, stub }) => {
+  await stub.put(emailed());
+  await stub.followLink(page, 'nothing');
+  await expect(card(page)).toContainText('There is no such invitation.');
+  await expect(card(page).getByRole('button', { name: /Accept|Decline/ })).toHaveCount(0);
+  await button(page, 'Close').click();
+  await expect(loginForm(page)).toBeVisible();
+});
+
+test('a link is read once, however long the server takes to say it is up', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  let answer = () => {};
+  const held = new Promise<void>((resolve) => (answer = resolve));
+  await page.route(/\/health$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  let reads = 0;
+  page.on('request', (request) => {
+    if (request.url().endsWith('/preview') && request.method() === 'GET') reads += 1;
+  });
+  await stub.followLink(page, 'link');
+  await expect(button(page, 'Accept')).toBeVisible();
+  const healthy = page.waitForResponse(/\/health$/);
+  answer();
+  await (await healthy).finished();
+  await page.waitForTimeout(500);
+  expect(reads).toBe(1);
+});
+
 test('one page reads a waiting link at a time', async ({ page, stub }) => {
   await stub.put(
     waiting({
@@ -452,6 +486,18 @@ test('a link is accepted as another account, once that has signed in', async ({ 
   await expect(card(page)).toHaveCount(0);
   await expect(page.locator('body')).toContainText('Logged in as Carol');
   expect((await stub.log()).messages).toEqual([{ player: 'carol', accept: 'link' }]);
+});
+
+test('the login form says that the invitation has gone meanwhile', async ({ page, stub }) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  await expect(button(page, 'Accept as Bob')).toBeVisible();
+  await stub.put(accepted('dan'));
+  await button(page, 'Accept as another account').click();
+  await expect(loginForm(page)).toBeVisible();
+  await expect(card(page)).toContainText('This invitation from Alice is no longer available');
 });
 
 test('a link waits to know who is signed in before it offers an answer', async ({ page, stub }) => {

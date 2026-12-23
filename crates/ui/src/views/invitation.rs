@@ -98,6 +98,9 @@ pub fn use_invitation(client: Client, is_session_known: Signal<bool>) -> Invitat
     let mut found = use_held(|| None);
     let signing_in = use_held(|| None);
     let token = use_memo(move || client.token());
+    // Setting a signal to what it holds already wakes its readers; a memo does
+    // not pass that on.
+    let is_session_known = use_memo(move || *is_session_known.read());
     let mut reading = use_hook(|| CopyValue::new(None::<Task>));
     use_effect(move || {
         let (link, is_known, _) = (id(), is_session_known(), token());
@@ -138,19 +141,29 @@ impl Invitation {
     /// What the sign-in form says of an invitation that signing in accepts.
     pub fn notice(&self) -> Option<String> {
         self.id.read().as_ref()?;
-        match (*self.signing_in.read(), self.found.read().as_ref()) {
-            (Some(SigningIn::ToAccept), Some(Ok(Found::Offer(offer)))) => Some(format!(
-                "{}. Log in or register to accept.",
-                offer.invites()
-            )),
-            _ => None,
+        if *self.signing_in.read() != Some(SigningIn::ToAccept) {
+            return None;
         }
+        Some(match self.found.read().as_ref() {
+            Some(Ok(Found::Offer(offer))) => {
+                format!("{}. Log in or register to accept.", offer.invites())
+            }
+            Some(Ok(Found::Unavailable(why))) => why.clone(),
+            _ => "Log in or register to accept the invitation.".to_string(),
+        })
     }
 
     /// Whether the visitor came to the sign-in form from the invitation, and so
     /// may go back to it.
     pub fn is_signing_in(&self) -> bool {
         self.id.read().is_some() && self.signing_in.read().is_some()
+    }
+
+    /// Shows the sign-in form. A refusal already read is about the account
+    /// before.
+    fn sign_in(mut self, why: SigningIn) {
+        self.signing_in.set(Some(why));
+        self.client.error_message.set(None);
     }
 
     pub fn stop_signing_in(mut self) {
@@ -209,11 +222,10 @@ pub fn InvitationPage(
         return rsx! {};
     }
     let is_loading = client.is_loading();
-    let mut signing_in = invitation.signing_in;
     let body = match (invitation.found)() {
         None if is_checking_session => rsx! {
             p { class: "modal-copy",
-                "Still checking whether you are signed in, as the server is not answering."
+                "Still checking whether you are signed in. Waiting for the server."
             }
         },
         None => rsx! {
@@ -225,11 +237,11 @@ pub fn InvitationPage(
         Some(Ok(Found::Unavailable(why))) => rsx! {
             p { class: "modal-copy", "{why}" }
             if account.is_none() {
-                p { class: "modal-copy", "If you accepted it, log in to see the game." }
+                p { class: "modal-copy", "If you accepted the invitation, log in to find the game in your list." }
                 div { class: "modal-choices",
                     button {
                         class: "toggle-button",
-                        onclick: move |_| signing_in.set(Some(SigningIn::ToSeeIt)),
+                        onclick: move |_| invitation.sign_in(SigningIn::ToSeeIt),
                         "Log in"
                     }
                 }
@@ -271,7 +283,7 @@ pub fn InvitationPage(
                         class: "toggle-button",
                         disabled: is_loading,
                         onclick: move |_| {
-                            signing_in.set(Some(SigningIn::ToAccept));
+                            invitation.sign_in(SigningIn::ToAccept);
                             on_log_out.call(());
                         },
                         "Accept as another account"
@@ -280,7 +292,7 @@ pub fn InvitationPage(
                     button {
                         class: "toggle-button",
                         disabled: is_loading,
-                        onclick: move |_| signing_in.set(Some(SigningIn::ToAccept)),
+                        onclick: move |_| invitation.sign_in(SigningIn::ToAccept),
                         "Accept"
                     }
                 }
