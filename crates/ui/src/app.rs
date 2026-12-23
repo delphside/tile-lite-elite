@@ -138,7 +138,11 @@ pub fn RootApp() -> Element {
                 return;
             }
             if let Some(token) = crate::local_storage::load_token() {
-                match validate_session(&server_url, &token).await {
+                let answer = validate_session(&server_url, &token).await;
+                match answer {
+                    // Somebody has signed in by hand meanwhile, and the stored
+                    // token is now theirs.
+                    _ if client.token_now().is_some() => return,
                     Ok(player) => {
                         // A new session: whatever 401'd before was the old
                         // one, and leaving the flag set would have this session
@@ -167,7 +171,7 @@ pub fn RootApp() -> Element {
         spawn(async move {
             loop {
                 sleep_ms(GAME_LIST_POLL_MS).await;
-                let _ = client.load_games().await;
+                let _ = client.for_this_session(client.load_games()).await;
             }
         });
     });

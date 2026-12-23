@@ -162,9 +162,11 @@ impl Client {
 // ----- the server's states ----------------------------------------------------
 
 impl Client {
-    /// The one place a game's state enters the client. `fresh` is the first
-    /// state after a reconnect, which is drawn whole.
-    fn on_server_state(mut self, view: GameView, fresh: bool) {
+    /// The one place a game's state enters the client. The server does not say
+    /// what a lost socket missed, so a state that comes, however it comes,
+    /// before the first of a new one is drawn whole.
+    fn on_server_state(mut self, view: GameView) {
+        let fresh = *self.is_cut_off.peek();
         let selected = self.selected.peek().clone();
         if should_apply_update(selected.as_ref(), self.cache.peek().as_ref(), &view) {
             self.cache.set(Some(view));
@@ -235,17 +237,14 @@ impl Client {
     pub async fn watch(mut self, game: GameId, token: Option<String>) {
         let url = self.server_url.peek().clone();
         let mut link = WebLink::new(url, token, game.clone(), Alphabet::latin26());
-        // The server does not say what a lost socket missed, so whatever comes
-        // until the first state of a new one is drawn whole.
         self.is_cut_off.set(true);
         loop {
             if link.subscribe().await.is_ok() {
                 while let Ok(update) = link.on_event().await {
                     match update {
                         GameUpdate::Game { view, .. } => {
-                            let fresh = *self.is_cut_off.peek();
+                            self.on_server_state(view);
                             self.is_cut_off.set(false);
-                            self.on_server_state(view, fresh);
                         }
                         GameUpdate::GameRemoved(removed) if removed == game => {
                             return self.leave(&game, "That game has been deleted.");
@@ -272,7 +271,9 @@ impl Client {
             self.selected.set(None);
             self.error_message.set(Some(why.to_string()));
         }
-        spawn_forever(self.relist());
+        spawn_forever(async move {
+            self.for_this_session(self.relist()).await;
+        });
     }
 }
 
@@ -302,7 +303,7 @@ impl Client {
     /// answer that comes after signing out goes nowhere, and nothing more is
     /// sent: the next person's token is not the one that asked. `None` if the
     /// session ended first.
-    async fn for_this_session<T>(self, work: impl Future<Output = T>) -> Option<T> {
+    pub async fn for_this_session<T>(self, work: impl Future<Output = T>) -> Option<T> {
         let asked_by = self.token_now();
         let mut work = pin!(work);
         poll_fn(move |context| {
@@ -343,7 +344,7 @@ impl Client {
             self.selected.set(Some(view.game_id.clone()));
         }
         self.info_message.set(None);
-        self.on_server_state(view, false);
+        self.on_server_state(view);
     }
 
     async fn load_game(mut self, game: &GameId) -> Result<(), String> {
@@ -353,14 +354,10 @@ impl Client {
         let view = answer.and_then(|dto| game_from_dto(&dto).map_err(|error| unreadable(&error)));
         match view {
             Ok(view) => {
-                // As it stands now: the socket may have come back meanwhile.
-                let fresh = *self.is_cut_off.peek();
-                self.on_server_state(view, fresh);
+                self.on_server_state(view);
                 Ok(())
             }
-            // The player has gone on to another game: this one's failure is
-            // nothing to them now.
-            Err(_) if self.selected.peek().as_ref() != Some(game) => Ok(()),
+            Err(_) if self.has_left(game) => Ok(()),
             Err(failure) => {
                 // Only an answer that the game is not theirs to see closes it.
                 // One the server could not give now may come next time.
@@ -370,6 +367,12 @@ impl Client {
                 Err(failure.sentence())
             }
         }
+    }
+
+    /// Whether the player has gone on to another game, whose screen is no place
+    /// to say what went wrong in this one.
+    fn has_left(&self, game: &GameId) -> bool {
+        self.selected.peek().as_ref() != Some(game)
     }
 
     /// Reads the player's games and the seats anybody may take. The seats it
@@ -491,7 +494,7 @@ impl Client {
             self.relist().await;
             if submission.start_immediately {
                 let started = self.submit(&game, GameMessage::Start).await?;
-                self.on_server_state(started, false);
+                self.on_server_state(started);
                 self.relist().await;
             }
             Ok(())
@@ -539,7 +542,7 @@ impl Client {
     /// then too, maybe before this answer comes, and that is no error.
     fn answered(mut self, view: GameView) {
         if is_member(&view, self.viewer().as_ref()) {
-            self.on_server_state(view, false);
+            self.on_server_state(view);
         } else if self
             .selected
             .peek()
@@ -559,7 +562,10 @@ impl Client {
             .then(|| self.compositions.peek().get(&key).cloned())
             .flatten();
         self.run(async move {
-            let view = self.submit(&key.game, message).await?;
+            let view = match self.submit(&key.game, message).await {
+                Err(_) if self.has_left(&key.game) => return Ok(()),
+                answer => answer?,
+            };
             // The tiles drawn may be the letters given back, so the rack does
             // not show that the choice is spent.
             self.compositions.with_mut(|all| {
@@ -568,7 +574,7 @@ impl Client {
                 }
             });
             self.info_message.set(None);
-            self.on_server_state(view, false);
+            self.on_server_state(view);
             self.relist().await;
             Ok(())
         });
@@ -583,9 +589,9 @@ impl Client {
             self.error_message.set(None);
             let sent = self.submit(&game, GameMessage::ChatPosted { body });
             match self.for_this_session(sent).await {
-                Some(Ok(view)) => self.on_server_state(view, false),
-                Some(Err(error)) => self.error_message.set(Some(error)),
-                None => {}
+                Some(Ok(view)) => self.on_server_state(view),
+                Some(Err(error)) if !self.has_left(&game) => self.error_message.set(Some(error)),
+                Some(Err(_)) | None => {}
             }
         });
     }
@@ -759,6 +765,7 @@ impl Client {
                 game: view.game_id,
                 seat,
                 moves: view.moves.len(),
+                on_turn: view.current_seat,
             }));
         }
     }

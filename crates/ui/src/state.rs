@@ -103,8 +103,9 @@ pub fn visible_rack(view: &GameView, seat: u8) -> Option<&Rack> {
 pub struct SeatChoice {
     pub game: GameId,
     pub seat: u8,
-    /// How many moves the game had when it was made.
+    /// How many moves the game had when it was made, and the seat on turn.
     pub moves: usize,
+    pub on_turn: u8,
 }
 
 impl SeatChoice {
@@ -112,13 +113,15 @@ impl SeatChoice {
         if self.game != view.game_id || !own.contains(&self.seat) || view.moves.len() < self.moves {
             return false;
         }
-        // The first move since was played on the turn the choice was made in;
-        // each one after it, and now, is a turn that came later.
+        // The turn the choice was made in lasts until the seat on turn moves:
+        // anybody else's move before that is a resignation. Each move after it,
+        // and now, is a turn that came later.
         let mut later = view.moves[self.moves..]
             .iter()
-            .skip(1)
             .map(|m| m.seat)
-            .chain((view.moves.len() > self.moves).then_some(view.current_seat));
+            .chain([view.current_seat])
+            .skip_while(|seat| *seat != self.on_turn)
+            .skip(1);
         !later.any(|seat| own.contains(&seat))
     }
 }
@@ -170,8 +173,6 @@ pub struct Composition {
     pub cursor: Option<usize>,
     /// Set by the direction button, and read only while one tile is staged.
     pub direction: Option<Direction>,
-    /// The letter picked for a blank before it is put down.
-    pub blank_letter: Option<rules_shared::Letter>,
     /// `Some` while choosing tiles to exchange: each by its place in the
     /// rack, with what it is.
     pub exchange: Option<BTreeMap<usize, Tile>>,
@@ -790,6 +791,7 @@ mod tests {
             game: id("a"),
             seat: 0,
             moves: 0,
+            on_turn: 1,
         };
         assert_eq!(acting(&game, Some(&picked)), Some(0));
         // The bot plays and the turn reaches seat 2: the pick is over.
@@ -811,10 +813,30 @@ mod tests {
             playing(2, ALICE, SeatRack::Visible(rack("DOG", 0))),
             playing(3, ALICE, SeatRack::Visible(rack("CAT", 0))),
         ];
-        let picked = SeatChoice { seat: 3, ..picked };
+        let picked = SeatChoice {
+            seat: 3,
+            on_turn: 0,
+            ..picked
+        };
         waiting.moves.push(record(0, MoveKind::Pass, 0));
         waiting.current_seat = 1;
         assert_eq!(acting(&waiting, Some(&picked)), Some(3));
+        // A resignation out of turn moves no turn, so a pick made on her own
+        // turn stands until she has played it and it comes round again.
+        let mut own_turn = waiting.clone();
+        own_turn.moves.clear();
+        own_turn.current_seat = 2;
+        let on_her_turn = SeatChoice {
+            on_turn: 2,
+            ..picked.clone()
+        };
+        own_turn.moves.push(record(1, MoveKind::Resign, 0));
+        assert_eq!(acting(&own_turn, Some(&on_her_turn)), Some(3));
+        own_turn.moves.push(record(2, MoveKind::Pass, 0));
+        own_turn.current_seat = 3;
+        own_turn.moves.push(record(3, MoveKind::Pass, 0));
+        own_turn.current_seat = 0;
+        assert_eq!(acting(&own_turn, Some(&on_her_turn)), Some(2));
         // Neither another game's pick nor a seat that has left counts.
         let elsewhere = SeatChoice {
             game: id("b"),

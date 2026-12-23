@@ -8,7 +8,7 @@ use rules_shared::{Direction, Tile};
 use crate::app::{IS_ONLINE, fetch_player_rating_history};
 use crate::client::Client;
 use crate::components::board_view::BoardView;
-use crate::components::rack_view::{OtherRack, RackView};
+use crate::components::rack_view::{OtherRack, RackView, leave_to_button};
 use crate::edition_label::edition_label;
 use crate::seats::{describe, seats_of, short_names};
 use crate::state::{CompositionKey, Screen, winners};
@@ -193,17 +193,12 @@ fn RackPanel(
         .staged
         .iter()
         .any(|staged| staged.tile == Tile::Blank { acting_as: None });
-    let picked = composition.blank_letter;
     let blank_letters = rules.letters().map(|letter| {
         let grapheme = rules.letter_grapheme(letter).to_string();
         rsx! {
             button {
                 key: "{grapheme}",
-                class: if picked == Some(letter) {
-                    "blank-letter-button blank-letter-button-active"
-                } else {
-                    "blank-letter-button"
-                },
+                class: "blank-letter-button",
                 onclick: move |_| client.compose(|move_, _, _| move_.name_blank(letter)),
                 "{grapheme}"
             }
@@ -305,6 +300,7 @@ fn RackPanel(
                         } else {
                             "New message in another game"
                         },
+                        onkeydown: move |event| leave_to_button(&event),
                         onclick: move |_| on_show_unread.call(()),
                         "✉"
                     }
@@ -314,7 +310,11 @@ fn RackPanel(
             if has_undecided_blank {
                 div { class: "blank-picker",
                     p { class: "composer-copy", "Blank tile — choose a letter" }
-                    div { class: "blank-picker-grid", {blank_letters} }
+                    div {
+                        class: "blank-picker-grid",
+                        onkeydown: move |event| leave_to_button(&event),
+                        {blank_letters}
+                    }
                 }
             }
             div { class: "preview-slot", {message} }
@@ -492,22 +492,16 @@ fn play(client: Client) {
     }
 }
 
-/// Enter and space press the button that has the focus, so they go no further:
-/// [`on_key`] would play the word instead.
-fn leave_to_button(event: &KeyboardEvent) {
-    if event.key() == Key::Enter || event.key() == Key::Character(" ".to_string()) {
-        event.stop_propagation();
-    }
-}
-
-/// The seat whose resigning is being asked about, while the player still has it
-/// in the open game.
+/// The seat whose resigning is being asked about, while the open game is in
+/// play and the player still has it there.
 fn resigning(
     confirming_resign: Signal<Option<CompositionKey>>,
     screen: &Screen,
 ) -> Option<CompositionKey> {
     confirming_resign().filter(|asked| {
-        asked.game == screen.view.game_id && screen.own_seats().contains(&asked.seat)
+        screen.view.status == GameStatus::Active
+            && asked.game == screen.view.game_id
+            && screen.own_seats().contains(&asked.seat)
     })
 }
 

@@ -1026,11 +1026,6 @@ button:disabled {
     cursor: pointer;
 }
 
-.blank-letter-button-active {
-    background: linear-gradient(135deg, var(--oak), var(--clay));
-    color: white;
-}
-
 .staged-item {
     display: flex;
     justify-content: space-between;

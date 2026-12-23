@@ -31,7 +31,8 @@ What each file holds:
 
 The suite runs against an environment that is already up. For a local run,
 start the server (`:3000`) and the web client (`:8080`) first
-([4.3.2](../docs/4.3.2-development.md#quick-start-scripts)). CI runs it against
+([4.3.2](../docs/4.3.2-development.md#quick-start-scripts)), and have the Rust
+toolchain and port `3100` free for [the stub server](#the-stub-server). CI runs it against
 the preview stack
 ([4.3.7](../docs/4.3.7-how-testing-and-release-work.md#3-continuous-integration)).
 
@@ -101,31 +102,63 @@ To run `bundle.spec.ts`:
 
 ## The stub server
 
-The `stub-*` specs run the same web client against
-[`crates/stub-server`](../crates/stub-server/src/main.rs), which answers and
-sends only what the test scripts.
+The `stub-*` specs run the client against
+[`crates/stub-server`](../crates/stub-server/src/main.rs), which sends the
+game states a test scripts, when the test says. They need:
 
-They need the web client running (`:8080`), the Rust toolchain and a free port
-3100, and no real server. Playwright compiles and starts the stub at the
-beginning of every run against an `http` address, whichever specs it runs, and
-stops it at the end.
+- the web client on `:8080`
+  ([`services.sh start`](../docs/4.3.2-development.md#quick-start-scripts)
+  starts it, with a server these specs do not use);
+- the Rust toolchain, as Playwright compiles the stub;
+- port `3100` free.
+
+Playwright starts the stub at the beginning of every run against an `http`
+address, whichever specs it runs, and stops it at the end. Against an `https`
+address, such as rehearsal's, the `stub` and `stub-mobile` projects do not run,
+as the stub has no certificate for the name.
 
 ```bash
+cd e2e
 npx playwright test --project=stub                         # desktop
 npx playwright test --project=stub-mobile -g "a reconnect" # one test, phone
 ```
 
-- **The client is the one that ships.** It keeps the server address it was
-  built with, and `--host-resolver-rules` tells Chromium that the address is
-  the stub's. Where one host serves both the client and the API, the stub
+To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
+
+1. Import `test` from `./stub`, which gives each test a `stub` of its own.
+2. Put the game as it stands: `stub.put({ … })`. Putting it again at a higher
+   `version` is a move arriving.
+3. Sign a player in: `stub.signIn(page, 'alice')`. Any name will do.
+4. Before each message the page is to send, say how it is answered:
+   `stub.answer({ on: 'place', then: … })`. `hold` keeps the answer back until
+   `stub.release('place')`, and `refuse` makes it an error.
+5. Check the page, and what it sent: `stub.said()`.
+
+What the stub answers without a script:
+
+| Request | Answer |
+| --- | --- |
+| signing in, and checking a session | any name, as itself |
+| the games list, a game's state, a link's preview, the open seats, a rating history | what the test has put there |
+| the dictionary | `DICTIONARY` in `main.rs`: a few words, and any other is marked illegal |
+
+A test fails on what it did not foresee:
+
+| The failure says | Meaning |
+| --- | --- |
+| *requests the script did not foresee* | the page sent something with no answer waiting. The run's output has it too, on a line beginning `stub-server:` |
+| *answers scripted and never asked for* | the page did not send a message the test was ready for |
+
+`stub.log()` holds every message sent, whole. `--trace on` records the page for
+[the trace viewer](https://playwright.dev/docs/trace-viewer).
+
+- **The address is the client's own.** The client keeps the server address it
+  was built with, and `--host-resolver-rules` tells Chromium that the address
+  is the stub's. Where one host serves both the client and the API, the stub
   fetches the client's files from it.
 - **Each test has its own *world***: the accounts, games and links it scripts.
   The world's name begins every sign-in name, game ID and link ID, so tests run
   side by side against one stub.
-- **A test fails on what it did not foresee**: a signed-in request nobody
-  scripted, or an answer scripted and never asked for.
-- **Against an `https` address**, such as rehearsal's, the two projects do not
-  run: the stub has no certificate for the name.
 
 ## Test data and cleanup
 
@@ -138,7 +171,7 @@ account's name says which run made it and what the test called it. Its parts:
 | `e2e` | the suite |
 | `<run>` | the *run ID*, one value for the whole run: a base36 timestamp and two random characters, timestamp first, so sorting names sorts the runs |
 | `<base>` | the account within the run, as the test named it: at most eight characters, so the whole name fits `DISPLAY_NAME_MAX_GRAPHEMES` ([4.4.1](../docs/4.4.1-configuration.md#product-settings-held-in-code)) |
-| `<rand>` | four random characters, because both projects run the same specs and `display_name` is unique |
+| `<rand>` | four random characters, because a desktop and a phone project run the same specs and `display_name` is unique |
 
 **The name gives three prefixes**, and
 [`clean-test-accounts.sh`](../scripts/deliver/clean-test-accounts.sh)

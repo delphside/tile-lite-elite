@@ -4,7 +4,7 @@ use api::game::InvitationPreviewDto;
 use dioxus::prelude::*;
 use game_wire::{GameId, GameView, PlayerId, SeatId};
 
-use crate::app::{invite_id_from_url, strip_invite_from_url};
+use crate::app::{IS_ONLINE, invite_id_from_url, strip_invite_from_url};
 use crate::client::{Client, Link, LinkAnswer, use_held};
 use crate::edition_label::edition_label;
 use crate::seats::{Standing, seats_of};
@@ -76,8 +76,15 @@ pub fn use_invitation(client: Client) -> Invitation {
     let mut found = use_held(|| None);
     let mut claimed = use_held(|| None);
     let token = use_memo(move || client.token());
+    // What could not be read is read again once the server can be reached.
+    let mut attempt = use_signal(|| 0);
     use_effect(move || {
-        let (Some(id), token) = (id(), token()) else {
+        if IS_ONLINE() && matches!(*found.peek(), Some(Err(_))) {
+            attempt += 1;
+        }
+    });
+    use_effect(move || {
+        let (Some(id), token, _) = (id(), token(), attempt()) else {
             return;
         };
         // Whoever claimed it here may not be who is signed in now.
@@ -168,7 +175,7 @@ pub fn InvitationPage(client: Client, invitation: Invitation) -> Element {
             p { class: "modal-copy", "Loading invitation..." }
         },
         Some(Err(why)) | Some(Ok(Found::Unavailable(why))) => rsx! {
-            h2 { class: "modal-title", "Invitation unavailable" }
+            h2 { class: "modal-title", "Game invitation" }
             p { class: "modal-copy", "{why}" }
             div { class: "modal-actions",
                 button {

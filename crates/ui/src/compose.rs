@@ -65,34 +65,42 @@ pub fn tile_value(tile: Tile, rules: &VariantRules) -> u8 {
 
 /// The tiles of a rack in alphabet order, those staged marked as used.
 pub fn rack_tiles(rack: &Rack, staged: &[StagedTile]) -> Vec<RackTile> {
+    placed(rack, staged)
+        .into_iter()
+        .enumerate()
+        .map(|(id, (tile, cell))| RackTile {
+            id,
+            tile,
+            is_used: cell.is_some(),
+        })
+        .collect()
+}
+
+/// Each tile of a rack in alphabet order, with the square it is staged on.
+fn placed(rack: &Rack, staged: &[StagedTile]) -> Vec<(Tile, Option<usize>)> {
     let letters = rack.counts.iter().enumerate().flat_map(|(index, count)| {
         std::iter::repeat_n(Tile::Letter(Letter(index as u8)), usize::from(*count))
     });
     let blanks = std::iter::repeat_n(Tile::Blank { acting_as: None }, usize::from(rack.blanks));
-    let mut tiles: Vec<RackTile> = letters
-        .chain(blanks)
-        .enumerate()
-        .map(|(id, tile)| RackTile {
-            id,
-            tile,
-            is_used: false,
-        })
-        .collect();
+    let mut tiles: Vec<(Tile, Option<usize>)> =
+        letters.chain(blanks).map(|tile| (tile, None)).collect();
     // By place first, then by what it is: the rack may have changed since the
     // tile was staged, which moves the places along.
     let mut unplaced = Vec::new();
     for staged in staged {
         match tiles.get_mut(staged.rack_tile_id) {
-            Some(tile) if !tile.is_used && same_tile(tile.tile, staged.tile) => tile.is_used = true,
-            _ => unplaced.push(staged.tile),
+            Some((tile, cell)) if cell.is_none() && same_tile(*tile, staged.tile) => {
+                *cell = Some(staged.cell);
+            }
+            _ => unplaced.push(staged),
         }
     }
     for staged in unplaced {
-        if let Some(tile) = tiles
+        if let Some((_, cell)) = tiles
             .iter_mut()
-            .find(|tile| !tile.is_used && same_tile(tile.tile, staged))
+            .find(|(tile, cell)| cell.is_none() && same_tile(*tile, staged.tile))
         {
-            tile.is_used = true;
+            *cell = Some(staged.cell);
         }
     }
     tiles
@@ -160,12 +168,7 @@ impl Composition {
     /// A click on a rack tile: puts it at the cursor, or takes it back if it
     /// is on the board.
     pub fn click_rack_tile(&mut self, board: &BoardState, rack: &Rack, id: usize) {
-        if let Some(cell) = self
-            .staged
-            .iter()
-            .find(|staged| staged.rack_tile_id == id)
-            .map(|staged| staged.cell)
-        {
+        if let Some((_, Some(cell))) = placed(rack, &self.staged).get(id).copied() {
             self.take_back(cell);
             return;
         }
@@ -271,7 +274,6 @@ impl Composition {
 
     /// Says what the first undecided blank stands for.
     pub fn name_blank(&mut self, letter: Letter) {
-        self.blank_letter = Some(letter);
         if let Some(staged) = self
             .staged
             .iter_mut()
@@ -823,6 +825,19 @@ mod tests {
             (cells(&composition), composition.cursor),
             (vec![], Some(112))
         );
+
+        // Staged from ABC, and the rack is then ABCX without its first A: the
+        // tile that shows as used is the one a click takes back.
+        let mut staged = with_tiles(&[]);
+        staged.select(&empty, 112);
+        staged.click_rack_tile(&empty, &super::tests::rack("AABC", 0), 3);
+        let after = super::tests::rack("ABCX", 0);
+        let used = rack_tiles(&after, &staged.staged)
+            .iter()
+            .position(|tile| tile.is_used);
+        assert_eq!(used, Some(2));
+        staged.click_rack_tile(&empty, &after, 2);
+        assert!(staged.staged.is_empty());
 
         // A blank put down by hand waits for its letter.
         composition.click_rack_tile(&empty, &rack, 2);

@@ -233,6 +233,32 @@ test('a link answers its own seat, and answers again where the first try failed'
   ]);
 });
 
+test('a link read while the server is away is read again when it is back', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(
+    waiting({
+      seats: [
+        { id: 1, state: 'claimed', player: 'alice' },
+        { id: 2, state: 'by_email', address: 'x@example.test' },
+      ],
+    }),
+  );
+  await stub.link({ id: 'link', inviter: 'alice', game: 'a', seat: 2 });
+  let is_away = true;
+  await page.route(/\/invitations\/[^/]*\/preview$|\/health$/, (route) =>
+    is_away ? route.abort() : route.continue(),
+  );
+  await stub.followLink(page, 'link');
+  await expect(page.locator('.auth-form')).toBeVisible();
+  await expect(page.locator('body')).not.toContainText('Alice invited you');
+  is_away = false;
+  await expect(page.locator('body')).toContainText('Alice invited you to play', {
+    timeout: 15_000,
+  });
+});
+
 test('an answer that comes after signing out opens nothing', async ({ page, stub }) => {
   await stub.openSeats([{ game: 'a', seat: 2, creator: 'alice', seats_filled: 1, seats_total: 2 }]);
   await stub.signIn(page, 'bob');

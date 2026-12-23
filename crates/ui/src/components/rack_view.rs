@@ -110,9 +110,18 @@ pub fn OtherRack(client: Client, screen: Screen, seat: u8, name: String) -> Elem
             class: "other-rack",
             r#type: "button",
             title: "Play for {name}",
+            onkeydown: move |event| leave_to_button(&event),
             onclick: move |_| client.choose_seat(seat),
             span { class: "other-rack-name", "{name}" }
             span { class: "other-rack-tiles", {faces} }
         }
+    }
+}
+
+/// Enter and space press the button that has the focus, so they go no further:
+/// the workspace's own keys would play or turn the word instead.
+pub fn leave_to_button(event: &KeyboardEvent) {
+    if event.key() == Key::Enter || event.key() == Key::Character(" ".to_string()) {
+        event.stop_propagation();
     }
 }

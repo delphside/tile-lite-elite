@@ -610,3 +610,107 @@ test('the latest game opens though the open seats cannot be read', async ({ page
   await expect(page.locator('.rack-tile')).toHaveCount(7);
   await expect(banner(page)).toContainText('busy');
 });
+
+test("Enter on the other rack or a blank's letter does that and plays nothing", async ({
+  page,
+  stub,
+}) => {
+  await stub.put(
+    game({
+      seats: [
+        { id: 1, state: 'playing', player: 'alice', rack: 'CAT?' },
+        { id: 2, state: 'playing', player: 'bob', rack: 'EEEEE' },
+        { id: 3, state: 'playing', player: 'alice', rack: 'DOG' },
+      ],
+    }),
+  );
+  await stub.signIn(page, 'alice');
+  await square(page, 6, 7).click();
+  await page.locator('.rack-tile', { hasText: '?' }).click();
+  await page.locator('.blank-letter-button', { hasText: 'C' }).focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.blank-picker')).toHaveCount(0);
+  await expect(page.locator(STAGED)).toHaveText(/c/);
+
+  await page.locator('.other-rack').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.rack-owner')).toHaveText('Alice 3');
+  expect(await stub.said()).toEqual([]);
+});
+
+test('a refusal that comes late is not shown over another game', async ({ page, stub }) => {
+  await stub.put(game());
+  await stub.put(
+    game({
+      id: 'b',
+      seats: [
+        { id: 1, state: 'playing', player: 'alice', rack: 'TOE' },
+        { id: 2, state: 'playing', player: 'carol', rack: 'EE' },
+      ],
+    }),
+  );
+  await stub.signIn(page, 'alice');
+  const row = (name: string) => page.locator('.game-row', { hasText: name });
+  await row('Bob').click();
+  await stage(page, 7, 7, 'DO');
+  await stub.answer({
+    on: 'place',
+    hold: true,
+    refuse: { status: 400, reason: 'MOVE_REFUSED', detail: 'Not today.' },
+  });
+  await play(page).click();
+  await expect.poll(() => stub.said()).toEqual(['place']);
+  await row('Carol').click();
+  await expect(page.locator(STAGED)).toHaveCount(0);
+
+  const refused = page.waitForResponse((response) => response.url().endsWith('.a/messages'));
+  await stub.release('place');
+  await (await refused).finished();
+  // Its work is over once nothing is being waited for.
+  await expect(page.locator('.status-strip')).not.toContainText('Working');
+  await expect(banner(page)).not.toContainText('Not today.');
+  // The word is still there to be changed.
+  await row('Bob').click();
+  await expect(page.locator(STAGED)).toHaveCount(2);
+});
+
+test('the Resign dialog goes when the game ends', async ({ page, stub }) => {
+  await stub.put(game());
+  await stub.signIn(page, 'alice');
+  await page.getByRole('button', { name: 'Resign', exact: true }).click();
+  await expect(page.locator('.modal-card')).toBeVisible();
+  await stub.put(
+    game({
+      version: 2,
+      status: 'finished',
+      winner_seat: 0,
+      moves: [{ seat: 1, kind: 'resign' }],
+      seats: [
+        { id: 1, state: 'playing', player: 'alice', rack: 'DOATSEG' },
+        { id: 2, state: 'departed', player: 'bob' },
+      ],
+    }),
+  );
+  await expect(page.locator('.modal-card')).toHaveCount(0);
+});
+
+test('a stored session answered late leaves whoever has signed in alone', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(game());
+  await stub.signIn(page, 'alice');
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/\/auth\/validate$/, async (route) => {
+    if (route.request().method() === 'POST') await held;
+    await route.continue();
+  });
+  await page.reload();
+  await stub.signInHere(page, 'bob');
+  const validated = page.waitForResponse(/\/auth\/validate$/);
+  release();
+  await (await validated).finished();
+  await page.waitForTimeout(500);
+  await expect(page.locator('body')).toContainText('Logged in as Bob');
+});
