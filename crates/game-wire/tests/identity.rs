@@ -324,6 +324,7 @@ fn events() -> Vec<GameEventDto> {
             player: "p4".into(),
         },
         GameEventDto::Started,
+        GameEventDto::Unknown,
     ]
 }
 

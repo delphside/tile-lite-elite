@@ -993,6 +993,75 @@ mod tests {
         assert_eq!((game.version(), game.turn()), (version + 1, turn + 1));
     }
 
+    /// The seat on turn passes.
+    fn pass(game: &mut GameSession) -> Applied {
+        let seat = game.current_seat;
+        send(game, GameMessage::Pass { seat }).expect("the seat on turn may pass")
+    }
+
+    /// The seat on turn places the opening word.
+    fn place_opening(game: &mut GameSession) {
+        let seat = game.current_seat;
+        let rack = rack_of(&['A', 'T']);
+        game.seats[seat as usize].set_rack(rack);
+        let candidate = opening(game, &rack);
+        send(game, GameMessage::Place { seat, candidate }).expect("an opening word is placed");
+    }
+
+    /// Passes `count` times, none of which may end the game.
+    fn pass_without_ending(game: &mut GameSession, count: usize) {
+        for n in 0..count {
+            assert_eq!(pass(game).finished, None, "pass {n} of {count}");
+        }
+    }
+
+    #[test]
+    fn a_placement_between_passes_restarts_the_scoreless_count() {
+        let mut game = started(2);
+        pass_without_ending(&mut game, 5);
+        place_opening(&mut game);
+        pass_without_ending(&mut game, 5);
+        assert_eq!(pass(&mut game).finished, Some(Finish::Played));
+    }
+
+    #[test]
+    fn a_retirement_between_passes_neither_counts_nor_restarts_the_scoreless_count() {
+        for timed_out in [false, true] {
+            let mut game = started(3);
+            pass_without_ending(&mut game, 3);
+            let applied = if timed_out {
+                game.turn_started_at = NOW - 3601;
+                let seat = game.current_seat;
+                game.apply(GameCommand::System(SystemMessage::TimeOut { seat }), NOW)
+                    .unwrap()
+            } else {
+                send(&mut game, GameMessage::Resign { seat: 2 }).unwrap()
+            };
+            assert_eq!(applied.finished, None, "two seats play on");
+            pass_without_ending(&mut game, 2);
+            assert_eq!(
+                pass(&mut game).finished,
+                Some(Finish::Played),
+                "the sixth pass, timed out: {timed_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_scoreless_count_survives_a_save_and_a_reload() {
+        let mut game = started(2);
+        // A placement first, so that the value to keep is not the 0 a game
+        // starts with.
+        place_opening(&mut game);
+        pass_without_ending(&mut game, 3);
+
+        let json = crate::persistence::snapshot_json(&game);
+        let mut game = crate::persistence::session_from_snapshot_json(&json).unwrap();
+
+        pass_without_ending(&mut game, 2);
+        assert_eq!(pass(&mut game).finished, Some(Finish::Played));
+    }
+
     #[test]
     fn an_exchange_keeps_the_rack_and_the_bag_the_same_size_and_moves_the_turn() {
         let mut game = started(2);

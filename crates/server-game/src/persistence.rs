@@ -159,8 +159,9 @@ struct PersistedGame {
     // those, same pattern as `creator_player_id`.
     #[serde(default)]
     messages: Vec<ChatMessageRecord>,
-    #[serde(default)]
-    consecutive_scoreless_turns: u8,
+    // Required: read as 0, a missing value would count every turn taken as
+    // scoreless and end the game early.
+    last_scoring_turn: i64,
     #[serde(default = "default_move_time_limit_seconds")]
     move_time_limit_seconds: u64,
     // Defaults to "now" rather than e.g. "0" — an old snapshot predating
@@ -345,7 +346,7 @@ pub(crate) fn snapshot_json(session: &GameSession) -> String {
         seats: session.seats().iter().map(PersistedSeat::from).collect(),
         moves: session.moves.clone(),
         messages: session.messages.clone(),
-        consecutive_scoreless_turns: session.consecutive_scoreless_turns,
+        last_scoring_turn: session.last_scoring_turn(),
         move_time_limit_seconds: session.move_time_limit_seconds,
         turn_started_at: session.turn_started_at,
         started_at: session.started_at,
@@ -733,7 +734,7 @@ fn session_from_snapshot_json_with(
         seats,
         moves: persisted.moves,
         messages: persisted.messages,
-        consecutive_scoreless_turns: persisted.consecutive_scoreless_turns,
+        last_scoring_turn: persisted.last_scoring_turn,
         move_time_limit_seconds: persisted.move_time_limit_seconds,
         turn_started_at: persisted.turn_started_at,
         started_at: persisted.started_at,
