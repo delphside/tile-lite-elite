@@ -863,13 +863,13 @@ fn mirror_positions(x: u8, y: u8) -> [(u8, u8); 4] {
     [(x, y), (max - x, y), (x, max - y), (max - x, max - y)]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TilePlacement {
     pub offset: u8,
     pub tile: Tile,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveCandidate {
     pub start: Position,
     pub direction: Direction,

@@ -7,10 +7,9 @@ use std::net::SocketAddr;
 use api::Reason;
 use api::{
     AdminGameSummaryDto, AdminResetPasswordRequest, ApiError, ChangePasswordRequest,
-    CreateGameRequest, GameActionRequest, GameEventDto, GameInvitationDto, InvitationStatus,
-    InvitePlayerRequest, LoginPlayerRequest, PlayerActionDto, PlayerDto, PlayerSessionDto,
-    PostChatMessageRequest, PreviewMoveRequest, RegisterPlayerRequest, RequestPasswordResetRequest,
-    ResetPasswordRequest, StartGameRequest, SwapSeatsRequest, ValidateSessionRequest,
+    CreateGameRequest, GameInvitationDto, InvitationStatus, LoginPlayerRequest, PlayerDto,
+    PlayerSessionDto, PreviewMoveRequest, RegisterPlayerRequest, RequestPasswordResetRequest,
+    ResetPasswordRequest, ValidateSessionRequest,
 };
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, Path, Query, Request, State, WebSocketUpgrade};
@@ -20,18 +19,19 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use sqlx::{Pool, Sqlite};
-use tokio::sync::{RwLock, Semaphore, broadcast};
+use tokio::sync::{RwLock, Semaphore};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
+use crate::game_state::Viewer;
 use crate::game_state::{
-    EngineRegistry, GameSession, ParticipantState, ViewerAccess, attach_invitation_status,
-    move_candidate_from_dto, now_unix_seconds, redact_game_state, resolve_viewer_access,
-    tile_from_dto,
+    ApplyError, EngineRegistry, GameCommand, GameEvent, GameSession, Invitation, Refusal, Resolved,
+    Seat, SeatState, SystemMessage, ViewerAccess, now_unix_seconds, resolve_viewer_access,
 };
 use crate::persistence;
 use crate::stats;
+use game_wire::{GameMessage, PlayerId, SeatId};
 use rules_shared::format_move_error;
 
 // Handler modules split out of what was once one ~8.6k-line file. Each
@@ -40,15 +40,18 @@ use rules_shared::format_move_error;
 // together. See docs/1.2-components-and-interactions.md.
 mod admin;
 mod auth;
+mod bot_list;
+mod bots;
 mod catalog;
 mod common;
 pub(crate) mod error;
 mod events;
+mod game_service;
 mod games;
 mod invitations;
+mod messages;
 mod metrics;
 mod ratings;
-mod roster;
 mod routes;
 mod scheduler;
 mod scheduler_jobs;
@@ -60,15 +63,41 @@ mod tests;
 #[cfg(test)]
 mod tests_account_lifecycle;
 #[cfg(test)]
+mod tests_bot_accounts;
+#[cfg(test)]
+mod tests_bots;
+#[cfg(test)]
+mod tests_display_names;
+#[cfg(test)]
+mod tests_engine_limit;
+#[cfg(test)]
 mod tests_errors;
+#[cfg(test)]
+mod tests_event_stream;
+#[cfg(test)]
+mod tests_game_list;
+#[cfg(test)]
+mod tests_game_lock;
+#[cfg(test)]
+mod tests_game_service;
 #[cfg(test)]
 mod tests_hardening;
 #[cfg(test)]
+mod tests_lifecycle;
+#[cfg(test)]
+mod tests_messages;
+#[cfg(test)]
 mod tests_metrics;
+#[cfg(test)]
+mod tests_rating_editions;
+#[cfg(test)]
+mod tests_rename;
 #[cfg(test)]
 mod tests_retirement;
 #[cfg(test)]
 mod tests_routes;
+#[cfg(test)]
+mod tests_send;
 mod throttle;
 
 use self::admin::*;
@@ -77,29 +106,46 @@ use self::catalog::*;
 use self::common::*;
 use self::error::*;
 use self::events::*;
+use self::game_service::*;
 use self::games::*;
 use self::invitations::*;
+use self::messages::*;
 use self::ratings::*;
-use self::roster::*;
 use self::sweeps_capacity::*;
 use self::sweeps_game::*;
 
+pub use self::bot_list::{BOTS_SETTING, BotList, BotListError, ListedBot};
 pub use self::scheduler_jobs::spawn_scheduler;
 pub use self::support_mail::SupportMailConfig;
+
+pub use self::game_service::{GameGuard, GameHandle, GameReadGuard};
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Pool<Sqlite>,
-    pub games: Arc<RwLock<HashMap<String, GameSession>>>,
-    pub events: broadcast::Sender<GameEventDto>,
-    /// The id of each game deleted, by the admin or the sweep, so a WebSocket
-    /// open on it can close with 4404 rather than sit silent for a game that
-    /// no longer exists.
-    pub(crate) deleted_games: broadcast::Sender<String>,
+    /// Every game in memory, each behind its own lock.
+    ///
+    /// **Lock order is map, then game.** The map's lock is held only to find,
+    /// insert or remove an entry (`game_handle`, `insert_game`,
+    /// `retire_game` in the service) and never across an `.await` on a game, so no task can
+    /// wait on a game while holding the map. That is what lets the deleter
+    /// remove an entry while it holds the game's lock (`retire_game` in the service), the one
+    /// place a game's lock is held when the map's is taken. No task holds two
+    /// games' locks at once.
+    pub(crate) games: Arc<RwLock<HashMap<String, GameHandle>>>,
+    /// Each game's `watch` channel (71-06, *How the Event stream uses
+    /// watch*), by game ID: made with the game ([`AppState::insert_game`], and
+    /// at start-up for the games loaded), closed with a `Removed` value when
+    /// the game is deleted ([`delete_game`]). Held under a plain mutex, never
+    /// across an `.await`, so it sits outside the map-then-game lock order.
+    pub(crate) feeds: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<Feed>>>>,
     /// Set when the server begins to stop, so each open WebSocket can say
     /// *going away* (1001) rather than vanish. See `begin_shutdown`.
     pub(crate) shutdown: tokio::sync::watch::Sender<bool>,
     pub engines: EngineRegistry,
+    /// The bots the server runs, each with the account it plays as
+    /// (`TILE_LITE_ELITE_BOTS`, 71-06b), resolved when the state is made.
+    pub bot_list: Arc<BotList>,
     /// Where the web client is actually served from — needed server-side
     /// only for building an absolute link into a password-reset email
     /// (`{public_base_url}/reset-password?token=...`). Everything else the
@@ -125,12 +171,17 @@ pub struct AppState {
     /// A semaphore rather than a smaller pool: engine search shares that
     /// pool, and each workload wants its own bound. See `engine_limit`.
     pub hash_limit: Arc<Semaphore>,
-    /// How many engine move searches may run at once. `run_engine_turns`
-    /// already bounds a single search's *duration* with `tokio::time::timeout`,
-    /// but nothing bounded how many ran together: ten concurrent games meant
-    /// ten blocking threads competing for two cores, and a bot harness (#10)
-    /// makes that the normal case rather than the unlucky one.
+    /// How many engine move searches may run at once. Every bot takes a permit
+    /// before its search starts (`bots`, 71-06): without a bound, ten
+    /// concurrent games meant ten blocking threads competing for two cores, and
+    /// a bot harness (#10) makes that the normal case rather than the unlucky
+    /// one.
     pub engine_limit: Arc<Semaphore>,
+    /// How long a search gets once it holds a permit (`ENGINE_TURN_TIMEOUT`);
+    /// a field so a test can shorten it.
+    pub(crate) engine_turn_timeout: Duration,
+    /// The seats with a bot running (`bots`).
+    pub(crate) bots: Arc<bots::RunningBots>,
     /// When each scheduled job (#400) last completed a pass, and how many
     /// items on that pass errored. Empty until `spawn_scheduler` runs a job
     /// for the first time — read by `admin_scheduler_health`, never written
@@ -144,6 +195,10 @@ pub struct AppState {
     /// `admin_metrics`. In the state and not a `static`, so each test has its
     /// own.
     pub(crate) metrics: Arc<metrics::Metrics>,
+    /// Errors the next saves fail with, one for each, in order: a test's way
+    /// to fail a save the database would not (D69).
+    #[cfg(test)]
+    pub(crate) save_failures: Arc<std::sync::Mutex<std::collections::VecDeque<sqlx::Error>>>,
 }
 
 /// Read a concurrency limit from the environment, falling back to a default
@@ -158,26 +213,76 @@ fn concurrency_from_env(var: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Why the server could not be made: the database, or the list of bots.
+#[derive(Debug)]
+pub enum StartError {
+    Database(sqlx::Error),
+    /// `TILE_LITE_ELITE_BOTS` names what cannot be run; the error names the
+    /// setting.
+    BotList(BotListError),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => write!(f, "the database could not be opened: {error}"),
+            Self::BotList(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+impl From<sqlx::Error> for StartError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<BotListError> for StartError {
+    fn from(error: BotListError) -> Self {
+        Self::BotList(error)
+    }
+}
+
 impl AppState {
+    /// The server, with its bots from `TILE_LITE_ELITE_BOTS`.
     pub async fn new(
         database_url: &str,
         public_base_url: String,
         email: crate::email::EmailConfig,
-    ) -> Result<Self, sqlx::Error> {
+    ) -> Result<Self, StartError> {
+        let bots = std::env::var(BOTS_SETTING).ok();
+        Self::new_with_bots(database_url, public_base_url, email, bots.as_deref()).await
+    }
+
+    /// [`AppState::new`] with the setting's value given, which a test uses
+    /// rather than the process's environment. A list that cannot be run is
+    /// refused here, so the server does not start (71-06b, G4).
+    pub async fn new_with_bots(
+        database_url: &str,
+        public_base_url: String,
+        email: crate::email::EmailConfig,
+        bots: Option<&str>,
+    ) -> Result<Self, StartError> {
         let db = persistence::connect(database_url).await?;
         let schema_version = persistence::applied_schema_version(&db).await?;
         let engines = EngineRegistry::default();
         persistence::upsert_engine_profiles(&db, &engines.metadata()).await?;
+        let bot_list = Arc::new(BotList::resolve(bots, &db, &engines).await?);
 
         let mut games = HashMap::new();
         for id in persistence::list_game_ids(&db).await? {
             if let Some(game) = persistence::load_game(&db, &id).await? {
-                games.insert(id, game);
+                games.insert(id, GameHandle::new(game));
             }
         }
 
-        let (events, _) = broadcast::channel(64);
-        let (deleted_games, _) = broadcast::channel(16);
+        let feeds = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        for id in games.keys() {
+            events::open_feed(&feeds, id);
+        }
+
         let (shutdown, _) = tokio::sync::watch::channel(false);
 
         // Defaults sized for the production VM: 2 CPUs, ~438 MB free. Four
@@ -196,19 +301,77 @@ impl AppState {
         Ok(Self {
             db,
             games: Arc::new(RwLock::new(games)),
-            events,
-            deleted_games,
+            feeds,
             shutdown,
             engines,
+            bot_list,
             public_base_url,
             email,
             schema_version,
             hash_limit,
             engine_limit,
+            engine_turn_timeout: bots::ENGINE_TURN_TIMEOUT,
+            bots: Arc::default(),
             scheduler_health: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             support_mail: None,
             metrics: Arc::new(metrics::Metrics::new()),
+            #[cfg(test)]
+            save_failures: Arc::default(),
         })
+    }
+
+    /// The game's handle, found under the map's lock and returned with the
+    /// lock released. The game is not locked, and may be deleted before it
+    /// is: take it through `read_saved_game`, or the service's `read_saved`
+    /// or `submit`.
+    pub(crate) async fn game_handle(&self, game_id: &str) -> Option<GameHandle> {
+        self.games.read().await.get(game_id).cloned()
+    }
+
+    /// Every game's handle, for a pass that visits the games one at a time.
+    pub(crate) async fn game_handles(&self) -> Vec<GameHandle> {
+        self.games.read().await.values().cloned().collect()
+    }
+
+    /// Locks the game for writing, or `None` where there is no such game: not
+    /// in the map, or deleted while this task waited for its lock.
+    #[cfg(test)]
+    pub(crate) async fn lock_game(&self, game_id: &str) -> Option<GameGuard> {
+        game_service::lock_handle_for_test(self.game_handle(game_id).await?).await
+    }
+
+    /// Locks the game for reading, as it is stored: `Ok(None)` where there is
+    /// no such game (see `lock_game`), and **503 where the game is stuck**
+    /// (71-03, D69). A game a failed save left `unsaved` is reloaded first,
+    /// under its write lock, so a reader never sees a change that did not
+    /// happen; if the reload fails too the reader is told to try again, and
+    /// never given the in-memory game, which is ahead of the database. For a
+    /// path that changes nothing; every reader of a game comes through here or
+    /// [`game_service::read_saved`].
+    pub(crate) async fn read_saved_game(
+        &self,
+        game_id: &str,
+    ) -> Result<Option<GameReadGuard>, ApiProblem> {
+        match self.game_handle(game_id).await {
+            Some(handle) => game_service::read_saved(self, handle).await,
+            None => Ok(None),
+        }
+    }
+
+    /// `read_saved_game` for a test that expects the game to be there and
+    /// readable.
+    #[cfg(test)]
+    pub(crate) async fn read_game(&self, game_id: &str) -> Option<GameReadGuard> {
+        self.read_saved_game(game_id).await.ok().flatten()
+    }
+
+    /// Puts a new game in the map, and returns its handle.
+    pub(crate) async fn insert_game(&self, game: GameSession) -> GameHandle {
+        let id = game.id.clone();
+        events::open_feed(&self.feeds, &id);
+        let handle = GameHandle::new(game);
+        self.games.write().await.insert(id, handle.clone());
+        handle
     }
 
     /// Tells every open WebSocket the server is stopping: each closes with
@@ -230,6 +393,30 @@ impl AppState {
         self.support_mail = config.map(|config| Arc::new(support_mail::SupportMail::new(config)));
         self
     }
+}
+
+/// The one way a game is deleted, shared by the admin route and the sweep.
+/// Deletes its rows, then retires it from memory, under the game's write lock,
+/// so a save already in progress finishes first and a later message finds the
+/// flag. **It is also what tells the game's subscribers**: it closes the game's
+/// channel with `Removed` once the game is gone, so a caller does not. `Ok(false)` where the
+/// database has no such game, which leaves the map as it was and sends
+/// nothing. A failed delete leaves the game live.
+pub(crate) async fn delete_game(state: &AppState, game_id: &str) -> Result<bool, sqlx::Error> {
+    Ok(delete_game_unless(state, game_id, false).await? == Deletion::Deleted)
+}
+
+pub(crate) use game_service::delete_game_unless;
+
+/// What deleting a game came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Deletion {
+    Deleted,
+    /// The database has no such game.
+    NoSuchGame,
+    /// The game is `Active` and the caller refuses to delete one in play
+    /// (ADM-2): nothing was changed.
+    InPlay,
 }
 
 pub fn build_router(state: AppState) -> Router {

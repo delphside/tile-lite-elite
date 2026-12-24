@@ -24,89 +24,44 @@ use super::*;
 /// watching expire. Persists and broadcasts every game it changes, and
 /// returns how many of those saves or lookups failed, for R5's health
 /// numbers; a failure is still logged at its own call site exactly as
-/// before. Then spawns `play_engine_turns_after_retirement` for each game
-/// that plays on, whose failures are logged but not counted here, since
-/// they happen after the pass has returned.
+/// before.
 pub(crate) async fn expire_overdue_turns(state: &AppState) -> u64 {
-    // Named `retired` rather than `finished` because retiring a seat is not
-    // the same as ending the game: `apply_move_timeout` returns true whenever
-    // it takes a seat, and `handle_seat_exit` only finishes the game once at
-    // most one seat is still playing. With three or more, the others play on.
-    let mut retired = Vec::new();
     let mut errored = 0u64;
 
-    // One game's write lock at a time, not the whole map for the whole
-    // pass — the same pattern `games::start_game` already uses around its
-    // own single `save_game` call. Held across `save_game`'s await either
-    // way (matching that precedent), but no longer accumulates across
-    // every retiring game in one pass: a burst of several overdue turns
-    // no longer blocks every other handler touching `state.games` for the
-    // cumulative time of every save in it, only for one game's at a time.
-    let game_ids: Vec<String> = state.games.read().await.keys().cloned().collect();
-    for game_id in game_ids {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(&game_id) else {
-            continue;
-        };
-        // Unconditional, before anything that could panic — a game that
-        // never qualifies for retirement leaves no other trace, and
-        // HashMap's iteration order isn't reproducible from outside the
-        // process, so this is what tells a reader which game a panic
-        // interrupted rather than only which one last succeeded.
-        tracing::debug!(game_id = %game.id, "examining for overdue-turn retirement");
-        if game.apply_move_timeout() {
-            tracing::info!(game_id = %game.id, seat = game.current_seat, "seat auto-retired for exceeding the move time limit");
-            if let Err(error) = persistence::save_game(&state.db, game).await {
-                tracing::error!(game_id = %game.id, %error, "failed to persist timeout retirement");
-                errored += 1;
+    // One game's lock at a time, never the map's for the pass. Held across the
+    // save's await, but it does not accumulate across every retiring game in
+    // one pass: a burst of several overdue turns blocks requests on each game
+    // for that game's save only, and no other game's at all.
+    for handle in state.game_handles().await {
+        let result = submit_if_handle(state, handle, |game| {
+            // Unconditional, before anything that could panic — a game that
+            // never qualifies for retirement leaves no other trace, and
+            // HashMap's iteration order isn't reproducible from outside the
+            // process, so this is what tells a reader which game a panic
+            // interrupted rather than only which one last succeeded.
+            tracing::debug!(game_id = %game.id, "examining for overdue-turn retirement");
+            Ok(Some(Submission::new(GameCommand::System(
+                SystemMessage::TimeOut {
+                    seat: game.current_seat,
+                },
+            ))))
+        })
+        .await;
+        match result {
+            // Retiring a seat is not the same as ending the game: `apply`
+            // accepts a `TimeOut` whenever a turn is overdue, and
+            // `handle_seat_exit` only finishes the game once at most one seat
+            // is still playing. The Game service has saved, logged and
+            // published it as the change it was.
+            Ok(Some(_)) => {
+                tracing::info!("a seat was auto-retired for exceeding the move time limit");
             }
-            retired.push(game.to_dto());
+            // Not overdue, or not active: the usual answer for a game that
+            // needs nothing.
+            Ok(None) | Err(SubmitError::Refused(_)) => {}
+            // Logged by the service, which says which game.
+            Err(SubmitError::Problem(_)) => errored += 1,
         }
-    }
-    for dto in &mut retired {
-        if let Err(error) = stats::attach_current_ratings(&state.db, dto).await {
-            tracing::error!(game_id = %dto.id, %error, "failed to read current ratings after timeout retirement");
-            errored += 1;
-        }
-    }
-    // Always a no-op — a timeout never moves rating (see
-    // `stats::settle_ratings`) — kept for consistency with every other
-    // place a Finished game's DTO goes out.
-    for dto in &mut retired {
-        if let Err(error) = stats::attach_rating_deltas(&state.db, dto).await {
-            tracing::error!(game_id = %dto.id, %error, "failed to read rating deltas after timeout retirement");
-            errored += 1;
-        }
-    }
-    // The same conditional every other exit path uses — see
-    // `roster::force_resign_seat`, which retires a seat the same way and
-    // documents the pattern. Announcing a finish for a game still being
-    // played tells the remaining players it is over.
-    let mut still_active = Vec::new();
-    for dto in retired {
-        let event = if dto.status == api::GameStatus::Finished {
-            GameEventDto::GameFinished { game: dto }
-        } else {
-            still_active.push(dto.id.clone());
-            GameEventDto::StateUpdated { game: dto }
-        };
-        let _ = state.events.send(event);
-    }
-    // A game that plays on may now have an engine on turn. Spawned rather
-    // than awaited: `run_engine_turns` paces each engine turn, and a game
-    // left with only engines plays out to its end, which on this tier would
-    // hold up the next pass and every other game's timeout behind it.
-    for game_id in still_active {
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Err(error) = play_engine_turns_after_retirement(&state, &game_id).await {
-                tracing::error!(
-                    game_id,
-                    ?error,
-                    "failed to play engine turns after timeout retirement"
-                );
-            }
-        });
     }
     errored
 }
@@ -125,7 +80,7 @@ pub(crate) const REMINDER_MIN_TIME_LIMIT_SECONDS: u64 = 24 * 60 * 60;
 /// exceeds a day, and emails the seat on turn once its remaining time
 /// drops to a third of that limit (e.g. 24h remaining on the default 72h
 /// limit). Fires at most once per turn, tracked via
-/// `ParticipantState::reminder_sent_turn`, and only for claimed human
+/// `Seat::reminder_sent_turn`, and only for claimed human
 /// seats — engines never run out the clock in a way anyone needs telling
 /// about, and an unclaimed seat has no one to email. Returns how many
 /// persists or lookups failed on this pass, for R5's health numbers; a
@@ -142,53 +97,57 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
     let mut reminders = Vec::new();
     let mut errored = 0u64;
 
-    // One game's write lock at a time — see the matching comment in
+    // One game's lock at a time — see the matching comment in
     // `expire_overdue_turns`.
-    let game_ids: Vec<String> = state.games.read().await.keys().cloned().collect();
-    for game_id in game_ids {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(&game_id) else {
-            continue;
-        };
-        // Unconditional, before anything that could panic — see the
-        // matching comment in `expire_overdue_turns`.
-        tracing::debug!(game_id = %game.id, "examining for a move-time reminder");
-        if game.move_time_limit_seconds <= REMINDER_MIN_TIME_LIMIT_SECONDS {
-            continue;
+    for handle in state.game_handles().await {
+        let mut found = None;
+        let result = submit_if_handle(state, handle, |game| {
+            // Unconditional, before anything that could panic — see the
+            // matching comment in `expire_overdue_turns`.
+            tracing::debug!(game_id = %game.id, "examining for a move-time reminder");
+            if game.move_time_limit_seconds <= REMINDER_MIN_TIME_LIMIT_SECONDS {
+                return Ok(None);
+            }
+            let Some(remaining) = game.seconds_remaining_on_turn() else {
+                return Ok(None);
+            };
+            if remaining * REMINDER_REMAINING_FRACTION > game.move_time_limit_seconds {
+                return Ok(None);
+            }
+            let seat = game.current_seat;
+            let turn_number = game.turn();
+            let Some(participant) = game.seats().get(seat as usize) else {
+                return Ok(None);
+            };
+            if participant.kind != api::SeatKind::Human
+                || participant.reminder_sent_turn == Some(turn_number)
+            {
+                return Ok(None);
+            }
+            let Some(player_id) = participant.holder().map(str::to_string) else {
+                return Ok(None);
+            };
+            found = Some(Reminder {
+                game_id: game.id.clone(),
+                seat,
+                player_id,
+                display_name: participant.display_name.clone(),
+                remaining_seconds: remaining,
+            });
+            // Recorded in the game so it is not sent twice; moves no version, as
+            // no client is shown anything.
+            Ok(Some(Submission::new(GameCommand::System(
+                SystemMessage::ReminderSent { seat },
+            ))))
+        })
+        .await;
+        match (result, found) {
+            (Ok(Some(_)), Some(reminder)) => reminders.push(reminder),
+            // A reminder that could not be recorded is not sent: it would go
+            // again at the next pass.
+            (Err(SubmitError::Problem(_)), _) => errored += 1,
+            _ => {}
         }
-        let Some(remaining) = game.seconds_remaining_on_turn() else {
-            continue;
-        };
-        if remaining * REMINDER_REMAINING_FRACTION > game.move_time_limit_seconds {
-            continue;
-        }
-        let seat = game.current_seat;
-        let turn_number = game.turn_number;
-        let Some(participant) = game.participants.get_mut(seat as usize) else {
-            continue;
-        };
-        if participant.kind != api::SeatKind::Human
-            || participant.reminder_sent_turn == Some(turn_number)
-        {
-            continue;
-        }
-        let Some(player_id) = participant.player_id.clone() else {
-            continue;
-        };
-        participant.reminder_sent_turn = Some(turn_number);
-        let display_name = participant.display_name.clone();
-
-        if let Err(error) = persistence::save_game(&state.db, game).await {
-            tracing::error!(game_id = %game.id, %error, "failed to persist move-time reminder flag");
-            errored += 1;
-        }
-        reminders.push(Reminder {
-            game_id: game.id.clone(),
-            seat,
-            player_id,
-            display_name,
-            remaining_seconds: remaining,
-        });
     }
 
     for reminder in reminders {
@@ -208,9 +167,13 @@ pub(crate) async fn send_move_time_reminders(state: &AppState) -> u64 {
         // every other caller of the `email` module this one counts it:
         // this is a scheduled job reporting through R5's health numbers,
         // not a request that must succeed regardless of Resend.
+        // A bot has no address, and it is no one to remind.
+        let Some(address) = player.email() else {
+            continue;
+        };
         let sent = crate::email::send_move_time_reminder(
             &state.email,
-            &player.email,
+            address,
             &player.id,
             &reminder.display_name,
             &format_duration_days_hours(reminder.remaining_seconds),
@@ -243,51 +206,28 @@ pub(crate) fn format_duration_days_hours(total_seconds: u64) -> String {
 
 /// Same as `expire_overdue_turns` but scoped to one game — cheaper for
 /// handlers that already know which game they care about.
+///
+/// Every `GET /games/{id}` and every move comes through here, so it looks
+/// under a read guard first and takes the write guard only for a game whose
+/// turn is overdue. The guard is dropped and the game locked again, which
+/// finds `deleted` anew, and `apply` checks the clock again.
 pub(crate) async fn expire_overdue_turn(state: &AppState, game_id: &str) {
-    let mut finished = {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(game_id) else {
-            return;
-        };
-        if !game.apply_move_timeout() {
-            return;
-        }
+    match state.read_saved_game(game_id).await {
+        Ok(Some(game)) if game.is_turn_overdue() => {}
+        _ => return,
+    }
+    let result = submit_if(state, game_id, |game| {
+        Ok(Some(Submission::new(GameCommand::System(
+            SystemMessage::TimeOut {
+                seat: game.current_seat,
+            },
+        ))))
+    })
+    .await;
+    if let Ok(Some(_)) = result {
         tracing::info!(
             game_id,
-            seat = game.current_seat,
             "seat auto-retired for exceeding the move time limit"
-        );
-        if let Err(error) = persistence::save_game(&state.db, game).await {
-            tracing::error!(game_id, %error, "failed to persist timeout retirement");
-        }
-        game.to_dto()
-    };
-    if let Err(error) = stats::attach_current_ratings(&state.db, &mut finished).await {
-        tracing::error!(game_id, %error, "failed to read current ratings after timeout retirement");
-    }
-    // Always a no-op — a timeout never moves rating (see
-    // `stats::settle_ratings`) — kept for consistency with every other
-    // place a Finished game's DTO goes out.
-    if let Err(error) = stats::attach_rating_deltas(&state.db, &mut finished).await {
-        tracing::error!(game_id, %error, "failed to read rating deltas after timeout retirement");
-    }
-    // The same conditional as `expire_overdue_turns`: with three or more
-    // seats the others play on, and a finish announced for them would tell
-    // them the game is over.
-    let still_active = finished.status != api::GameStatus::Finished;
-    let event = if still_active {
-        GameEventDto::StateUpdated { game: finished }
-    } else {
-        GameEventDto::GameFinished { game: finished }
-    };
-    let _ = state.events.send(event);
-    // Awaited, unlike the sweep's: this runs inside a request, as every
-    // handler's own `run_engine_turns` does.
-    if still_active && let Err(error) = play_engine_turns_after_retirement(state, game_id).await {
-        tracing::error!(
-            game_id,
-            ?error,
-            "failed to play engine turns after timeout retirement"
         );
     }
 }

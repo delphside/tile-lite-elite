@@ -3,14 +3,16 @@
 //!
 //! Each test here was shown red before the check it covers existed.
 
+use super::tests_send::*;
 use super::*;
 use crate::app::tests::{
     create_claimed_game_and_second_player, create_test_state, read_json, register_player,
     send_empty, send_empty_auth, send_json_auth, test_database_url,
 };
+use api::game::{GameStateDto, GameSummaryDto, InvitationDto, SeatDto, SeatStateDto};
 use api::{
-    CreateSeatRequest, DirectionDto, GameStateDto, GameSummaryDto, MoveCandidateDto, PositionDto,
-    SeatClaim, SeatKind, TileDto, TilePlacementDto,
+    CreateSeatRequest, DirectionDto, MoveCandidateDto, PositionDto, SeatClaim, SeatKind, TileDto,
+    TilePlacementDto,
 };
 use axum::http::Method;
 
@@ -47,64 +49,36 @@ async fn nobody_may_act_for_an_engine_seat() {
     let app = build_router_for_test().await;
     let (alice, mallory, created) =
         create_claimed_game_and_second_player(app.clone(), SeatKind::Engine).await;
-    let started = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/games/{}/start", created.id),
-        Some(&alice.session_token),
-        &StartGameRequest::default(),
-    )
-    .await;
+    let started = send_start(app.clone(), &alice.session_token, &created.id).await;
     assert_eq!(started.status(), StatusCode::OK);
 
-    let resign_engine = GameActionRequest {
-        seat_number: 1,
-        action: PlayerActionDto::Resign,
-    };
-    let actions = format!("/games/{}/actions", created.id);
-
-    let anonymous = send_json_auth(app.clone(), Method::POST, &actions, None, &resign_engine).await;
+    let anonymous = send_message(
+        app.clone(),
+        None,
+        &created.id,
+        api::game::GameMessageDto::Resign { seat: 1 },
+    )
+    .await;
     assert_eq!(
         anonymous.status(),
         StatusCode::UNAUTHORIZED,
         "no session at all"
     );
 
-    let other = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &actions,
-        Some(&mallory.session_token),
-        &resign_engine,
-    )
-    .await;
+    let other = send_resign(app.clone(), &mallory.session_token, &created.id, 1).await;
     assert_eq!(
         other.status(),
         StatusCode::FORBIDDEN,
         "a player not in the game"
     );
 
-    let creator = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &actions,
-        Some(&alice.session_token),
-        &resign_engine,
-    )
-    .await;
+    let creator = send_resign(app.clone(), &alice.session_token, &created.id, 1).await;
     assert_eq!(creator.status(), StatusCode::FORBIDDEN, "even the creator");
 
-    let no_such_seat = send_json_auth(
-        app.clone(),
-        Method::POST,
-        &actions,
-        Some(&alice.session_token),
-        &GameActionRequest {
-            seat_number: 9,
-            action: PlayerActionDto::Resign,
-        },
-    )
-    .await;
+    // A play message for a seat the game does not have is answered as one for a
+    // seat the caller does not hold, 403 `NOT_YOUR_SEAT` (4.4.3): the caller
+    // holds no such seat, and the answer says nothing of which seats exist.
+    let no_such_seat = send_resign(app.clone(), &alice.session_token, &created.id, 9).await;
     assert_eq!(
         no_such_seat.status(),
         StatusCode::FORBIDDEN,
@@ -146,20 +120,13 @@ async fn nobody_may_act_for_an_engine_seat() {
 
 /// A move's values are checked where they arrive. Each of these would reach
 /// the rules engine as a number it cannot index with, and the answer has to
-/// be a refusal, not a crash while the games lock is held.
+/// be a refusal, not a crash while the game's lock is held.
 #[tokio::test]
 async fn a_malformed_move_is_refused_at_the_boundary() {
     let app = build_router_for_test().await;
     let (alice, _mallory, created) =
         create_claimed_game_and_second_player(app.clone(), SeatKind::Engine).await;
-    send_json_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/games/{}/start", created.id),
-        Some(&alice.session_token),
-        &StartGameRequest::default(),
-    )
-    .await;
+    send_start(app.clone(), &alice.session_token, &created.id).await;
 
     let cases: Vec<(&str, MoveCandidateDto)> = vec![
         ("a letter outside the alphabet", one_tile("Ñ", 7, 7, 0)),
@@ -223,17 +190,7 @@ async fn a_malformed_move_is_refused_at_the_boundary() {
             "preview of {why} should be refused as malformed"
         );
 
-        let action = send_json_auth(
-            app.clone(),
-            Method::POST,
-            &format!("/games/{}/actions", created.id),
-            Some(&alice.session_token),
-            &GameActionRequest {
-                seat_number: 0,
-                action: PlayerActionDto::Place { candidate },
-            },
-        )
-        .await;
+        let action = send_place(app.clone(), &alice.session_token, &created.id, 0, candidate).await;
         assert_eq!(
             action.status(),
             StatusCode::BAD_REQUEST,
@@ -241,19 +198,14 @@ async fn a_malformed_move_is_refused_at_the_boundary() {
         );
     }
 
-    let exchange = send_json_auth(
+    let exchange = send_exchange(
         app.clone(),
-        Method::POST,
-        &format!("/games/{}/actions", created.id),
-        Some(&alice.session_token),
-        &GameActionRequest {
-            seat_number: 0,
-            action: PlayerActionDto::Exchange {
-                tiles: vec![TileDto::Letter {
-                    letter: "Ñ".to_string(),
-                }],
-            },
-        },
+        &alice.session_token,
+        &created.id,
+        0,
+        vec![TileDto::Letter {
+            letter: "Ñ".to_string(),
+        }],
     )
     .await;
     assert_eq!(
@@ -317,42 +269,24 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
         .await,
     )
     .await;
+    let emails = |seats: &[SeatDto]| -> Vec<Option<String>> {
+        seats
+            .iter()
+            .map(|seat| match &seat.state {
+                SeatStateDto::Invited {
+                    invitation: InvitationDto::Email { address, .. },
+                } => address.clone(),
+                _ => None,
+            })
+            .collect()
+    };
     assert!(
-        created.participants[2].invited_email.is_some(),
+        emails(&created.seats)[2].is_some(),
         "the creator sees the address on the game they just made"
     );
 
-    let emails = |participants: &[api::ParticipantDto]| -> Vec<Option<String>> {
-        participants
-            .iter()
-            .map(|p| p.invited_email.clone())
-            .collect()
-    };
-
-    let bobs_list: Vec<GameSummaryDto> = read_json(
-        send_empty_auth(app.clone(), Method::GET, "/games", Some(&bob.session_token)).await,
-    )
-    .await;
-    let open = bobs_list
-        .iter()
-        .find(|summary| summary.id == created.id)
-        .expect("the open seat puts the game on Bob's list");
-    assert!(
-        emails(&open.participants).iter().all(Option::is_none),
-        "browsing an open seat shows no addresses: {:?}",
-        emails(&open.participants)
-    );
-
-    let accepted = send_empty_auth(
-        app.clone(),
-        Method::POST,
-        &format!(
-            "/invitations/{}/accept",
-            open.invitation_id.as_deref().expect("an open invitation")
-        ),
-        Some(&bob.session_token),
-    )
-    .await;
+    // Bob takes the open seat; a stranger is not shown the game before.
+    let accepted = send_accept(app.clone(), &bob.session_token, &created.id, 1).await;
     assert_eq!(accepted.status(), StatusCode::OK);
 
     let bobs_view: GameStateDto = read_json(
@@ -366,9 +300,9 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
     )
     .await;
     assert!(
-        emails(&bobs_view.participants).iter().all(Option::is_none),
+        emails(&bobs_view.seats).iter().all(Option::is_none),
         "a seated opponent sees no addresses: {:?}",
-        emails(&bobs_view.participants)
+        emails(&bobs_view.seats)
     );
 
     let bobs_list: Vec<GameSummaryDto> = read_json(
@@ -380,9 +314,9 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
         .find(|summary| summary.id == created.id)
         .expect("Bob is seated now");
     assert!(
-        emails(&seated.participants).iter().all(Option::is_none),
-        "nor in the list once seated: {:?}",
-        emails(&seated.participants)
+        emails(&seated.seats).iter().all(Option::is_none),
+        "nor in the list: {:?}",
+        emails(&seated.seats)
     );
 
     let alices_view: GameStateDto = read_json(
@@ -396,7 +330,7 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
     )
     .await;
     assert_eq!(
-        alices_view.participants[2].invited_email.as_deref(),
+        emails(&alices_view.seats)[2].as_deref(),
         Some("carol@example.com"),
         "the creator still does"
     );
@@ -408,7 +342,7 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
         .find(|summary| summary.id == created.id)
         .expect("Alice's own game");
     assert_eq!(
-        own.participants[2].invited_email.as_deref(),
+        emails(&own.seats)[2].as_deref(),
         Some("carol@example.com"),
         "in the list as well"
     );

@@ -97,8 +97,10 @@ impl KeyExtractor for ClientAddress {
             .headers()
             .get("x-forwarded-for")
             .and_then(|value| value.to_str().ok())
-            // Left-most is the original client; Caddy appends, so anything
-            // after the first entry is a proxy in the chain.
+            // The deployed proxy replaces this header with the address it
+            // saw, whatever a client sent, so it is one address; behind a
+            // proxy that appended, the left-most would be the original
+            // client and anything after it a proxy in the chain.
             .and_then(|value| value.split(',').next())
             .map(str::trim)
             .and_then(|value| value.parse::<IpAddr>().ok())

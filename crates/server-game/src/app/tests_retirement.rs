@@ -1,20 +1,22 @@
 //! A seat retired outside a move — by the move time limit or by the
-//! creator's force-resign — hands the turn on with no move to trigger the
-//! engines, so these prove the engine now on turn plays anyway. Each was
-//! shown red before `play_engine_turns_after_retirement` existed: the
-//! engine seat stayed on turn until it, too, was retired for exceeding the
-//! move time limit.
+//! creator's force-resign — hands the turn on with no move of a player's, so
+//! these prove the engine now on turn plays anyway (TIME-3,
+//! `docs/4.1.0-rules.md`). Both retirements are changes made through the Game
+//! service, which publishes each to the game's channel
+//! (`game_service::submit`). The engine seat's bot, running from the start,
+//! hears it there, so each case fails without the publish: the engine seat
+//! stays on turn until it, too, is retired for exceeding the move time limit.
 
-use super::*;
-use crate::app::tests::{
+use super::tests::{
     create_test_state, read_json, register_player, send_empty_auth, send_json_auth,
-    test_database_url,
+    test_database_url, wait_for_game,
 };
-use api::{
-    CreateSeatRequest, GameActionRequest, GameStateDto, GameSummaryDto, PlayerActionDto, SeatClaim,
-    SeatKind,
-};
+use super::tests_send::*;
+use super::*;
+use api::game::{GameEventDto, GameStateDto};
+use api::{CreateSeatRequest, SeatClaim, SeatKind};
 use axum::http::Method;
+use game_wire::GameUpdate;
 
 struct HumanHumanEngine {
     game_id: String,
@@ -34,7 +36,7 @@ async fn start_with_bob_on_turn(app: Router, prefix: &str) -> HumanHumanEngine {
             Method::POST,
             "/games",
             Some(&alice.session_token),
-            &CreateGameRequest {
+            &api::CreateGameRequest {
                 seats: vec![
                     CreateSeatRequest {
                         kind: SeatKind::Human,
@@ -68,52 +70,14 @@ async fn start_with_bob_on_turn(app: Router, prefix: &str) -> HumanHumanEngine {
     )
     .await;
 
-    let bob_games: Vec<GameSummaryDto> = read_json(
-        send_empty_auth(app.clone(), Method::GET, "/games", Some(&bob.session_token)).await,
-    )
-    .await;
-    let invitation_id = bob_games
-        .iter()
-        .find(|summary| summary.id == created.id)
-        .and_then(|summary| summary.invitation_id.clone())
-        .expect("Bob's named invitation should be in his games list");
-    let accepted = send_empty_auth(
-        app.clone(),
-        Method::POST,
-        &format!("/invitations/{invitation_id}/accept"),
-        Some(&bob.session_token),
-    )
-    .await;
-    assert_eq!(accepted.status(), StatusCode::OK);
-
-    let started: GameStateDto = read_json(
-        send_json_auth(
-            app.clone(),
-            Method::POST,
-            &format!("/games/{}/start", created.id),
-            Some(&alice.session_token),
-            &StartGameRequest::default(),
-        )
-        .await,
-    )
-    .await;
+    // A game made through `POST /games` gives its seats the ids 0, 1, 2.
+    accepted(send_accept(app.clone(), &bob.session_token, &created.id, 1).await).await;
+    let started = started_game(app.clone(), &alice.session_token, &created.id).await;
     assert_eq!(started.status, api::GameStatus::Active);
     assert_eq!(started.current_seat, 0);
 
-    let passed: GameStateDto = read_json(
-        send_json_auth(
-            app,
-            Method::POST,
-            &format!("/games/{}/actions", created.id),
-            Some(&alice.session_token),
-            &GameActionRequest {
-                seat_number: 0,
-                action: PlayerActionDto::Pass,
-            },
-        )
-        .await,
-    )
-    .await;
+    accepted(send_pass(app.clone(), &alice.session_token, &created.id, 0).await).await;
+    let passed = read_game_old(app, &alice.session_token, &created.id).await;
     assert_eq!(
         passed.current_seat, 1,
         "Bob should be on turn after Alice passes"
@@ -127,9 +91,17 @@ async fn start_with_bob_on_turn(app: Router, prefix: &str) -> HumanHumanEngine {
 }
 
 async fn make_turn_overdue(state: &AppState, game_id: &str) {
-    let mut games = state.games.write().await;
-    let game = games.get_mut(game_id).expect("game should exist");
+    let mut game = state.lock_game(game_id).await.expect("game should exist");
     game.turn_started_at = 0;
+}
+
+/// Waits for the engine's bot, which no request waits for, to hand the turn
+/// back to Alice.
+async fn wait_for_alice_on_turn(state: &AppState, game_id: &str) {
+    wait_for_game(state, game_id, "the engine has played", |game| {
+        game.current_seat == 0
+    })
+    .await;
 }
 
 /// The engine has played once Bob is retired: the turn is back with Alice,
@@ -165,25 +137,13 @@ async fn the_timeout_sweep_lets_the_next_engine_play() {
 
     assert_eq!(expire_overdue_turns(&state).await, 0);
 
-    // The sweep spawns the engine turns rather than awaiting them, so wait
-    // for the saved game: the save is the spawned task's last step, which
-    // also proves the engine's move was saved, not only held in memory.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let saved = persistence::load_game(&state.db, &started.game_id)
-            .await
-            .expect("load should succeed")
-            .expect("game should be saved");
-        if saved.current_seat == 0 {
-            assert_engine_played_after(&saved, "timeout");
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the engine never played after the sweep retired Bob"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_for_alice_on_turn(&state, &started.game_id).await;
+    // What is stored, so the engine's move was saved, not only held in memory.
+    let saved = persistence::load_game(&state.db, &started.game_id)
+        .await
+        .expect("load should succeed")
+        .expect("game should be saved");
+    assert_engine_played_after(&saved, "timeout");
 }
 
 #[tokio::test]
@@ -193,23 +153,21 @@ async fn a_timeout_found_by_a_request_lets_the_next_engine_play() {
     let started = start_with_bob_on_turn(app.clone(), "Lazy").await;
     make_turn_overdue(&state, &started.game_id).await;
 
-    let fetched: GameStateDto = read_json(
-        send_empty_auth(
-            app,
-            Method::GET,
-            &format!("/games/{}", started.game_id),
-            Some(&started.alice.session_token),
-        )
-        .await,
+    let response = send_empty_auth(
+        app,
+        Method::GET,
+        &format!("/games/{}", started.game_id),
+        Some(&started.alice.session_token),
     )
     .await;
-    assert_eq!(fetched.current_seat, 0);
+    assert_eq!(response.status(), StatusCode::OK);
 
-    let games = state.games.read().await;
-    assert_engine_played_after(
-        games.get(&started.game_id).expect("game should exist"),
-        "timeout",
-    );
+    wait_for_alice_on_turn(&state, &started.game_id).await;
+    let game = state
+        .read_game(&started.game_id)
+        .await
+        .expect("game should exist");
+    assert_engine_played_after(&game, "timeout");
 }
 
 #[tokio::test]
@@ -217,23 +175,40 @@ async fn a_timeout_that_leaves_the_game_running_is_not_announced_as_a_finish() {
     let state = create_test_state(&test_database_url()).await;
     let app = build_router(state.clone());
     let started = start_with_bob_on_turn(app.clone(), "Announce").await;
+    // No search permit is free, so the engine cannot move yet and the
+    // retirement is the one change the watcher has to read.
+    let permits = u32::try_from(state.engine_limit.available_permits()).expect("few permits");
+    let _held = state
+        .engine_limit
+        .acquire_many(permits)
+        .await
+        .expect("the semaphore is open");
+    let mut updates = watch(&state, &started.game_id, &started.bob).await;
     make_turn_overdue(&state, &started.game_id).await;
-    let mut events = state.events.subscribe();
 
-    send_empty_auth(
+    let response = send_empty_auth(
         app,
         Method::GET,
         &format!("/games/{}", started.game_id),
         Some(&started.bob.session_token),
     )
     .await;
+    assert_eq!(response.status(), StatusCode::OK);
 
-    let first = events
-        .try_recv()
+    let first = tokio::time::timeout(Duration::from_secs(60), updates.next())
+        .await
         .expect("the retirement should be announced");
+    let Some(GameUpdate::Game { view, because }) = first else {
+        panic!("a game's state");
+    };
     assert!(
-        matches!(first, GameEventDto::StateUpdated { .. }),
-        "two seats still play, so the game is not finished: {first:?}"
+        matches!(because, Some(GameEventDto::TimedOut { seat: 1 })),
+        "the change announced is the retirement: {because:?}"
+    );
+    assert!(
+        !view.status.is_over(),
+        "two seats still play, so the game is not finished: {:?}",
+        view.status
     );
 }
 
@@ -243,18 +218,12 @@ async fn a_force_resign_lets_the_next_engine_play() {
     let app = build_router(state.clone());
     let started = start_with_bob_on_turn(app.clone(), "Force").await;
 
-    let response = send_empty_auth(
-        app,
-        Method::POST,
-        &format!("/games/{}/seats/1/force-resign", started.game_id),
-        Some(&started.alice.session_token),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    accepted(send_force_resign(app, &started.alice.session_token, &started.game_id, 1).await).await;
 
-    let games = state.games.read().await;
-    assert_engine_played_after(
-        games.get(&started.game_id).expect("game should exist"),
-        "force_resign",
-    );
+    wait_for_alice_on_turn(&state, &started.game_id).await;
+    let game = state
+        .read_game(&started.game_id)
+        .await
+        .expect("game should exist");
+    assert_engine_played_after(&game, "force_resign");
 }

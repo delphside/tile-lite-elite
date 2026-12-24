@@ -9,22 +9,6 @@ use sqlx::{Pool, Row, Sqlite, Transaction};
 
 use crate::game_state::GameSession;
 
-/// The move type of the very last move recorded, if any — for a `Finished`
-/// game this is always whichever action actually finished it: `"place"`/
-/// `"pass"`/`"exchange"` for someone going out or hitting the scoreless-
-/// turn limit, `"resign"`/`"force_resign"`/`"timeout"` if the very last
-/// active seat exited (the game only continues past an individual exit
-/// while 2+ active seats remain — see `GameSession::handle_seat_exit`), or
-/// `"admin_force_end"` for the admin cleanup tool. `None` only for a game
-/// with no moves at all (e.g. admin-force-ending a `Waiting` game that
-/// never started). Used only to detect the `admin_force_end` case today —
-/// per-seat exit classification for ranking/rating goes through
-/// `seat_exit` instead, since a game can have exit moves scattered
-/// throughout its history, not just as the last move.
-fn terminal_move_type(session: &GameSession) -> Option<&str> {
-    session.moves.last().map(|mv| mv.move_type.as_str())
-}
-
 /// A game's outcome for one seat, once it's `Finished`. Mutually exclusive —
 /// a finished game assigns exactly one of these to every seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +85,12 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
 
     if session.status != api::GameStatus::Finished {
         return session
-            .participants
+            .seats()
             .iter()
             .map(|p| ParticipantOutcome {
-                seat_number: p.seat_number,
+                seat_number: p.number,
                 outcome: None,
-                bingo_count: bingo_count_for(p.seat_number),
+                bingo_count: bingo_count_for(p.number),
             })
             .collect();
     }
@@ -117,18 +101,18 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
     // just one — win/loss/tie is decided purely among the seats that were
     // still active when the game ended.
     let max_score = session
-        .participants
+        .seats()
         .iter()
-        .filter(|p| !p.resigned)
-        .map(|p| p.score)
+        .filter(|p| !p.has_left())
+        .map(|p| p.score())
         .max();
 
     session
-        .participants
+        .seats()
         .iter()
         .map(|p| {
-            let outcome = if p.resigned {
-                match seat_exit(session, p.seat_number) {
+            let outcome = if p.has_left() {
+                match seat_exit(session, p.number) {
                     Some(SeatExit::TimedOut) => Outcome::Timeout,
                     // A force-resignation and a voluntary resignation are
                     // the same stats bucket — only their ranking/rating
@@ -139,11 +123,11 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
                 }
             } else {
                 match max_score {
-                    Some(max) if p.score == max => {
+                    Some(max) if p.score() == max => {
                         let sharers = session
-                            .participants
+                            .seats()
                             .iter()
-                            .filter(|q| !q.resigned && q.score == max)
+                            .filter(|q| !q.has_left() && q.score() == max)
                             .count();
                         if sharers > 1 {
                             Outcome::Tie
@@ -155,9 +139,9 @@ pub fn compute_participant_outcomes(session: &GameSession) -> Vec<ParticipantOut
                 }
             };
             ParticipantOutcome {
-                seat_number: p.seat_number,
+                seat_number: p.number,
                 outcome: Some(outcome),
-                bingo_count: bingo_count_for(p.seat_number),
+                bingo_count: bingo_count_for(p.number),
             }
         })
         .collect()
@@ -173,15 +157,9 @@ const RATING_FLOOR: f64 = 100.0;
 /// applied and no way to retry). Deliberately conservative about when it
 /// writes anything:
 ///
-/// - Skips entirely (no writes, no `games_rated` change) when the game's
-///   terminal move was an admin force-end — the one ending with no
-///   per-seat signal at all (see `GameSession::admin_force_finish`), so
-///   there's nothing to attribute a rating change to.
 /// - A seat whose own exit was a force-resignation or a timeout is left
 ///   out of ranking entirely — not "last", simply not rated by this game
-///   at all, same treatment as an unresolvable seat (no `player_id`/
-///   `engine_id`, e.g. an unclaimed seat on an admin-force-ended `Waiting`
-///   game).
+///   at all, same treatment as an unresolvable seat (no `player_id`).
 /// - Skips entirely if fewer than 2 rankable seats remain.
 ///
 /// The remaining seats rank in two tiers: still-active "finishers" (by
@@ -196,9 +174,9 @@ const RATING_FLOOR: f64 = 100.0;
 /// player who resigns while ahead on points still ranks below the other,
 /// which is why voluntary resignation is ranked rather than excluded.
 ///
-/// A subject occupying more than one seat in the same game (e.g. two engine
-/// seats both bound to the same bot in a "Bot Showdown") is handled by
-/// summing that subject's per-seat deltas into one net update, *not* by
+/// An account occupying more than one seat in the same game (e.g. two seats
+/// both held by the same bot in a "Bot Showdown") is handled by
+/// summing that account's per-seat deltas into one net update, *not* by
 /// skipping the game — two seats for the identical subject always net to
 /// an exact zero contribution from their own mutual pairing (for any pair
 /// `(i, j)`, `delta_j = K·((1−S_i) − (1−E_i)) = −delta_i`, regardless of
@@ -206,32 +184,30 @@ const RATING_FLOOR: f64 = 100.0;
 /// and a mixed game (e.g. a human seated against two bot seats, whose
 /// combined effect lands as one net update to the bot's row) without any
 /// special-casing.
+///
+/// **A rating is an account's, in the game's edition** (`games.variant`): a
+/// bot's account is rated like any other, and a game is rated in the edition it
+/// was played in (71-08, *Database*).
 pub async fn settle_ratings(
     tx: &mut Transaction<'_, Sqlite>,
     session: &GameSession,
     ended_at: i64,
 ) -> Result<(), sqlx::Error> {
-    if terminal_move_type(session) == Some("admin_force_end") {
-        return Ok(());
-    }
-
-    // (subject_kind, subject_id, rank_key) per rankable seat. `rank_key`'s
+    // (account, rank_key) per rankable seat. `rank_key`'s
     // first element is the tier — 1 (finisher) always outranks 0
     // (resigner) regardless of the second element, since tuples compare
     // lexicographically — and the second element is the finisher's score,
     // or the resigner's own resignation move number (later = better among
-    // resigners). A force-resigned/timed-out seat, or one with neither a
-    // `player_id` nor an `engine_id`, is skipped entirely: not ranked, not
-    // in the pairwise comparison at all.
-    let mut seats: Vec<(&'static str, String, (u8, i64))> = Vec::new();
-    for p in &session.participants {
-        let subject = match (&p.player_id, &p.engine_id) {
-            (Some(id), None) => ("player", id.clone()),
-            (None, Some(id)) => ("engine", id.clone()),
-            _ => continue,
+    // resigners). A force-resigned/timed-out seat, or one with no account, is
+    // skipped entirely: not ranked, not in the pairwise comparison at all.
+    let edition = session.variant.as_str();
+    let mut seats: Vec<(String, (u8, i64))> = Vec::new();
+    for p in session.seats() {
+        let Some(account) = p.holder() else {
+            continue;
         };
-        let rank_key = if p.resigned {
-            match seat_exit(session, p.seat_number) {
+        let rank_key = if p.has_left() {
+            match seat_exit(session, p.number) {
                 Some(SeatExit::Resigned { move_number }) => (0u8, move_number),
                 // Excluded from ranking entirely, per the user's rule.
                 Some(SeatExit::ForceResigned) | Some(SeatExit::TimedOut) => continue,
@@ -241,23 +217,22 @@ pub async fn settle_ratings(
                 None => continue,
             }
         } else {
-            (1u8, p.score as i64)
+            (1u8, p.score() as i64)
         };
-        seats.push((subject.0, subject.1, rank_key));
+        seats.push((account.to_string(), rank_key));
     }
     if seats.len() < 2 {
         return Ok(());
     }
 
     let mut ratings_before = Vec::with_capacity(seats.len());
-    for (kind, id, _) in &seats {
-        let row = sqlx::query(
-            "select rating from player_ratings where subject_kind = ?1 and subject_id = ?2",
-        )
-        .bind(*kind)
-        .bind(id.as_str())
-        .fetch_optional(&mut **tx)
-        .await?;
+    for (id, _) in &seats {
+        let row =
+            sqlx::query("select rating from player_ratings where player_id = ?1 and edition = ?2")
+                .bind(id.as_str())
+                .bind(edition)
+                .fetch_optional(&mut **tx)
+                .await?;
         ratings_before.push(row.map(|r| r.get::<f64, _>(0)).unwrap_or(DEFAULT_RATING));
     }
 
@@ -268,7 +243,7 @@ pub async fn settle_ratings(
             if i == j {
                 continue;
             }
-            let s_i = match seats[i].2.cmp(&seats[j].2) {
+            let s_i = match seats[i].1.cmp(&seats[j].1) {
                 std::cmp::Ordering::Greater => 1.0,
                 std::cmp::Ordering::Less => 0.0,
                 std::cmp::Ordering::Equal => 0.5,
@@ -278,42 +253,42 @@ pub async fn settle_ratings(
         }
     }
 
-    // Group by subject — a subject occupying multiple seats gets its
+    // Group by account — an account occupying multiple seats gets its
     // deltas (and its pre-game rating, identical across those seats since
     // it's the same DB row) summed into one net update.
-    let mut by_subject: std::collections::BTreeMap<(&'static str, String), (f64, f64)> =
+    let mut by_account: std::collections::BTreeMap<String, (f64, f64)> =
         std::collections::BTreeMap::new();
-    for (i, (kind, id, _)) in seats.iter().enumerate() {
-        let entry = by_subject
-            .entry((*kind, id.clone()))
+    for (i, (id, _)) in seats.iter().enumerate() {
+        let entry = by_account
+            .entry(id.clone())
             .or_insert((ratings_before[i], 0.0));
         entry.1 += deltas[i];
     }
 
-    for ((kind, id), (rating_before, total_delta)) in by_subject {
+    for (id, (rating_before, total_delta)) in by_account {
         let rating_after = (rating_before + total_delta).max(RATING_FLOOR);
         sqlx::query(
-            "insert into player_ratings (subject_kind, subject_id, rating, games_rated, updated_at)
+            "insert into player_ratings (player_id, edition, rating, games_rated, updated_at)
              values (?1, ?2, ?3, 1, ?4)
-             on conflict(subject_kind, subject_id) do update set
+             on conflict(player_id, edition) do update set
                 rating = excluded.rating,
                 games_rated = player_ratings.games_rated + 1,
                 updated_at = excluded.updated_at",
         )
-        .bind(kind)
         .bind(&id)
+        .bind(edition)
         .bind(rating_after)
         .bind(ended_at)
         .execute(&mut **tx)
         .await?;
 
         sqlx::query(
-            "insert into rating_history (id, subject_kind, subject_id, game_id, rating_before, rating_after, created_at)
+            "insert into rating_history (id, player_id, edition, game_id, rating_before, rating_after, created_at)
              values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
-        .bind(kind)
         .bind(&id)
+        .bind(edition)
         .bind(&session.id)
         .bind(rating_before)
         .bind(rating_after)
@@ -325,32 +300,52 @@ pub async fn settle_ratings(
     Ok(())
 }
 
+/// The account a rating subject is: a player's own, or a bot's, which is the
+/// account named `<engine> (bot)` (71-09). `None` for an engine with no account
+/// yet, which reads as never rated.
+async fn account_of_subject(
+    pool: &Pool<Sqlite>,
+    subject_kind: &str,
+    subject_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    if subject_kind == "player" {
+        return Ok(Some(subject_id.to_string()));
+    }
+    // Found by its name, and a bot's by its credentials: a person who happens
+    // to bear the name is no engine's account.
+    Ok(crate::persistence::get_player_by_name(
+        pool,
+        &crate::persistence::bot_display_name(subject_id),
+    )
+    .await?
+    .filter(crate::persistence::PlayerRecord::is_bot)
+    .map(|account| account.id))
+}
+
 /// A subject's current rating plus aggregate outcome/bingo counters, never
 /// erroring for a subject that's never been rated — it just comes back as
 /// rating 1500 with every counter at 0. `subject_kind` is `"player"` or
-/// `"engine"`, matching the DB's own string representation.
+/// `"engine"`; an engine's subject is its bot's account, found by name
+/// ([`account_of_subject`]).
+///
+/// A rating is one for each edition, and this shows the one the account was last
+/// rated in, named in `edition`, with the games rated across every edition. 1500
+/// and an empty edition where it has none.
 pub async fn get_subject_stats(
     pool: &Pool<Sqlite>,
     subject_kind: &str,
     subject_id: &str,
 ) -> Result<api::PlayerStatsDto, sqlx::Error> {
-    // The column to filter on differs by subject kind and can't be bound
-    // as a parameter, so this is two literal query strings selected by an
-    // `if`, not string-built SQL — same approach as `kind_name`/
-    // `status_name`'s string-based DB representations elsewhere in this
-    // crate.
-    let outcome_rows = if subject_kind == "player" {
-        sqlx::query(
-            "select outcome, count(*) from game_participants
-             where player_id = ?1 and outcome is not null group by outcome",
-        )
-    } else {
-        sqlx::query(
-            "select outcome, count(*) from game_participants
-             where engine_id = ?1 and outcome is not null group by outcome",
-        )
-    }
-    .bind(subject_id)
+    let account = account_of_subject(pool, subject_kind, subject_id)
+        .await?
+        // An id no account has: it matches no row below.
+        .unwrap_or_default();
+
+    let outcome_rows = sqlx::query(
+        "select outcome, count(*) from game_participants
+         where player_id = ?1 and outcome is not null group by outcome",
+    )
+    .bind(&account)
     .fetch_all(pool)
     .await?;
 
@@ -372,28 +367,28 @@ pub async fn get_subject_stats(
         }
     }
 
-    let bingo_count: i64 = if subject_kind == "player" {
-        sqlx::query(
-            "select coalesce(sum(bingo_count), 0) from game_participants where player_id = ?1",
-        )
-    } else {
-        sqlx::query(
-            "select coalesce(sum(bingo_count), 0) from game_participants where engine_id = ?1",
-        )
-    }
-    .bind(subject_id)
+    let bingo_count: i64 = sqlx::query(
+        "select coalesce(sum(bingo_count), 0) from game_participants where player_id = ?1",
+    )
+    .bind(&account)
     .fetch_one(pool)
     .await?
     .get(0);
 
-    let rating_row = sqlx::query("select rating, games_rated from player_ratings where subject_kind = ?1 and subject_id = ?2")
-        .bind(subject_kind)
-        .bind(subject_id)
-        .fetch_optional(pool)
-        .await?;
-    let (rating, games_rated) = rating_row
-        .map(|row| (row.get::<f64, _>(0), row.get::<i64, _>(1)))
-        .unwrap_or((DEFAULT_RATING, 0));
+    let last_rated: Option<(f64, String)> = sqlx::query_as(
+        "select rating, edition from player_ratings where player_id = ?1
+         order by updated_at desc, edition limit 1",
+    )
+    .bind(&account)
+    .fetch_optional(pool)
+    .await?;
+    let (rating, edition) = last_rated.unwrap_or((DEFAULT_RATING, String::new()));
+    let games_rated: i64 = sqlx::query_scalar(
+        "select coalesce(sum(games_rated), 0) from player_ratings where player_id = ?1",
+    )
+    .bind(&account)
+    .fetch_one(pool)
+    .await?;
 
     Ok(api::PlayerStatsDto {
         subject_kind: if subject_kind == "player" {
@@ -402,6 +397,7 @@ pub async fn get_subject_stats(
             api::RatingSubjectKind::Engine
         },
         subject_id: subject_id.to_string(),
+        edition,
         rating,
         games_rated,
         wins,
@@ -413,19 +409,22 @@ pub async fn get_subject_stats(
     })
 }
 
-/// A subject's rating after every rated game it's played, oldest first —
-/// the series a rating-over-time graph plots directly.
+/// A subject's rating after every rated game it's played, in every edition,
+/// oldest first — the series a rating-over-time graph plots directly. A point
+/// whose game has been deleted has no game (#66).
 pub async fn get_rating_history(
     pool: &Pool<Sqlite>,
     subject_kind: &str,
     subject_id: &str,
 ) -> Result<Vec<api::RatingPointDto>, sqlx::Error> {
+    let account = account_of_subject(pool, subject_kind, subject_id)
+        .await?
+        .unwrap_or_default();
     let rows = sqlx::query(
-        "select game_id, rating_after, created_at from rating_history
-         where subject_kind = ?1 and subject_id = ?2 order by created_at",
+        "select game_id, rating_after, created_at, edition, rating_before from rating_history
+         where player_id = ?1 order by created_at, rowid",
     )
-    .bind(subject_kind)
-    .bind(subject_id)
+    .bind(account)
     .fetch_all(pool)
     .await?;
 
@@ -433,100 +432,27 @@ pub async fn get_rating_history(
         .into_iter()
         .map(|row| api::RatingPointDto {
             game_id: row.get(0),
+            edition: row.get(3),
+            rating_before: Some(row.get(4)),
             rating_after: row.get(1),
             created_at: row.get(2),
         })
         .collect())
 }
 
-/// Fills in `rating_before`/`rating_after` on every participant of a
-/// `Finished` game's DTO whose subject was actually rated by it — a no-op
-/// (no DB read at all) for a game still in progress, and leaves
-/// `None`/`None` for any seat whose ending skipped rating (see
-/// `settle_ratings`). Called right after `save_game` at the handful of
-/// call sites that can finish a game, so both the acting player's own HTTP
-/// response and the `GameFinished` broadcast carry the same rating info —
-/// letting the client show "your rating just moved" at the moment a game
-/// ends.
-pub async fn attach_rating_deltas(
+/// A player's rating right now in `edition`: 1500 for one never rated there.
+/// What a game's view shows of each account it mentions (`GameView::players`),
+/// in the edition the game is played in.
+pub async fn current_player_rating(
     pool: &Pool<Sqlite>,
-    dto: &mut api::GameStateDto,
-) -> Result<(), sqlx::Error> {
-    if dto.status != api::GameStatus::Finished {
-        return Ok(());
-    }
-    let rows = sqlx::query(
-        "select subject_kind, subject_id, rating_before, rating_after from rating_history where game_id = ?1",
-    )
-    .bind(&dto.id)
-    .fetch_all(pool)
-    .await?;
-
-    for row in rows {
-        let kind: String = row.get(0);
-        let id: String = row.get(1);
-        let before: f64 = row.get(2);
-        let after: f64 = row.get(3);
-        for participant in &mut dto.participants {
-            let is_match = match kind.as_str() {
-                "player" => participant.player_id.as_deref() == Some(id.as_str()),
-                "engine" => participant.engine_id.as_deref() == Some(id.as_str()),
-                _ => false,
-            };
-            if is_match {
-                participant.rating_before = Some(before);
-                participant.rating_after = Some(after);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Fills in `current_rating` on every participant of a game's DTO with a
-/// resolvable subject (a `player_id` or an `engine_id`) — regardless of
-/// the game's own status, unlike `attach_rating_deltas`, since "what's
-/// this opponent's rating right now" is meaningful at any point in a
-/// game, not just once it's over. 1500 for a subject that's never been
-/// rated (matching `get_subject_stats`'s own default), `None` only for
-/// an unclaimed seat. One small query per distinct subject rather than
-/// one per seat, since a self-play game (e.g. a "Bot Showdown") would
-/// otherwise look the same subject up twice.
-pub async fn attach_current_ratings(
-    pool: &Pool<Sqlite>,
-    dto: &mut api::GameStateDto,
-) -> Result<(), sqlx::Error> {
-    let mut seen: std::collections::HashMap<(&'static str, String), f64> =
-        std::collections::HashMap::new();
-    for participant in &dto.participants {
-        let subject = match (&participant.player_id, &participant.engine_id) {
-            (Some(id), None) => Some(("player", id.clone())),
-            (None, Some(id)) => Some(("engine", id.clone())),
-            _ => None,
-        };
-        let Some((kind, id)) = subject else { continue };
-        if seen.contains_key(&(kind, id.clone())) {
-            continue;
-        }
-        let row = sqlx::query(
-            "select rating from player_ratings where subject_kind = ?1 and subject_id = ?2",
-        )
-        .bind(kind)
-        .bind(&id)
-        .fetch_optional(pool)
-        .await?;
-        seen.insert(
-            (kind, id),
-            row.map(|r| r.get::<f64, _>(0)).unwrap_or(DEFAULT_RATING),
-        );
-    }
-
-    for participant in &mut dto.participants {
-        let subject = match (&participant.player_id, &participant.engine_id) {
-            (Some(id), None) => Some(("player", id.clone())),
-            (None, Some(id)) => Some(("engine", id.clone())),
-            _ => None,
-        };
-        participant.current_rating = subject.and_then(|key| seen.get(&key).copied());
-    }
-    Ok(())
+    player_id: &str,
+    edition: &str,
+) -> Result<f64, sqlx::Error> {
+    let row =
+        sqlx::query("select rating from player_ratings where player_id = ?1 and edition = ?2")
+            .bind(player_id)
+            .bind(edition)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|r| r.get::<f64, _>(0)).unwrap_or(DEFAULT_RATING))
 }

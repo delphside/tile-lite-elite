@@ -226,6 +226,7 @@ pub fn AuthPanel(
                                 value: "{edit_display_name_input}",
                                 oninput: move |event| edit_display_name_input.set(event.value()),
                             }
+                            p { class: "auth-hint", "User ID: {api::settings::display_name_rule_hint()}" }
                             input {
                                 class: "auth-input",
                                 placeholder: "Email",
@@ -446,13 +447,11 @@ pub fn AuthPanel(
             // borrowed" in diff/node.rs) and freezing the whole modal.
             form {
                 class: "auth-form",
-                // Do NOT call `event.prevent_default()` here. dioxus-web (0.6)
-                // already suppresses a form's native submit/navigation by
-                // default for `submit` events — calling prevent_default would
-                // counterintuitively RE-ENABLE it and reload the page (see the
-                // inverted "submit" handling in dioxus-web's dom.rs). So we
-                // just run the submit logic and let dioxus swallow the submit.
-                onsubmit: move |_| {
+                // dioxus 0.7 prevents an event's default action only when the
+                // handler asks, so the native submit, which reloads the page
+                // and drops the request in flight, is stopped here.
+                onsubmit: move |event: FormEvent| {
+                    event.prevent_default();
                     submit_login_or_register(
                         server_url_for_submit.clone(),
                         mode,
@@ -475,6 +474,7 @@ pub fn AuthPanel(
                     oninput: move |event| display_name.set(event.value()),
                 }
                 if mode() == AuthMode::Register {
+                    p { class: "auth-hint", "User ID: {api::settings::display_name_rule_hint()}" }
                     input {
                         class: "auth-input",
                         placeholder: "Email",

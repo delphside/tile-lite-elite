@@ -18,9 +18,9 @@
 //! and reports that as where it breaks.
 //!
 //! **Why passing, not playing, generates engine-bounded load.**
-//! `GameSession::apply_pass` has one precondition — it must be the caller's
+//! `GameSession::apply` of a pass has one precondition — it must be the caller's
 //! turn — and no move-legality check, so a harness that never thinks still
-//! triggers a real `maybe_run_engine_turn` on every response. This is
+//! makes the engine's bot take a real turn after every response. This is
 //! deliberately not #10's bot client, which plays intelligently and is
 //! blocked on #9's DTO-conversion move; this package does not need that.
 //!
@@ -40,8 +40,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use api::{
-    CreateGameRequest, CreateSeatRequest, GameActionRequest, LoginPlayerRequest, PlayerActionDto,
-    PlayerSessionDto, RegisterPlayerRequest, SeatClaim, SeatKind, StartGameRequest,
+    CreateGameRequest, CreateSeatRequest, LoginPlayerRequest, PlayerSessionDto,
+    RegisterPlayerRequest, SeatClaim, SeatKind,
 };
 use reqwest::Client;
 
@@ -247,9 +247,9 @@ async fn create_engine_game(
     let created: Created = resp.json().await?;
 
     let start = client
-        .post(format!("{base}/games/{}/start", created.id))
+        .post(format!("{base}/games/{}/messages", created.id))
         .bearer_auth(&identity.session_token)
-        .json(&StartGameRequest {})
+        .json(&api::game::GameMessageDto::Start)
         .send()
         .await?;
     if !start.status().is_success() {
@@ -265,16 +265,46 @@ async fn create_engine_game(
 
 async fn hit_pass(client: &Client, base: &str, identity: &Identity, game: &EngineGame) -> bool {
     client
-        .post(format!("{base}/games/{}/actions", game.id))
+        .post(format!("{base}/games/{}/messages", game.id))
         .bearer_auth(&identity.session_token)
-        .json(&GameActionRequest {
-            seat_number: game.seat_number,
-            action: PlayerActionDto::Pass,
+        .json(&api::game::GameMessageDto::Pass {
+            seat: game.seat_number,
         })
         .send()
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false)
+}
+
+/// Waits until the engine's bot has answered and the turn is the caller's
+/// again: the bot replies after the request, so the next pass would otherwise
+/// arrive out of turn. Not part of any timed request.
+async fn await_our_turn(
+    client: &Client,
+    base: &str,
+    identity: &Identity,
+    game: &EngineGame,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Seen {
+        current_seat: u8,
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let seen = client
+            .get(format!("{base}/games/{}", game.id))
+            .bearer_auth(&identity.session_token)
+            .send()
+            .await;
+        if let Ok(response) = seen
+            && let Ok(seen) = response.json::<Seen>().await
+            && seen.current_seat == game.seat_number
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
 }
 
 // --- the ramp, shared across categories -----------------------------------
@@ -430,7 +460,7 @@ async fn main() -> anyhow::Result<()> {
         // not built tonight. This runs at concurrency 1 only, against one
         // game, which is enough to measure per-move cost but not the
         // breaking rate the design note asks for.
-        println!("== engine-bounded (POST /games/{{id}}/actions, pass) ==");
+        println!("== engine-bounded (POST /games/{{id}}/messages, pass) ==");
         println!("  NOT YET RAMPED — concurrency 1 only, see the module comment.");
         let identity = register_and_login(&client, &base, "engine").await?;
         let game = create_engine_game(&client, &base, &identity).await?;
@@ -440,7 +470,7 @@ async fn main() -> anyhow::Result<()> {
             let started = Instant::now();
             let ok = hit_pass(&client, &base, &identity, &game).await;
             stats.record(started.elapsed(), ok);
-            if !ok {
+            if !ok || !await_our_turn(&client, &base, &identity, &game).await {
                 break; // the game likely ended; a fresh-game loop is the next increment
             }
         }

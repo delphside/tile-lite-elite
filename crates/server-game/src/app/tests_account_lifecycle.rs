@@ -1,7 +1,7 @@
 //! An account through the whole life of its games — created, invited, seated,
 //! played, ended, swept, and only then deleted.
 //!
-//! Rules: `docs/1.0-rules.md` — DEL-1 to DEL-9, GAME-1 and GAME-2, RET-1 to
+//! Rules: `docs/4.1.0-rules.md` — DEL-1 to DEL-9, GAME-1 and GAME-2, RET-1 to
 //! RET-4, TIME-1 to TIME-4. Test plan: issue #41.
 //!
 //! It began as a test of deleting an account and grew into this, because the
@@ -28,13 +28,14 @@
 //! over adding a point check.
 use super::tests::{
     create_test_state, create_three_human_game, create_two_human_game,
-    create_two_human_game_waiting, loopback_peer, read_json, register_player, send_admin,
+    create_two_human_game_waiting, log_out, loopback_peer, read_json, register_player, send_admin,
     send_empty_auth, send_json_auth, test_database_url,
 };
+use super::tests_send::*;
 use super::*;
-use api::{
-    CreateSeatRequest, GameActionRequest, GameStateDto, PlayerActionDto, SeatClaim, SeatKind,
-};
+use api::game::GameStateDto;
+use api::game::NewSeatDto;
+use api::{CreateSeatRequest, SeatClaim, SeatKind};
 use axum::body::Body;
 use axum::http::Method;
 
@@ -249,8 +250,9 @@ async fn create_game(app: Router, token: &str, seats: Vec<CreateSeatRequest>) ->
 ///
 /// This stands in for "the creator built a roster and asked nobody", which
 /// cannot actually arise: every human seat needs a claim at creation, and
-/// each claim creates an invitation, so `SeatInvitationStatus::NotSent` is
-/// unreachable through the API for a seat that exists.
+/// each claim creates an invitation, as an added seat does too, so
+/// `SeatInvitationStatus::NotSent` is unreachable through the API for a seat
+/// that exists.
 async fn alice_with_an_open_seat(app: Router) -> (PlayerSessionDto, GameStateDto) {
     let alice = register_player(app.clone(), "Alice").await;
     let game = create_game(
@@ -286,28 +288,9 @@ async fn alice_having_asked_bob(app: Router) -> (PlayerSessionDto, PlayerSession
     (alice, bob, game)
 }
 
-/// The pending invitation on a seat, as the invitee sees it in their own
-/// games list — the path a real client uses to find one.
-async fn invitation_for(app: Router, game_id: &str, token: &str) -> String {
-    let games: Vec<api::GameSummaryDto> =
-        read_json(send_empty_auth(app, Method::GET, "/games", Some(token)).await).await;
-    games
-        .iter()
-        .find(|summary| summary.id == game_id)
-        .expect("an invited player should see the game")
-        .invitation_id
-        .clone()
-        .expect("an invited entry should carry an invitation id")
-}
-
-async fn decline(app: Router, invitation_id: &str, token: &str) {
-    let response = send_empty_auth(
-        app,
-        Method::POST,
-        &format!("/invitations/{invitation_id}/reject"),
-        Some(token),
-    )
-    .await;
+/// Bob's seat in `alice_having_asked_bob`'s game, declined by him.
+async fn decline(app: Router, game_id: &str, token: &str) {
+    let response = send_decline(app, token, game_id, 1).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -316,14 +299,7 @@ async fn decline(app: Router, invitation_id: &str, token: &str) {
 }
 
 async fn abort(app: Router, game_id: &str, token: &str) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/abort"),
-        Some(token),
-        &serde_json::json!({}),
-    )
-    .await;
+    let response = send_abort(app, token, game_id).await;
     let status = response.status();
     if status != StatusCode::OK {
         let body: serde_json::Value = read_json(response).await;
@@ -332,17 +308,7 @@ async fn abort(app: Router, game_id: &str, token: &str) {
 }
 
 async fn resign(app: Router, game_id: &str, token: &str, seat: u8) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/actions"),
-        Some(token),
-        &GameActionRequest {
-            seat_number: seat,
-            action: PlayerActionDto::Resign,
-        },
-    )
-    .await;
+    let response = send_resign(app, token, game_id, seat).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -351,29 +317,12 @@ async fn resign(app: Router, game_id: &str, token: &str, seat: u8) {
 }
 
 async fn pass_turn(app: Router, game_id: &str, token: &str, seat: u8) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/actions"),
-        Some(token),
-        &GameActionRequest {
-            seat_number: seat,
-            action: PlayerActionDto::Pass,
-        },
-    )
-    .await;
+    let response = send_pass(app, token, game_id, seat).await;
     assert_eq!(response.status(), StatusCode::OK, "passing should succeed");
 }
 
-async fn hide_from_my_list(app: Router, game_id: &str, token: &str) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/remove"),
-        Some(token),
-        &serde_json::json!({}),
-    )
-    .await;
+async fn hide_from_my_list(app: Router, game_id: &str, token: &str, seat: u32) {
+    let response = send_hide(app, token, game_id, Some(seat)).await;
     assert_eq!(response.status(), StatusCode::OK, "removing should succeed");
 }
 
@@ -417,11 +366,9 @@ async fn cannot_delete_a_creator_after_an_invitation_is_declined() {
     let app = build_router(state.clone());
 
     let (alice, bob, game) = alice_having_asked_bob(app.clone()).await;
-    let invitation = invitation_for(app.clone(), &game.id, &bob.session_token).await;
-    decline(app.clone(), &invitation, &bob.session_token).await;
+    decline(app.clone(), &game.id, &bob.session_token).await;
 
-    // Declining releases Bob (DEL-3) but does nothing for Alice, who still
-    // created the game.
+    // Bob's decline does nothing for Alice, who still created the game.
     assert_refused(app.clone(), &alice.player_id, &[&game.id]).await;
 
     abort(app.clone(), &game.id, &alice.session_token).await;
@@ -465,7 +412,7 @@ async fn cannot_delete_a_player_seated_in_a_game_in_play() {
     assert_refused(app.clone(), &playing.bob.player_id, &[&playing.game.id]).await;
     assert_refused(app.clone(), &playing.alice.player_id, &[&playing.game.id]).await;
 
-    let force_end = send_admin::<()>(
+    let admin_abort = send_admin::<()>(
         app.clone(),
         Method::POST,
         &format!("/admin/games/{}/force-end", playing.game.id),
@@ -473,7 +420,7 @@ async fn cannot_delete_a_player_seated_in_a_game_in_play() {
         None,
     )
     .await;
-    assert_eq!(force_end.status(), StatusCode::OK);
+    assert_eq!(admin_abort.status(), StatusCode::OK);
 
     sweep_away(
         app.clone(),
@@ -563,10 +510,8 @@ async fn cannot_delete_a_player_who_resigned_while_the_game_continued() {
     // gave up still refers to him.
     assert!(
         state
-            .games
-            .read()
+            .lock_game(&playing.game.id)
             .await
-            .get(&playing.game.id)
             .map(|game| game.status == api::GameStatus::Active)
             .unwrap_or(false),
         "a three-player game should carry on after one seat resigns"
@@ -627,6 +572,100 @@ async fn cannot_delete_a_player_with_an_unanswered_invitation() {
     assert_deleted(app, &state, &bob.player_id).await;
 }
 
+/// DEL-2's "a seat that names it", for an email seat. Where the seat's
+/// addressee is an account (#439 is to name it), no other row names it: the seat
+/// has no player, the invitation names no invited player and the log names
+/// nobody. Only the seat does.
+#[tokio::test]
+async fn cannot_delete_the_addressee_of_an_email_seat() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+
+    let alice = register_player(app.clone(), "Alice").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            human(
+                "carol@example.com",
+                Some(SeatClaim::Email {
+                    email: "carol@example.com".to_string(),
+                }),
+            ),
+        ],
+    )
+    .await;
+    {
+        let mut held = state.lock_game(&game.id).await.expect("the game");
+        match &mut held.seats_mut()[1].state {
+            SeatState::Invited { addressee, .. } => {
+                *addressee = Some(PlayerId(carol.player_id.clone()));
+            }
+            other => panic!("an invited seat, not {other:?}"),
+        }
+        persistence::save_game(&state.db, &held)
+            .await
+            .expect("the game saves");
+    }
+    log_out(app.clone(), &carol.session_token).await;
+
+    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
+
+    abort(app.clone(), &game.id, &alice.session_token).await;
+    assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
+    sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
+
+    assert_deleted(app, &state, &carol.player_id).await;
+}
+
+/// INV-2: a decline by link names nobody, whoever sends it, so it holds no
+/// account against deletion and puts the game in nobody's list.
+#[tokio::test]
+async fn a_decline_by_link_holds_no_account_and_lists_the_game_to_nobody() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+
+    let alice = register_player(app.clone(), "Alice").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            human(
+                "carol@example.com",
+                Some(SeatClaim::Email {
+                    email: "carol@example.com".to_string(),
+                }),
+            ),
+        ],
+    )
+    .await;
+    let invitation = persistence::get_invitations_for_game(&state.db, &game.id)
+        .await
+        .expect("invitations should load")
+        .remove(0);
+    let declined =
+        send_decline_by_link(app.clone(), Some(&carol.session_token), &invitation.id).await;
+    assert_eq!(declined.status(), StatusCode::NO_CONTENT);
+
+    let listed: Vec<api::game::GameSummaryDto> = read_json(
+        send_empty_auth(
+            app.clone(),
+            Method::GET,
+            "/games",
+            Some(&carol.session_token),
+        )
+        .await,
+    )
+    .await;
+    assert!(listed.is_empty(), "the game is not in Carol's list");
+    log_out(app.clone(), &carol.session_token).await;
+    assert_deleted(app, &state, &carol.player_id).await;
+}
+
 /// Inviting somebody and then changing the roster is ordinary behaviour, and
 /// invitations are keyed on seat number — so this checks the invitation still
 /// refers to the invitee, and still holds their account, after the roster it
@@ -638,12 +677,11 @@ async fn adding_a_seat_leaves_an_earlier_invitation_holding_its_invitee() {
 
     let (alice, bob, game) = alice_having_asked_bob(app.clone()).await;
 
-    let added = send_json_auth(
+    let added = send_add_seat(
         app.clone(),
-        Method::POST,
-        &format!("/games/{}/seats", game.id),
-        Some(&alice.session_token),
-        &human("Third seat", Some(SeatClaim::Open)),
+        &alice.session_token,
+        &game.id,
+        NewSeatDto::Open,
     )
     .await;
     assert_eq!(added.status(), StatusCode::OK, "adding a seat should work");
@@ -660,9 +698,10 @@ async fn adding_a_seat_leaves_an_earlier_invitation_holding_its_invitee() {
         .await,
     )
     .await;
-    assert_eq!(after.participants.len(), 3, "the roster should have grown");
+    assert_eq!(after.seats.len(), 3, "the roster should have grown");
     assert_eq!(
-        after.participants[1].display_name, "Bob",
+        after.seats[1].player_id.as_deref(),
+        Some(bob.player_id.as_str()),
         "an added seat should not renumber the seats before it"
     );
 
@@ -688,12 +727,28 @@ async fn hiding_a_game_does_not_make_its_players_deletable() {
     )
     .await;
 
-    hide_from_my_list(app.clone(), &playing.game.id, &playing.alice.session_token).await;
-    hide_from_my_list(app.clone(), &playing.game.id, &playing.bob.session_token).await;
+    hide_from_my_list(
+        app.clone(),
+        &playing.game.id,
+        &playing.alice.session_token,
+        0,
+    )
+    .await;
+    // Alice created the game: hiding her seat leaves it listed, so she hides
+    // it as its creator too.
+    let hidden = send_hide(
+        app.clone(),
+        &playing.alice.session_token,
+        &playing.game.id,
+        None,
+    )
+    .await;
+    assert_eq!(hidden.status(), StatusCode::OK);
+    hide_from_my_list(app.clone(), &playing.game.id, &playing.bob.session_token, 1).await;
 
     // DEL-5. Both lists are empty, so from the outside the accounts look
     // unattached — and neither can be deleted.
-    let alice_games: Vec<api::GameSummaryDto> = read_json(
+    let alice_games: Vec<api::game::GameSummaryDto> = read_json(
         send_empty_auth(
             app.clone(),
             Method::GET,
@@ -738,13 +793,13 @@ async fn personal_rows(state: &AppState, player_id: &str) -> (i64, i64, i64, i64
         count(state, "select count(*) from sessions where player_id = ?1", player_id).await,
         count(
             state,
-            "select count(*) from player_ratings where subject_kind = 'player' and subject_id = ?1",
+            "select count(*) from player_ratings where player_id = ?1",
             player_id,
         )
         .await,
         count(
             state,
-            "select count(*) from rating_history where subject_kind = 'player' and subject_id = ?1",
+            "select count(*) from rating_history where player_id = ?1",
             player_id,
         )
         .await,
@@ -831,6 +886,169 @@ async fn deleting_an_unknown_account_is_not_found() {
     );
 }
 
+/// DEL-2 and DEL-3: a seat its player withdrew and an invitation another
+/// declined each keep their account named by the game, and the start, which
+/// drops both seats, leaves the game's log naming them: neither account can be
+/// deleted until the game is.
+#[tokio::test]
+async fn cannot_delete_a_player_whose_seat_was_withdrawn_or_declined_even_after_the_start_drops_it()
+{
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let dave = register_player(app.clone(), "Dave").await;
+    let named = |name: &str| {
+        human(
+            name,
+            Some(SeatClaim::Named {
+                display_name: name.to_string(),
+            }),
+        )
+    };
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            named("Bob"),
+            named("Carol"),
+            named("Dave"),
+        ],
+    )
+    .await;
+    // Seats 0 to 3 are Alice's, Bob's, Carol's and Dave's.
+    assert_eq!(
+        send_accept(app.clone(), &carol.session_token, &game.id, 2)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_decline(app.clone(), &bob.session_token, &game.id, 1)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_accept(app.clone(), &dave.session_token, &game.id, 3)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_withdraw(app.clone(), &dave.session_token, &game.id, 3)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for gone in [&bob, &dave] {
+        assert_refused(app.clone(), &gone.player_id, &[&game.id]).await;
+    }
+
+    // The start drops both spent seats from the game...
+    let started = send_start(app.clone(), &alice.session_token, &game.id).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    {
+        let held = state.read_game(&game.id).await.expect("the game");
+        assert!(held.seats().iter().all(|seat| {
+            seat.holder() != Some(bob.player_id.as_str())
+                && seat.holder() != Some(dave.player_id.as_str())
+        }));
+    }
+    // ...and the log still names them.
+    for gone in [&bob, &dave] {
+        assert_refused(app.clone(), &gone.player_id, &[&game.id]).await;
+    }
+
+    abort_by_force(app.clone(), &state, &game.id).await;
+    sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
+    assert_deleted(app.clone(), &state, &bob.player_id).await;
+    assert_deleted(app, &state, &dave.player_id).await;
+}
+
+/// DEL-2: an account cannot be deleted while any seat names it, whether or not
+/// the seat was given up. With no invitation row or log entry left to find it
+/// (a bot's seat has none), a seat the creator withdrew and one its player
+/// declined still refuse the deletion: only the seat names the account.
+#[tokio::test]
+async fn cannot_delete_a_player_a_given_up_seat_names_with_no_invitation_row() {
+    let state = create_test_state(&test_database_url()).await;
+    let app = build_router(state.clone());
+    let alice = register_player(app.clone(), "Alice").await;
+    let bob = register_player(app.clone(), "Bob").await;
+    let carol = register_player(app.clone(), "Carol").await;
+    let named = |name: &str| {
+        human(
+            name,
+            Some(SeatClaim::Named {
+                display_name: name.to_string(),
+            }),
+        )
+    };
+    let game = create_game(
+        app.clone(),
+        &alice.session_token,
+        vec![
+            human("Alice", Some(SeatClaim::Creator)),
+            named("Bob"),
+            named("Carol"),
+        ],
+    )
+    .await;
+    // Seats 0 to 2 are Alice's, Bob's and Carol's.
+    assert_eq!(
+        send_decline(app.clone(), &bob.session_token, &game.id, 1)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_accept(app.clone(), &carol.session_token, &game.id, 2)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_withdraw(app.clone(), &alice.session_token, &game.id, 2)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for table in ["game_invitations", "game_events", "game_messages"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
+            .execute(&state.db)
+            .await
+            .expect("the rows should be removable");
+    }
+    {
+        let held = state.read_game(&game.id).await.expect("the game");
+        assert_eq!(held.seats()[1].state, SeatState::Declined);
+        assert_eq!(held.seats()[2].state, SeatState::Withdrawn);
+    }
+    for gone in [&bob, &carol] {
+        assert_refused(app.clone(), &gone.player_id, &[&game.id]).await;
+    }
+}
+
+/// Aborts a game in play the way an administrator does, so a test can sweep it.
+async fn abort_by_force(app: Router, state: &AppState, game_id: &str) {
+    let response = send_admin::<()>(
+        app,
+        Method::POST,
+        &format!("/admin/games/{game_id}/force-end"),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        state.read_game(game_id).await.expect("the game").status,
+        api::GameStatus::Aborted
+    );
+}
+
 /// DEL-3. Declining answers the invitation but does not detach the invitee:
 /// the seat it was for still carries their name, so deleting them would leave
 /// the roster offering a seat to somebody who no longer exists. Found user
@@ -841,8 +1059,7 @@ async fn declining_an_invitation_does_not_release_the_account() {
     let app = build_router(state.clone());
 
     let (alice, bob, game) = alice_having_asked_bob(app.clone()).await;
-    let invitation = invitation_for(app.clone(), &game.id, &bob.session_token).await;
-    decline(app.clone(), &invitation, &bob.session_token).await;
+    decline(app.clone(), &game.id, &bob.session_token).await;
 
     assert_refused(app.clone(), &bob.player_id, &[&game.id]).await;
 
@@ -942,12 +1159,16 @@ async fn retention_keeps_rating_history_when_it_sweeps_a_game() {
     )
     .await;
 
-    let after = count(
-        &state,
-        "select count(*) from rating_history where game_id = ?1",
-        &playing.game.id,
-    )
-    .await;
+    // The rows are the players', and name no game once the game is gone (#66).
+    let mut after = 0;
+    for player in [&playing.alice.player_id, &playing.bob.player_id] {
+        after += count(
+            &state,
+            "select count(*) from rating_history where player_id = ?1 and game_id is null",
+            player,
+        )
+        .await;
+    }
     assert_eq!(
         after, before,
         "every history row should outlive the game that produced it"
@@ -960,10 +1181,12 @@ async fn retention_keeps_rating_history_when_it_sweeps_a_game() {
 /// the loaded session and inside `snapshot_json` rather than in a column, so
 /// this sets it where the sweep reads it and then persists.
 async fn run_the_clock_out(state: &AppState, game_id: &str) {
-    let mut games = state.games.write().await;
-    let game = games.get_mut(game_id).expect("the game should be loaded");
+    let mut game = state
+        .lock_game(game_id)
+        .await
+        .expect("the game should be loaded");
     game.turn_started_at = now_unix_seconds() - game.move_time_limit_seconds as i64 - 60;
-    persistence::save_game(&state.db, game)
+    persistence::save_game(&state.db, &game)
         .await
         .expect("persisting the backdated turn should work");
 }
@@ -979,26 +1202,26 @@ async fn a_game_in_play_ends_itself_when_the_clock_runs_out() {
 
     let playing = create_two_human_game(app.clone()).await;
     let bag_before = state
-        .games
-        .read()
+        .lock_game(&playing.game.id)
         .await
-        .get(&playing.game.id)
         .expect("loaded")
-        .bag
+        .bag()
         .len();
 
     run_the_clock_out(&state, &playing.game.id).await;
     trigger_sweeps(app.clone(), &state, &playing.alice.session_token).await;
 
     {
-        let games = state.games.read().await;
-        let game = games.get(&playing.game.id).expect("still loaded");
+        let game = state
+            .lock_game(&playing.game.id)
+            .await
+            .expect("still loaded");
         assert!(
-            game.participants[0].resigned,
+            game.seats()[0].has_left(),
             "the seat that ran out of time should be retired"
         );
         assert!(
-            game.bag.len() > bag_before,
+            game.bag().len() > bag_before,
             "and the tiles it held should be back in the bag"
         );
         assert_eq!(
@@ -1032,10 +1255,12 @@ async fn a_timed_out_seat_leaves_the_others_playing() {
     trigger_sweeps(app.clone(), &state, &playing.alice.session_token).await;
 
     {
-        let games = state.games.read().await;
-        let game = games.get(&playing.game.id).expect("still loaded");
+        let game = state
+            .lock_game(&playing.game.id)
+            .await
+            .expect("still loaded");
         assert!(
-            game.participants[0].resigned,
+            game.seats()[0].has_left(),
             "the seat on turn should be retired"
         );
         assert_eq!(
@@ -1129,14 +1354,7 @@ async fn the_refusal_says_who_is_in_each_game_and_where_it_has_got_to() {
 // ====================================== a game can always record what happens
 
 async fn force_resign(app: Router, game_id: &str, seat: u8, token: &str) {
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        &format!("/games/{game_id}/seats/{seat}/force-resign"),
-        Some(token),
-        &serde_json::json!({}),
-    )
-    .await;
+    let response = send_force_resign(app, token, game_id, seat).await;
     assert_eq!(
         response.status(),
         StatusCode::OK,
@@ -1152,9 +1370,9 @@ async fn force_resign(app: Router, game_id: &str, seat: u8, token: &str) {
 /// way a test can tell the difference.
 async fn status_after_reload(database_url: &str, game_id: &str) -> api::GameStatus {
     let reloaded = create_test_state(database_url).await;
-    let games = reloaded.games.read().await;
-    games
-        .get(game_id)
+    reloaded
+        .lock_game(game_id)
+        .await
         .expect("the game should reload from the database")
         .status
 }
@@ -1300,48 +1518,29 @@ async fn a_timeout_announces_a_finish_only_when_the_game_finishes() {
 
     // Three seats: retiring one leaves two playing, so the game carries on.
     let three = create_three_human_game(app.clone()).await;
-    let mut events = state.events.subscribe();
+    let mut updates = watch(&state, &three.game.id, &three.alice).await;
     run_the_clock_out(&state, &three.game.id).await;
     trigger_sweeps(app.clone(), &state, &three.alice.session_token).await;
 
-    let mut announced_finished = false;
-    let mut announced_update = false;
-    while let Ok(event) = events.try_recv() {
-        match event {
-            GameEventDto::GameFinished { game } if game.id == three.game.id => {
-                announced_finished = true;
-            }
-            GameEventDto::StateUpdated { game } if game.id == three.game.id => {
-                announced_update = true;
-            }
-            _ => {}
-        }
-    }
+    let Some(game_wire::GameUpdate::Game { view, because }) = updates.next().await else {
+        panic!("the seat going should reach the two still playing");
+    };
+    assert_eq!(view.status, game_wire::GameStatus::Active);
     assert!(
-        announced_update,
-        "the seat going should reach the two still playing"
-    );
-    assert!(
-        !announced_finished,
-        "but not as a finish — they are still in the game"
+        matches!(because, Some(api::game::GameEventDto::TimedOut { .. })),
+        "a timeout, not a finish — they are still in the game"
     );
 
     // Two seats: retiring one leaves one, so the game really does end.
     let two = create_two_human_game(app.clone()).await;
-    let mut events = state.events.subscribe();
+    let mut updates = watch(&state, &two.game.id, &two.alice).await;
     run_the_clock_out(&state, &two.game.id).await;
     trigger_sweeps(app.clone(), &state, &two.alice.session_token).await;
 
-    let mut finished_dto = None;
-    while let Ok(event) = events.try_recv() {
-        if let GameEventDto::GameFinished { game } = event
-            && game.id == two.game.id
-        {
-            finished_dto = Some(game);
-        }
-    }
-    let finished = finished_dto.expect("the last seat standing should end the game");
-    assert_eq!(finished.status, api::GameStatus::Finished);
+    let Some(game_wire::GameUpdate::Game { view, .. }) = updates.next().await else {
+        panic!("the last seat standing should end the game");
+    };
+    assert_eq!(view.status, game_wire::GameStatus::Finished);
 }
 
 // ------------------------------------------------------- signing an account out

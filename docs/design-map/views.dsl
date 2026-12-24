@@ -3,17 +3,17 @@
         }
         component tle.server "server-requests" "the game server, taking a request" {
             include tle.caddy tle.cli tle.server.throttle tle.server.api
-            include tle.server.auth tle.server.games tle.server.roster tle.server.invitations
+            include tle.server.auth tle.server.games tle.server.invitations
             include tle.server.scheduler tle.server.events tle.server.catalog tle.server.ratings
             include tle.server.adminApi tle.server.metrics
         }
         component tle.server "server-games" "the game server, changing a game" {
-            include tle.server.games tle.server.roster tle.server.invitations tle.server.scheduler
-            include tle.server.adminApi tle.server.session tle.server.proxy tle.server.engines
+            include tle.server.games tle.server.invitations tle.server.scheduler tle.server.events
+            include tle.server.adminApi tle.server.session tle.server.bots tle.server.engines
             include tle.server.rules tle.server.catalog
         }
         component tle.server "server-storage" "the game server, storing games and ratings" {
-            include tle.server.games tle.server.roster tle.server.invitations tle.server.scheduler
+            include tle.server.games tle.server.invitations tle.server.scheduler tle.server.bots
             include tle.server.adminApi tle.server.store tle.server.ratings tle.db
             include tle.server.api
         }

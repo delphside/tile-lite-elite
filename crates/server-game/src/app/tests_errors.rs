@@ -9,10 +9,9 @@ use crate::app::tests::{
     create_test_state, create_two_human_game, create_two_human_game_waiting, register_player,
     send_admin, start_capturing_log_on_this_thread, test_database_url,
 };
-use api::{
-    CreateGameRequest, CreateSeatRequest, ErrorType, GameStateDto, InvitePlayerRequest,
-    PostChatMessageRequest, SeatClaim, SeatKind, SwapSeatsRequest,
-};
+use api::game::GameStateDto;
+use api::game::{GameMessageDto as M, NewSeatDto};
+use api::{CreateGameRequest, CreateSeatRequest, ErrorType, SeatClaim, SeatKind};
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use serde_json::{Value, json};
@@ -210,6 +209,23 @@ fn game_request(seats: Vec<CreateSeatRequest>, limit: Option<u64>) -> Value {
     .unwrap()
 }
 
+/// A game message as the JSON body of `POST /games/{id}/messages`.
+fn message(message: M) -> Value {
+    serde_json::to_value(message).unwrap()
+}
+
+/// A message to a game, answered as `call` answers.
+async fn send_msg(app: &Router, token: Option<&str>, game_id: &str, message_: M) -> Reply {
+    call(
+        app,
+        Method::POST,
+        &format!("/games/{game_id}/messages"),
+        token,
+        Some(message(message_)),
+    )
+    .await
+}
+
 async fn register(app: &Router, name: &str) -> api::PlayerSessionDto {
     register_player(app.clone(), name).await
 }
@@ -282,22 +298,16 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
         ),
         (
             Method::POST,
-            format!("/games/{gid}/reorder-seats"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(
-                serde_json::to_value(SwapSeatsRequest {
-                    seat_a: 0,
-                    seat_b: 1,
-                })
-                .unwrap(),
-            ),
+            Some(message(M::SeatsSwapped { a: 0, b: 1 })),
             Reason::NotGameCreator,
         ),
         (
             Method::POST,
-            format!("/games/{gid}/seats/0/withdraw"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            None,
+            Some(message(M::SeatWithdrawn { seat: 0 })),
             Reason::NotYourSeat,
         ),
         (
@@ -309,16 +319,16 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
         ),
         (
             Method::POST,
-            format!("/games/{gid}/chat"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(serde_json::to_value(PostChatMessageRequest { body: "   ".into() }).unwrap()),
+            Some(message(M::ChatPosted { body: "   ".into() })),
             Reason::ChatEmpty,
         ),
         (
             Method::POST,
-            format!("/games/{gid}/chat"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(serde_json::to_value(PostChatMessageRequest { body: too_long }).unwrap()),
+            Some(message(M::ChatPosted { body: too_long })),
             Reason::ChatTooLong,
         ),
         (
@@ -360,9 +370,9 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
         ),
         (
             Method::POST,
-            format!("/games/{gid}/start"),
+            format!("/games/{gid}/messages"),
             Some(bob),
-            Some(json!({})),
+            Some(message(M::Start)),
             Reason::NotGameCreator,
         ),
     ];
@@ -471,6 +481,55 @@ async fn the_delete_user_refusal_keeps_its_blocking_games() {
     .await;
     let body = assert_problem(&reply, Reason::AccountHasGames);
     assert_eq!(body["blocking_games"][0]["id"], game.game.id);
+}
+
+/// DEL-2, defensively: a game whose log names the account blocks its deletion,
+/// as an actor and as a chat event's payload, though nothing else in the game
+/// does, and the refusal names the game (DEL-6).
+#[tokio::test]
+async fn an_account_a_games_log_names_cannot_be_deleted() {
+    for (actor, kind, payload) in [
+        (Some("{id}"), "placed", "{}"),
+        (
+            None,
+            "chat_posted",
+            r#"{"kind":"chat_posted","player":"{id}"}"#,
+        ),
+    ] {
+        let (app, state) = fresh_app().await;
+        let game = create_two_human_game_waiting(app.clone()).await;
+        let zed = register(&app, "Zed").await.player_id;
+        let delete = |app: Router| {
+            let zed = zed.clone();
+            async move {
+                read(
+                    send_admin::<()>(
+                        app,
+                        Method::DELETE,
+                        &format!("/admin/users/{zed}"),
+                        crate::app::tests::loopback_peer(),
+                        None,
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+        sqlx::query(
+            "insert into game_events (game_id, seq, version, kind, actor_id, payload_json, created_at)
+             values (?1, 1000, 1000, ?2, ?3, ?4, 0)",
+        )
+        .bind(&game.game.id)
+        .bind(kind)
+        .bind(actor.map(|a| a.replace("{id}", &zed)))
+        .bind(payload.replace("{id}", &zed))
+        .execute(&state.db)
+        .await
+        .expect("the log row is inserted");
+        let reply = delete(app.clone()).await;
+        let body = assert_problem(&reply, Reason::AccountHasGames);
+        assert_eq!(body["blocking_games"][0]["id"], game.game.id, "{kind}");
+    }
 }
 
 #[tokio::test]
@@ -634,138 +693,64 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     let g = create_two_human_game_waiting(app.clone()).await;
     let (alice, bob, gid) = (&g.alice.session_token, &g.bob.session_token, &g.game.id);
 
-    let swap = serde_json::to_value(SwapSeatsRequest {
-        seat_a: 0,
-        seat_b: 1,
-    })
-    .unwrap();
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        Some(bob),
-        Some(swap.clone()),
-    )
-    .await;
+    let swap = || M::SeatsSwapped { a: 0, b: 1 };
+    let refused = send_msg(&app, Some(bob), gid, swap()).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        Some(alice),
-        Some(swap),
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, swap()).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let add = serde_json::to_value(seat(SeatKind::Human, "Zed", Some(SeatClaim::Open))).unwrap();
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats"),
-        Some(bob),
-        Some(add.clone()),
-    )
-    .await;
+    let add = || M::SeatAdded {
+        seat: NewSeatDto::Open,
+    };
+    let refused = send_msg(&app, Some(bob), gid, add()).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats"),
-        Some(alice),
-        Some(add),
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, add()).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/2/remove"),
-        Some(bob),
-        None,
-    )
-    .await;
+    // A seat is given up by the creator or its own player: Bob is neither of
+    // the new open seat's (the old removal said "the creator's"; the message
+    // says whose seat it is not).
+    let refused = send_msg(&app, Some(bob), gid, M::SeatWithdrawn { seat: 2 }).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
-    assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/2/remove"),
-        Some(alice),
-        None,
-    )
-    .await;
+    assert_problem(&refused, Reason::NotYourSeat);
+    let ok = send_msg(&app, Some(alice), gid, M::SeatWithdrawn { seat: 2 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    // After the swap Bob holds seat 0 and Alice seat 1.
-    let refused = call(
+    // Bob's seat has the id 1, whatever number the swap gave it: a third
+    // player may not give it up, and Bob may.
+    let carol = register(&app, "Carol").await;
+    let refused = send_msg(
         &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/0/withdraw"),
-        Some(alice),
-        None,
+        Some(&carol.session_token),
+        gid,
+        M::SeatWithdrawn { seat: 1 },
     )
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotYourSeat);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/0/withdraw"),
-        Some(bob),
-        None,
-    )
-    .await;
+    let ok = send_msg(&app, Some(bob), gid, M::SeatWithdrawn { seat: 1 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/abort"),
-        Some(bob),
-        None,
-    )
-    .await;
+    let refused = send_msg(&app, Some(bob), gid, M::Abort).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/abort"),
-        Some(alice),
-        None,
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, M::Abort).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
     // Force-resign, on an active game.
     let (app, _state) = fresh_app().await;
     let g = create_two_human_game(app.clone()).await;
     let (alice, bob, gid) = (&g.alice.session_token, &g.bob.session_token, &g.game.id);
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/0/force-resign"),
-        Some(bob),
-        None,
-    )
-    .await;
+    let refused = send_msg(&app, Some(bob), gid, M::ForceResign { seat: 0 }).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/seats/1/force-resign"),
-        Some(alice),
-        None,
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, M::ForceResign { seat: 1 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    // Invitations: inviting to another's game, and accepting another's invitation.
+    // Invitations: adding a seat to another's game, and accepting another's
+    // invitation.
     let (app, _state) = fresh_app().await;
     let alice = register(&app, "Alice").await;
     let bob = register(&app, "Bob").await;
@@ -788,139 +773,103 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
         .text,
     )
     .unwrap();
-    // A seat added to a waiting game carries no invitation yet.
-    let added = call(
+    // A seat added to a waiting game is invited with it: Bob's, the third.
+    let added = send_msg(
         &app,
-        Method::POST,
-        &format!("/games/{}/seats", created.id),
         Some(&alice.session_token),
-        Some(serde_json::to_value(seat(SeatKind::Human, "Seat", Some(SeatClaim::Open))).unwrap()),
+        &created.id,
+        M::SeatAdded {
+            seat: NewSeatDto::ByName {
+                display_name: "Bob".to_string(),
+            },
+        },
     )
     .await;
     assert_eq!(added.status, StatusCode::OK, "{}", added.text);
-    let invite = |name: &str, seat_number: u8| {
-        serde_json::to_value(InvitePlayerRequest {
-            invited_display_name: Some(name.to_string()),
-            invited_email: None,
-            seat_number,
-        })
-        .unwrap()
-    };
-    let uri = format!("/games/{}/invite", created.id);
-    let refused = call(
+    let refused = send_msg(
         &app,
-        Method::POST,
-        &uri,
         Some(&bob.session_token),
-        Some(invite("Carol", 2)),
+        &created.id,
+        M::SeatAdded {
+            seat: NewSeatDto::ByName {
+                display_name: "Carol".to_string(),
+            },
+        },
     )
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = call(
-        &app,
-        Method::POST,
-        &uri,
-        Some(&alice.session_token),
-        Some(invite("Bob", 2)),
+    let listed: Vec<api::game::GameSummaryDto> = serde_json::from_str(
+        &call(&app, Method::GET, "/games", Some(&bob.session_token), None)
+            .await
+            .text,
     )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
-    let invitation: api::GameInvitationDto = serde_json::from_str(&ok.text).unwrap();
-    let accept = format!("/invitations/{}/accept", invitation.id);
-    let refused = call(
+    .unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|summary| summary.id == created.id && summary.invitation_seat.is_some()),
+        "Bob's list carries the invitation sent with the seat"
+    );
+    let accept = M::InvitationAccepted { seat: 2 };
+    let refused = send_msg(
         &app,
-        Method::POST,
-        &accept,
         Some(&carol.session_token),
-        None,
+        &created.id,
+        accept.clone(),
     )
     .await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotYourInvitation);
-    let ok = call(&app, Method::POST, &accept, Some(&bob.session_token), None).await;
+    let ok = send_msg(&app, Some(&bob.session_token), &created.id, accept).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 }
 
-/// Starting a game, asking for a suggestion and reordering seats answer 401
-/// to a caller with no session, which the first two answered 403 and the third
-/// did not check.
+/// Starting a game and reordering seats answer 401 to a caller with no
+/// session, which starting answered 403 and reordering did not check.
 #[tokio::test]
-async fn start_suggest_and_reorder_without_a_session_are_401_and_succeed_with_one() {
+async fn start_and_reorder_without_a_session_are_401_and_succeed_with_one() {
     let (app, _state) = fresh_app().await;
     let g = create_two_human_game_waiting(app.clone()).await;
     let (alice, gid) = (&g.alice.session_token, &g.game.id);
-    let swap = serde_json::to_value(SwapSeatsRequest {
-        seat_a: 0,
-        seat_b: 1,
-    })
-    .unwrap();
+    let swap = || M::SeatsSwapped { a: 0, b: 1 };
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        None,
-        Some(swap.clone()),
-    )
-    .await;
+    let refused = send_msg(&app, None, gid, swap()).await;
     assert_problem(&refused, Reason::SignInRequired);
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/reorder-seats"),
-        Some("dead"),
-        Some(swap),
-    )
-    .await;
+    let refused = send_msg(&app, Some("dead"), gid, swap()).await;
     assert_problem(&refused, Reason::SessionExpired);
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/start"),
-        None,
-        Some(json!({})),
-    )
-    .await;
+    let refused = send_msg(&app, None, gid, M::Start).await;
     assert_problem(&refused, Reason::SignInRequired);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/start"),
-        Some(alice),
-        Some(json!({})),
-    )
-    .await;
+    let ok = send_msg(&app, Some(alice), gid, M::Start).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+}
 
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/suggest"),
-        None,
-        None,
-    )
-    .await;
-    assert_problem(&refused, Reason::SignInRequired);
-    let refused = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/suggest"),
-        Some(&g.bob.session_token),
-        None,
-    )
-    .await;
-    assert_problem(&refused, Reason::NotYourSeat);
-    let ok = call(
-        &app,
-        Method::POST,
-        &format!("/games/{gid}/suggest"),
-        Some(alice),
-        None,
-    )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+/// Hints wait for #585: the route that played the move against RATE-4 is gone,
+/// so a call to its old path finds nothing, whoever makes it.
+#[tokio::test]
+async fn the_old_suggest_path_answers_404() {
+    let (app, _state) = fresh_app().await;
+    let g = create_two_human_game_waiting(app.clone()).await;
+    let (alice, gid) = (&g.alice.session_token, &g.game.id);
+    let path = format!("/games/{gid}/suggest");
+
+    for verb in [Method::POST, Method::GET] {
+        let signed_in = call(&app, verb.clone(), &path, Some(alice), None).await;
+        assert_eq!(
+            signed_in.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            signed_in.text
+        );
+        let anonymous = call(&app, verb, &path, None, None).await;
+        assert_eq!(
+            anonymous.status,
+            StatusCode::NOT_FOUND,
+            "{}",
+            anonymous.text
+        );
+    }
 }
 
 // --- T13: violations ---------------------------------------------------------
@@ -1548,8 +1497,9 @@ mod websocket {
         assert!(crockford(upgraded.header("x-request-id").unwrap()));
     }
 
-    /// 4404 when its game is deleted, 4500 when the server fails sending, and
-    /// 1001 when the server stops.
+    /// 4404 when its game is deleted, and 1001 when the server stops. A socket
+    /// that reads slowly is not closed: it is given the newest state
+    /// (`tests_event_stream`).
     #[tokio::test]
     async fn a_live_socket_closes_with_4000_plus_the_status_or_going_away() {
         let (_state, app, g, addr) = fixture().await;
@@ -1572,23 +1522,6 @@ mod websocket {
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
         assert_eq!(close_code(&mut socket.stream).await, 4404);
 
-        // Sending fails for the server's own reason: the socket fell behind the
-        // broadcast. Nothing awaits between these sends, so the receiver lags.
-        let (state, _app, g, addr) = fixture().await;
-        let path = format!(
-            "/games/{}/events?token={}",
-            g.game.id, g.alice.session_token
-        );
-        let mut socket = connect(addr, &path).await;
-        assert_eq!(socket.status, 101);
-        let dto = state.games.read().await.get(&g.game.id).unwrap().to_dto();
-        for _ in 0..200 {
-            let _ = state
-                .events
-                .send(api::GameEventDto::StateUpdated { game: dto.clone() });
-        }
-        assert_eq!(close_code(&mut socket.stream).await, 4500);
-
         // The server stops.
         let (state, _app, g, addr) = fixture().await;
         let path = format!(
@@ -1602,10 +1535,18 @@ mod websocket {
     }
 }
 
-// --- T6: an engine's fault is a defect, said in the one sentence ------------------
+// --- T6: an engine's fault is the bot's problem, and a person's request never sees it ---
 
 /// An engine that always panics, under the id the registry already lists.
 struct PanickingEngine(engine_core::EngineMetadata);
+
+struct PanickingPlayer;
+
+impl engine_core::EnginePlayer for PanickingPlayer {
+    fn choose_action(&mut self, _: engine_core::EngineRequest<'_>) -> engine_core::EngineResponse {
+        panic!("the engine blew up on its own words")
+    }
+}
 
 impl engine_core::GameEngine for PanickingEngine {
     fn metadata(&self) -> &engine_core::EngineMetadata {
@@ -1615,11 +1556,33 @@ impl engine_core::GameEngine for PanickingEngine {
     fn choose_action(&self, _: engine_core::EngineRequest<'_>) -> engine_core::EngineResponse {
         panic!("the engine blew up on its own words")
     }
+
+    fn max_level(&self) -> engine_core::Level {
+        engine_core::Level(1)
+    }
+
+    fn default_level(&self) -> engine_core::Level {
+        engine_core::Level(1)
+    }
+
+    fn start(
+        &self,
+        _: engine_core::Level,
+    ) -> Result<Box<dyn engine_core::EnginePlayer>, engine_core::LevelError> {
+        Ok(Box::new(PanickingPlayer))
+    }
 }
 
-/// A started game, a human and the engine, with the engine to move.
-async fn engine_to_move(panicking: bool) -> (AppState, String) {
+/// A started game, a human and the engine: the human's pass puts the engine on
+/// turn, and the answer to it is the human's own.
+async fn engine_to_move(panicking: bool) -> (AppState, String, StatusCode) {
     let mut state = create_test_state(&test_database_url()).await;
+    if panicking {
+        let metadata = engine_core::GameEngine::metadata(&engine_core::GreedyEngine::new()).clone();
+        state.engines = crate::game_state::EngineRegistry {
+            engines: vec![std::sync::Arc::new(PanickingEngine(metadata))],
+        };
+    }
     let app = build_router_with(state.clone(), Router::new());
     let ann = register(&app, "Ann").await.session_token;
     let engine = CreateSeatRequest {
@@ -1641,89 +1604,63 @@ async fn engine_to_move(panicking: bool) -> (AppState, String) {
     )
     .await;
     let game_id = created.json()["id"].as_str().unwrap().to_string();
-    // Started with the engine that works; the registry is swapped after.
-    call(
-        &app,
-        Method::POST,
-        &format!("/games/{game_id}/start"),
-        Some(&ann),
-        Some(json!({})),
-    )
-    .await;
-    {
-        let mut games = state.games.write().await;
-        let game = games.get_mut(&game_id).expect("the game is in memory");
+    send_msg(&app, Some(&ann), &game_id, M::Start).await;
+    let current = {
+        let game = state
+            .lock_game(&game_id)
+            .await
+            .expect("the game is in memory");
         assert_eq!(game.status, api::GameStatus::Active);
-        game.current_seat = 1;
-    }
-    if panicking {
-        let metadata = engine_core::GameEngine::metadata(&engine_core::GreedyEngine::new()).clone();
-        state.engines = crate::game_state::EngineRegistry {
-            engines: vec![std::sync::Arc::new(PanickingEngine(metadata))],
-        };
-    }
-    (state, game_id)
-}
-
-/// The route that runs the engine's turn the way a handler does, so the answer
-/// goes through the request-ID layer and the body is the real one.
-fn engine_route(state: AppState) -> Router {
-    let extra = Router::new().route(
-        "/__engine/{id}",
-        get(
-            |State(state): State<AppState>, Path(id): Path<String>| async move {
-                games::run_engine_turns(&state, &id).await?;
-                Ok::<_, ApiProblem>("played")
-            },
-        ),
-    );
-    build_router_with(state, extra)
+        game.current_seat
+    };
+    assert_eq!(current, 0, "the human moves first");
+    let answer = send_msg(&app, Some(&ann), &game_id, M::Pass { seat: 0 }).await;
+    (state, game_id, answer.status)
 }
 
 #[tokio::test]
-async fn an_engine_that_panics_answers_the_one_sentence_and_logs_the_cause() {
+async fn an_engine_that_panics_leaves_the_seat_on_turn_and_never_fails_a_persons_request() {
     let log = start_capturing_log_on_this_thread();
-    let (state, game_id) = engine_to_move(true).await;
-    let app = engine_route(state);
-    let reply = call(
-        &app,
-        Method::GET,
-        &format!("/__engine/{game_id}"),
-        None,
-        None,
-    )
-    .await;
-    let body = assert_problem(&reply, Reason::EngineFailed);
-    assert_eq!(body["detail"], INTERNAL_MESSAGE);
-    for word in ["greedy-v1", "panicked", "blew up"] {
-        assert!(
-            !reply.text.to_lowercase().contains(word),
-            "{word}: {}",
-            reply.text
-        );
-    }
+    let (state, game_id, answer) = engine_to_move(true).await;
+    assert_eq!(
+        answer,
+        StatusCode::OK,
+        "the person's pass is answered as saved, whatever the engine does next"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !log.text().contains("engine panicked while choosing a move") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the panic should be logged");
     let logged = log.text();
     let line = logged
         .lines()
-        .find(|line| line.contains("a game rule reached a state it should not"))
-        .unwrap_or_else(|| panic!("no defect line in {logged}"));
+        .find(|line| line.contains("engine panicked while choosing a move"))
+        .expect("the line");
     assert!(line.contains("ERROR"), "{line}");
     assert!(
-        line.contains("greedy-v1") && line.contains("blew up"),
+        line.contains(&game_id) && line.contains("blew up"),
         "{line}"
     );
-    assert!(line.contains(&reply.request_id()), "{line}");
+    let game = state.lock_game(&game_id).await.expect("the game exists");
+    assert_eq!(game.current_seat, 1, "the seat stays on turn");
+    assert_eq!(game.moves.len(), 1, "only the person's pass was recorded");
+    drop(game);
 
-    // The same turn, with an engine that works, is served.
-    let (state, game_id) = engine_to_move(false).await;
-    let app = engine_route(state);
-    let ok = call(
-        &app,
-        Method::GET,
-        &format!("/__engine/{game_id}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    // The same turn, with an engine that works, is played.
+    let (state, game_id, _) = engine_to_move(false).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let game = state.lock_game(&game_id).await.expect("the game exists");
+            if game.moves.iter().any(|record| record.seat_number == 1) {
+                break;
+            }
+            drop(game);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the working engine should play");
 }

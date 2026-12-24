@@ -1,8 +1,8 @@
 //! Operator tooling for a tile-lite-elite server: list/delete users, reset
-//! passwords, list/delete/force-end games. Talks to the server's `/admin/*`
-//! endpoints over plain HTTP rather than touching the database directly, so
-//! it can't drift from the cascading-delete/password-hashing logic the
-//! server already has to get right for its own sake.
+//! passwords, list/delete/abort games (`force-end`). Talks to the server's
+//! `/admin/*` endpoints over plain HTTP rather than touching the database
+//! directly, so it can't drift from the cascading-delete/password-hashing
+//! logic the server already has to get right for its own sake.
 //!
 //! The server only accepts these endpoints from loopback callers — running
 //! this CLI IS the authentication, in the sense that you need to be on the
@@ -148,11 +148,12 @@ enum GamesAction {
         older_than_days: Option<i64>,
     },
     /// Delete a game and all its moves, chat, participants, invitations and
-    /// rating history.
+    /// rating history. Refused for a game in play (ADM-2): abort it first with
+    /// `force-end`, or wait for it to end or time out.
     Delete { game_id: String },
-    /// Mark a stuck or abandoned game Finished without going through
-    /// per-seat resignation. Doesn't touch scores. Refused for a game that
-    /// has already finished or been aborted.
+    /// Abort a stuck or abandoned game, waiting or in play, as its creator
+    /// may: it records no result and changes nobody's rating. Refused for a
+    /// game that has already finished or been aborted.
     ForceEnd { game_id: String },
 }
 
@@ -704,10 +705,11 @@ fn run_games(
             );
         }
         GamesAction::ForceEnd { game_id } => {
-            // The server returns the whole finished game, not just a status
-            // code — worth showing, since the scores are the one thing an
-            // operator wants to see after ending a game by hand.
-            let finished: api::GameStateDto = check_response(
+            // The server returns the game as the abort left it, not just a
+            // status code — worth showing, since the scores as they stood are
+            // the one thing an operator wants to see after ending a game by
+            // hand.
+            let aborted: api::AdminGameSummaryDto = check_response(
                 client
                     .post(format!("{server}/admin/games/{game_id}/force-end"))
                     .send()
@@ -716,18 +718,18 @@ fn run_games(
             .json()
             .map_err(fmt_err)?;
             if output.json {
-                print_json(&finished)?;
+                print_json(&aborted)?;
                 return Ok(());
             }
-            println!("Game {game_id} marked finished.");
-            println!("Final scores: {}", describe_final_scores(&finished));
+            println!("Game {game_id} aborted.");
+            println!("Scores as they stood: {}", describe_scores(&aborted));
         }
     }
     Ok(())
 }
 
-fn describe_final_scores(game: &api::GameStateDto) -> String {
-    let mut seats: Vec<&api::ParticipantDto> = game.participants.iter().collect();
+fn describe_scores(game: &api::AdminGameSummaryDto) -> String {
+    let mut seats: Vec<&api::AdminParticipantDto> = game.participants.iter().collect();
     seats.sort_by_key(|seat| seat.seat_number);
     seats
         .iter()
@@ -859,8 +861,10 @@ fn check_response(
 /// terminal and type it somewhere.
 /// Turn a display name or an account id into an id.
 ///
-/// `display_name` is `not null unique` in the schema, so a name identifies
-/// exactly one account — which is what makes accepting either safe. The
+/// A name is compared as the server compares it
+/// (`api::display_name::fold_display_name`): `display_name_folded` is unique in
+/// the schema, so a name, however typed, identifies exactly one account, which
+/// is what makes accepting either safe. The
 /// admin API only takes ids, so a name is resolved here by listing users
 /// rather than by adding a lookup endpoint for one caller.
 ///
@@ -883,13 +887,22 @@ fn resolve_user(
     .json()
     .map_err(fmt_err)?;
 
-    match users
-        .iter()
-        .find(|candidate| candidate.display_name == user)
-    {
+    match find_user_by_name(&users, user) {
         Some(found) => Ok(found.id.clone()),
         None => Ok(user.to_string()),
     }
+}
+
+/// The user whose display name is `name`, compared as the server compares
+/// names: both folded, so case, spacing and compatibility forms do not matter.
+fn find_user_by_name<'a>(
+    users: &'a [api::AdminPlayerSummaryDto],
+    name: &str,
+) -> Option<&'a api::AdminPlayerSummaryDto> {
+    let wanted = api::display_name::fold_display_name(name);
+    users
+        .iter()
+        .find(|candidate| api::display_name::fold_display_name(&candidate.display_name) == wanted)
 }
 
 fn generate_password() -> String {
@@ -904,6 +917,40 @@ fn generate_password() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn user(id: &str, display_name: &str) -> api::AdminPlayerSummaryDto {
+        api::AdminPlayerSummaryDto {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            email: String::new(),
+            created_at: 0,
+            last_seen_at: None,
+            rating: None,
+            games_rated: 0,
+        }
+    }
+
+    #[test]
+    fn a_name_is_found_as_the_server_compares_names() {
+        // The server's unique key is the fold, so the tool must find an account
+        // by case, spacing, a full-width form or an invisible character.
+        let users = [user("a", "José Garcia"), user("b", "ＪＯＨＮ")];
+        for typed in [
+            "josé garcia",
+            "  JOSÉ   Garcia ",
+            "Jos\u{e9}\u{200B} Garcia",
+        ] {
+            assert_eq!(
+                find_user_by_name(&users, typed).map(|u| u.id.as_str()),
+                Some("a")
+            );
+        }
+        assert_eq!(
+            find_user_by_name(&users, "john").map(|u| u.id.as_str()),
+            Some("b")
+        );
+        assert!(find_user_by_name(&users, "nobody").is_none());
+    }
 
     #[test]
     fn formats_an_epoch_second_as_a_utc_date_time() {
@@ -1070,5 +1117,21 @@ mod tests {
         assert_eq!(exit_for(429, &problem(Reason::TooManyRequests)), 75);
         assert_eq!(exit_for(503, &problem(Reason::ServiceBusy)), 75);
         assert_eq!(exit_for(500, &problem(Reason::Internal)), 70);
+    }
+
+    /// ADM-2: the refusal of a game in play is a business answer, exit 1, and
+    /// the operator reads the server's sentence, which says what to do.
+    #[test]
+    fn deleting_a_game_in_play_is_refused_in_words_the_operator_can_act_on() {
+        let failure = Failure::from_problem(
+            400,
+            api::ApiError {
+                reason: Some(Reason::GameInPlay),
+                detail: "The game is in play: force-end it before deleting it".to_string(),
+                ..api::ApiError::default()
+            },
+        );
+        assert_eq!(failure.exit, 1);
+        assert!(failure.detail.contains("force-end it before deleting it"));
     }
 }

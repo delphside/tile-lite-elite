@@ -88,9 +88,20 @@ pub(crate) async fn admin_delete_user(
     State(state): State<AppState>,
     Path(player_id): Path<String>,
 ) -> Result<StatusCode, ApiProblem> {
+    // The account of a bot the server runs is the bot's identity: deleting it
+    // would take the bot out from under the games it plays (owner, 2026-11-15).
+    // Taking it off the list is the operator's, and the server's next start.
+    if state.bot_list.lists(&player_id) {
+        return Err(ApiProblem::new(
+            Reason::AccountIsListedBot,
+            "That account is one of the bots this server runs. Remove it from \
+             TILE_LITE_ELITE_BOTS and restart the server, then delete the account.",
+        ));
+    }
+
     // Refuse while anything still refers to the account — a game it created,
-    // a seat it holds, or an invitation it has not answered
-    // (docs/1.0-rules.md, DEL-2).
+    // a seat that names it in any state (given up or not), an invitation or a
+    // log entry (docs/4.1.0-rules.md, DEL-2).
     //
     // Deleting a user with games attached is what raises every awkward
     // question: unclaimed seats, an unmanageable game whose creator is gone,
@@ -108,25 +119,43 @@ pub(crate) async fn admin_delete_user(
             .await
             .map_err(ApiProblem::from_sqlx)?;
 
-        let games = state.games.read().await;
-        let attached: Vec<&GameSession> = games
-            .values()
-            .filter(|game| {
-                game.creator_player_id.as_deref() == Some(player_id.as_str())
-                    || game
-                        .participants
-                        .iter()
-                        .any(|seat| seat.player_id.as_deref() == Some(player_id.as_str()))
-            })
-            .collect();
+        // One game's lock at a time: each game is read under its own lock
+        // and released before the next, so the pass never holds two.
+        let mut attached: Vec<(String, api::GameStatus, Vec<api::AdminParticipantDto>)> =
+            Vec::new();
         // One row per game, whatever number of ways it refers to the account.
         // A creator who invited somebody is both attached and mentioned, and
         // listing their own game twice would read as two problems.
-        let mentioned: Vec<&GameSession> = mentioned_by
-            .iter()
-            .filter(|game_id| !attached.iter().any(|game| &&game.id == game_id))
-            .filter_map(|game_id| games.get(game_id))
-            .collect();
+        let mut mentioned: Vec<(String, api::GameStatus, Vec<api::AdminParticipantDto>)> =
+            Vec::new();
+        for handle in state.game_handles().await {
+            // A stuck game is not skipped: the account might be in it, and the
+            // refusal below is what keeps its seat from being orphaned.
+            let Some(game) = read_saved(&state, handle).await? else {
+                continue;
+            };
+            // DEL-2: a member (GAME-15), a spent seat or a cancelled
+            // invitation; a log mention is checked below.
+            let is_attached = game.creator_player_id.as_deref() == Some(player_id.as_str())
+                || game.seats().iter().any(|seat| {
+                    // Named by the seat, not held: a declined or withdrawn
+                    // seat, and a bot's withdrawn one with no invitation row,
+                    // still name the account. So does an `Invited` seat whose
+                    // addressee it is, whatever the game's status: an email
+                    // seat's addressee is named by no other row.
+                    seat.player.as_ref().is_some_and(|p| p.0 == player_id)
+                        || matches!(
+                            &seat.state,
+                            SeatState::Invited { addressee: Some(a), .. } if a.0 == player_id
+                        )
+                });
+            if is_attached {
+                attached.push((game.id.clone(), game.status, game.admin_participants()));
+            } else if mentioned_by.contains(&game.id) {
+                mentioned.push((game.id.clone(), game.status, game.admin_participants()));
+            }
+        }
+        mentioned.sort_by_key(|(id, ..)| mentioned_by.iter().position(|mentioned| mentioned == id));
 
         // Sent as data rather than written into the message. Whoever reads
         // this is deciding whether to wait or to act, and that decision wants
@@ -135,27 +164,18 @@ pub(crate) async fn admin_delete_user(
         let created_at = persistence::created_at_by_game(&state.db)
             .await
             .map_err(ApiProblem::from_sqlx)?;
-        let last_activity = persistence::last_activity_by_game(&state.db)
+        let last_activity = persistence::last_move_by_game(&state.db)
             .await
             .map_err(ApiProblem::from_sqlx)?;
 
         let mut blocking: Vec<api::AdminGameSummaryDto> = Vec::new();
-        for game in attached.iter().chain(mentioned.iter()) {
-            // Each seat's invitation status comes from the invitations table,
-            // not the session, so it has to be filled in — without it every
-            // empty seat reads "unclaimed", and a seat somebody turned down
-            // looks like one nobody was ever asked about.
-            let mut dto = game.to_dto();
-            let invitations = persistence::get_invitations_for_game(&state.db, &game.id)
-                .await
-                .map_err(ApiProblem::from_sqlx)?;
-            crate::game_state::attach_invitation_status(&mut dto.participants, &invitations);
+        for (id, status, participants) in attached.into_iter().chain(mentioned) {
             blocking.push(api::AdminGameSummaryDto {
-                id: game.id.clone(),
-                status: game.status,
-                created_at: created_at.get(&game.id).copied().unwrap_or(0),
-                last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),
-                participants: dto.participants,
+                created_at: created_at.get(&id).copied().unwrap_or(0),
+                last_activity_at: last_activity.get(&id).copied().unwrap_or(0),
+                id,
+                status,
+                participants,
             });
         }
 
@@ -218,25 +238,20 @@ pub(crate) async fn admin_delete_user(
     // `delete_player` nulls `game_participants.player_id` in the database, but
     // every loaded `GameSession` is a separate in-memory copy — and the
     // creator id lives in `snapshot_json` rather than a column, so SQL cannot
-    // reach it at all. `release_player` does both, bumps the version so
+    // reach it at all. `apply` of `AccountDeleted` does both, bumps the version so
     // clients actually see the seat become unclaimed, and reports whether
     // anything changed so only affected games are written and announced.
-    let mut touched = Vec::new();
-    {
-        let mut games = state.games.write().await;
-        for game in games.values_mut() {
-            if game.release_player(&player_id) {
-                if let Err(error) = persistence::save_game(&state.db, game).await {
-                    tracing::error!(game_id = %game.id, %error, "failed to persist user deletion");
-                }
-                touched.push(game.to_dto());
-            }
-        }
-    }
-    for dto in touched {
-        let _ = state
-            .events
-            .send(api::GameEventDto::StateUpdated { game: dto });
+    for handle in state.game_handles().await {
+        // Saved, logged and published by the Game service for each game it
+        // changes; a game the account is not in answers with nothing applied.
+        let _ = submit_if_handle(&state, handle, |_| {
+            Ok(Some(Submission::new(GameCommand::System(
+                SystemMessage::AccountDeleted {
+                    player: PlayerId(player_id.clone()),
+                },
+            ))))
+        })
+        .await;
     }
 
     tracing::warn!(player_id, "admin: user deleted");
@@ -292,6 +307,18 @@ pub(crate) async fn admin_reset_password(
             "A new password is required",
         ));
     }
+    // A bot's account has no password and signs in to nothing (71-09): there is
+    // none to reset.
+    let account = persistence::get_player_by_id(&state.db, &player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?
+        .ok_or_else(|| ApiProblem::new(Reason::PlayerNotFound, "Player not found"))?;
+    if account.is_bot() {
+        return Err(ApiProblem::new(
+            Reason::BotHasNoPassword,
+            "That account is a bot's and has no password",
+        ));
+    }
     // Bounded like every other hash, though this endpoint is loopback-only
     // with a single client: the work costs the same 19 MiB either way, and an
     // admin reset landing during a login flurry should queue with them rather
@@ -320,7 +347,7 @@ pub(crate) async fn admin_list_games(
     let created_at = persistence::created_at_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    let last_activity = persistence::last_activity_by_game(&state.db)
+    let last_activity = persistence::last_move_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
 
@@ -341,57 +368,32 @@ pub(crate) async fn admin_list_games(
         .older_than_days
         .map(|days| now_unix_seconds() - days * 86_400);
 
-    let games = state.games.read().await;
-    let mut summaries: Vec<AdminGameSummaryDto> = games
-        .values()
-        .filter(|game| {
-            status_filter
-                .as_ref()
-                .is_none_or(|status| &game.status == status)
-        })
-        .filter(|game| {
-            let Some(cutoff) = cutoff else {
-                return true;
-            };
-            created_at
+    // One game's lock at a time, released before the next, each for reading.
+    let mut summaries: Vec<AdminGameSummaryDto> = Vec::new();
+    for handle in state.game_handles().await {
+        let Some(game) = read_saved_or_skip(&state, handle).await else {
+            continue;
+        };
+        if status_filter
+            .as_ref()
+            .is_some_and(|status| &game.status != status)
+        {
+            continue;
+        }
+        if let Some(cutoff) = cutoff
+            && !created_at
                 .get(&game.id)
                 .is_some_and(|created| *created <= cutoff)
-        })
-        .map(|game| AdminGameSummaryDto {
+        {
+            continue;
+        }
+        summaries.push(AdminGameSummaryDto {
             id: game.id.clone(),
             status: game.status,
             created_at: created_at.get(&game.id).copied().unwrap_or(0),
             last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),
-            participants: game
-                .participants
-                .iter()
-                .map(|participant| api::ParticipantDto {
-                    seat_number: participant.seat_number,
-                    kind: participant.kind.clone(),
-                    display_name: participant.display_name.clone(),
-                    player_id: participant.player_id.clone(),
-                    engine_id: participant.engine_id.clone(),
-                    score: participant.score,
-                    // Filled in below, per game.
-                    invitation_status: None,
-                    invited_email: participant.invited_email.clone(),
-                    rating_before: None,
-                    rating_after: None,
-                    current_rating: None,
-                    resigned: participant.resigned,
-                })
-                .collect(),
-        })
-        .collect();
-    // Each seat's invitation status lives in its own table, so it has to be
-    // filled in per game. Left out while this column showed names only; now
-    // that an empty seat says which kind of empty it is, leaving it out made
-    // a declined seat look like one nobody had been asked about.
-    for summary in &mut summaries {
-        let invitations = persistence::get_invitations_for_game(&state.db, &summary.id)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        crate::game_state::attach_invitation_status(&mut summary.participants, &invitations);
+            participants: game.admin_participants(),
+        });
     }
     summaries.sort_by_key(|s| std::cmp::Reverse(s.created_at));
 
@@ -402,52 +404,60 @@ pub(crate) async fn admin_delete_game(
     State(state): State<AppState>,
     Path(game_id): Path<String>,
 ) -> Result<StatusCode, ApiProblem> {
-    let deleted = persistence::delete_game(&state.db, &game_id)
+    // ADM-2: a game in play is not deleted; the administrator ends it first
+    // (`force-end`, which aborts it), then deletes it.
+    match delete_game_unless(&state, &game_id, true)
         .await
-        .map_err(ApiProblem::from_sqlx)?;
-    if !deleted {
-        return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
+        .map_err(ApiProblem::from_sqlx)?
+    {
+        Deletion::Deleted => {}
+        Deletion::NoSuchGame => {
+            return Err(ApiProblem::new(Reason::GameNotFound, "Game not found"));
+        }
+        Deletion::InPlay => {
+            return Err(ApiProblem::new(
+                Reason::GameInPlay,
+                "The game is in play: force-end it before deleting it",
+            ));
+        }
     }
-    state.games.write().await.remove(&game_id);
-    let _ = state.deleted_games.send(game_id.clone());
     tracing::warn!(game_id, "admin: game deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Directly marks a game `Finished` without going through per-seat
-/// resignation — for an operator to clear out a stuck or abandoned game
-/// (e.g. a human seat that will never act again). Doesn't touch scores or
-/// `winner_seat`. Rejects a game that has already ended (see
-/// `GameSession::admin_force_finish`) rather than overwriting its result.
-pub(crate) async fn admin_force_end_game(
+/// Aborts a game, waiting or in play, for an operator to clear out a stuck or
+/// abandoned one (GAME-11): no result and no rating change (RATE-1), and the
+/// administrator is the change's actor in the game's log. Rejects a game that
+/// has already ended (see `SystemMessage::AdminAbort`) rather than
+/// overwriting its result.
+pub(crate) async fn admin_abort_game(
     State(state): State<AppState>,
     Path(game_id): Path<String>,
-) -> Result<Json<api::GameStateDto>, ApiProblem> {
-    let mut dto = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&game_id)
-            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-        game.admin_force_finish().map_err(ApiProblem::from)?;
-        let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        dto
-    };
-    stats::attach_current_ratings(&state.db, &mut dto)
+) -> Result<Json<AdminGameSummaryDto>, ApiProblem> {
+    // The administrator is the change's actor in the game log (GAME-11).
+    let accepted = submit(
+        &state,
+        &game_id,
+        Submission::new(GameCommand::System(SystemMessage::AdminAbort)).with_snapshot(),
+    )
+    .await?;
+    // The operator reads the whole roster: the admin shape, not a viewer's.
+    let game = accepted.snapshot.ok_or_else(ApiProblem::internal)?;
+    // As a creator's abort does, it cancels the invitations still pending
+    // (GAME-1).
+    super::invitations::cancel_pending_invitations_of_saved_abort(&state, &game_id).await;
+    let created_at = persistence::created_at_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    // Always a no-op in practice — an admin force-end never moves rating
-    // (see `stats::settle_ratings`) — but calling it anyway keeps this
-    // handler consistent with every other place a Finished game's DTO
-    // goes out, rather than being a special case someone has to remember.
-    stats::attach_rating_deltas(&state.db, &mut dto)
+    let last_activity = persistence::last_move_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    tracing::warn!(game_id, "admin: game force-ended");
-    let _ = state
-        .events
-        .send(GameEventDto::GameFinished { game: dto.clone() });
-    Ok(Json(dto))
+    tracing::warn!(game_id, "admin: game aborted");
+    Ok(Json(AdminGameSummaryDto {
+        created_at: created_at.get(&game.id).copied().unwrap_or(0),
+        last_activity_at: last_activity.get(&game.id).copied().unwrap_or(0),
+        id: game.id.clone(),
+        status: game.status,
+        participants: game.admin_participants(),
+    }))
 }

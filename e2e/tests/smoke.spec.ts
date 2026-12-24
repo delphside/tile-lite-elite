@@ -221,7 +221,7 @@ test('without "Stay logged in", a new tab starts signed out', async ({ context, 
 });
 
 test('with "Stay logged in", a new tab is already signed in', async ({ context, page }) => {
-  await register(page, uniqueName('newtabstay'), { stayLoggedIn: true });
+  await register(page, uniqueName('ntabstay'), { stayLoggedIn: true });
 
   const other = await context.newPage();
   await other.goto('/');

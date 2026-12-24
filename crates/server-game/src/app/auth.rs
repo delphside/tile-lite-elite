@@ -1,19 +1,94 @@
 use super::*;
+use crate::display_name::{DisplayNameRefusal, map_display_name, validate_display_name};
 
 // ========== Authentication Handlers ==========
+
+/// The answer to a name a person may not have: a bot's, or one that looks like
+/// it (`persistence::is_bot_display_name`).
+fn bot_name_refused() -> ApiProblem {
+    ApiProblem::new(
+        Reason::DisplayNameTaken,
+        "That User ID is reserved for a bot",
+    )
+}
+
+/// The answer to a mapped name that breaks a rule of
+/// [`crate::display_name::validate_display_name`], naming the rule. The limits
+/// are read from their settings, never written into a message.
+fn display_name_refused(refusal: DisplayNameRefusal) -> ApiProblem {
+    use api::settings::{
+        DISPLAY_NAME_MAX_CODE_POINTS, DISPLAY_NAME_MAX_GRAPHEMES, DISPLAY_NAME_MIN_GRAPHEMES,
+        DISPLAY_NAME_PUNCTUATION,
+    };
+    match refusal {
+        DisplayNameRefusal::Length { graphemes } => {
+            let limit = if graphemes < DISPLAY_NAME_MIN_GRAPHEMES {
+                DISPLAY_NAME_MIN_GRAPHEMES
+            } else {
+                DISPLAY_NAME_MAX_GRAPHEMES
+            };
+            ApiProblem::new(
+                Reason::DisplayNameLength,
+                format!(
+                    "User ID must be {DISPLAY_NAME_MIN_GRAPHEMES} to {DISPLAY_NAME_MAX_GRAPHEMES} characters"
+                ),
+            )
+            .with_violation("display_name", graphemes as u64, limit as u64)
+        }
+        DisplayNameRefusal::CodePoints { code_points } => ApiProblem::new(
+            Reason::DisplayNameLength,
+            format!(
+                "User ID must be {DISPLAY_NAME_MIN_GRAPHEMES} to {DISPLAY_NAME_MAX_GRAPHEMES} characters, made of at most {DISPLAY_NAME_MAX_CODE_POINTS} Unicode code points"
+            ),
+        )
+        .with_violation(
+            "display_name",
+            code_points as u64,
+            DISPLAY_NAME_MAX_CODE_POINTS as u64,
+        ),
+        DisplayNameRefusal::Character(_) => {
+            let marks: Vec<String> = DISPLAY_NAME_PUNCTUATION
+                .iter()
+                .map(char::to_string)
+                .collect();
+            ApiProblem::new(
+                Reason::DisplayNameCharacters,
+                format!(
+                    "User ID may contain only letters, digits, spaces and these marks: {}",
+                    marks.join(" ")
+                ),
+            )
+        }
+        DisplayNameRefusal::NoLetterOrDigit => ApiProblem::new(
+            Reason::DisplayNameCharacters,
+            "User ID must contain at least one letter or digit",
+        ),
+        DisplayNameRefusal::Reserved => {
+            ApiProblem::new(Reason::DisplayNameReserved, "That User ID is reserved")
+        }
+    }
+}
 
 pub(crate) async fn register_player(
     State(state): State<AppState>,
     Json(request): Json<RegisterPlayerRequest>,
 ) -> Result<Json<PlayerSessionDto>, ApiProblem> {
-    let display_name = request.display_name.trim();
+    let display_name = map_display_name(&request.display_name);
+    let display_name = display_name.as_str();
     let email = request.email.trim();
-    if display_name.is_empty() || email.is_empty() || request.password.is_empty() {
+    if request.display_name.trim().is_empty() || email.is_empty() || request.password.is_empty() {
         return Err(ApiProblem::new(
             Reason::RegistrationIncomplete,
             "User ID, email, and password are all required",
         ));
     }
+
+    // A bot's name, or one that looks like it, is one no person can register
+    // (71-09): `is_bot_display_name` is the one place the rule is written.
+    if persistence::is_bot_display_name(display_name) {
+        return Err(bot_name_refused());
+    }
+    validate_display_name(display_name).map_err(display_name_refused)?;
 
     if persistence::get_player_by_name(&state.db, display_name)
         .await
@@ -87,7 +162,7 @@ pub(crate) async fn login_player(
     // server-side (never the password) doesn't weaken that — it's only
     // visible to whoever can already read the server's own logs, and gives
     // an audit trail for spotting repeated failed attempts.
-    let display_name = request.display_name.trim().to_string();
+    let display_name = request.display_name.clone();
     let mismatch = |reason: &'static str| {
         // Neither the name nor an id: a rejected login may not correspond to
         // an account at all, so there is nothing here that identifies anybody.
@@ -127,7 +202,18 @@ pub(crate) async fn login_player(
         return Err(mismatch("unknown display name"));
     };
 
-    if !verify_password_bounded(&state, &request.password, &player.password_hash).await? {
+    // A bot's account has no password, so none signs in to it. It costs what a
+    // person's does (the decoy hash), and is answered as a wrong password is.
+    let verified = verify_password_bounded(
+        &state,
+        &request.password,
+        player.password_hash().unwrap_or(DECOY_PASSWORD_HASH),
+    )
+    .await?;
+    if player.is_bot() {
+        return Err(mismatch("a bot's account"));
+    }
+    if !verified {
         return Err(mismatch("wrong password"));
     }
 
@@ -146,11 +232,12 @@ pub(crate) async fn login_player(
     .await
     .map_err(ApiProblem::from_sqlx)?;
 
+    let email = player.email().unwrap_or_default().to_string();
     Ok(Json(PlayerSessionDto {
         player_id: player.id,
         session_token,
+        email,
         display_name: player.display_name,
-        email: player.email,
     }))
 }
 
@@ -175,10 +262,11 @@ pub(crate) async fn validate_session(
             ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired")
         })?;
 
+    let email = player.email().unwrap_or_default().to_string();
     Ok(Json(PlayerDto {
         id: player.id,
+        email,
         display_name: player.display_name,
-        email: player.email,
         created_at: player.created_at,
         last_seen_at: player.last_seen_at,
     }))
@@ -214,11 +302,11 @@ pub(crate) async fn search_players(
 ) -> Result<Json<Vec<String>>, ApiProblem> {
     require_session(&state, &headers, "Sign in to search players").await?;
 
-    let prefix = query.q.trim();
+    let prefix = map_display_name(&query.q);
     if prefix.is_empty() {
         return Ok(Json(Vec::new()));
     }
-    let names = persistence::search_players_by_name_prefix(&state.db, prefix, 8)
+    let names = persistence::search_players_by_name_prefix(&state.db, &prefix, 8)
         .await
         .map_err(ApiProblem::from_sqlx)?;
     Ok(Json(names))
@@ -250,7 +338,14 @@ pub(crate) async fn change_password(
     // can sit valid on a device for a long time — proving you still know
     // the password is what makes this a deliberate account action rather
     // than something a stolen token alone can do.
-    if !verify_password_bounded(&state, &request.current_password, &player.password_hash).await? {
+    if !verify_password_bounded(
+        &state,
+        &request.current_password,
+        player.password_hash().unwrap_or(DECOY_PASSWORD_HASH),
+    )
+    .await?
+        || player.is_bot()
+    {
         tracing::warn!(
             player_id,
             "password change rejected: wrong current password"
@@ -309,13 +404,34 @@ pub(crate) async fn update_player_details(
     {
         return Err(ApiProblem::new(Reason::EmailBlank, "Email cannot be blank"));
     }
-    let display_name = request.display_name.as_deref().map(str::trim);
+    // The account as it is now: a name sent back exactly as stored (the form
+    // always sends the current name with a changed email) is not a rename, so a
+    // name set before the rules, which may break them, never blocks an email
+    // change. Only a name that differs is mapped and held to the rules.
+    let stored = persistence::get_player_by_id(&state.db, &player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?;
+    let renamed_from = stored.map(|player| player.display_name);
+    let display_name = request
+        .display_name
+        .as_deref()
+        .filter(|sent| Some(*sent) != renamed_from.as_deref())
+        .map(map_display_name);
+    let display_name = display_name.as_deref();
     let email = request.email.as_deref().map(str::trim);
-    if display_name.is_none() && email.is_none() {
+    if request.display_name.is_none() && email.is_none() {
         return Err(ApiProblem::new(
             Reason::NothingToUpdate,
             "Nothing to update",
         ));
+    }
+
+    // A rename is refused a bot's name as registration is.
+    if display_name.is_some_and(persistence::is_bot_display_name) {
+        return Err(bot_name_refused());
+    }
+    if let Some(display_name) = display_name {
+        validate_display_name(display_name).map_err(display_name_refused)?;
     }
 
     // Same uniqueness rule as registration — email deliberately isn't
@@ -353,10 +469,16 @@ pub(crate) async fn update_player_details(
 
     tracing::info!(player_id, "player details updated");
 
+    // Every game that names the player tells its watchers the new name.
+    if display_name.is_some() && renamed_from.as_deref() != Some(player.display_name.as_str()) {
+        game_service::tell_games_of_rename(&state, &player_id).await;
+    }
+
+    let email = player.email().unwrap_or_default().to_string();
     Ok(Json(api::PlayerDto {
         id: player.id,
+        email,
         display_name: player.display_name,
-        email: player.email,
         created_at: player.created_at,
         last_seen_at: player.last_seen_at,
     }))

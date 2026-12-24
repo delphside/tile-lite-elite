@@ -4,10 +4,9 @@ set -euo pipefail
 # e2e-clean.sh — remove Playwright E2E test data from the local dev database.
 #
 # Deletes every player whose display_name starts with the test prefix
-# (default "T-e2e-"), plus the games they took part in and all dependent rows
-# (moves, messages, participants, invitations, rating history, sessions,
-# tokens, ratings). Safe to run any time — it only ever touches prefixed test
-# data. Runs automatically as the Playwright global teardown; also runnable by
+# (default "T-e2e-"), plus the games they took part in; the foreign keys'
+# cascades remove the rows that depend on them. Safe to run any time — it only
+# ever touches prefixed test data. Runs automatically as the Playwright global teardown; also runnable by
 # hand (`./scripts/develop/e2e-clean.sh`) or via `npm run clean` from e2e/.
 #
 # Note: this edits the DB directly. Any of these games still cached in a
@@ -48,28 +47,32 @@ if [[ ! -f "$DB" ]]; then
     exit 0
 fi
 
+# **Refuse a database that is not at 0009 yet.** The cascades below are 0009's: on
+# an older schema the `delete from games` leaves the rows keyed to it and the
+# `delete from players` leaves sessions and ratings, and the line below would
+# still say it removed them. `sessions` has a foreign key only from 0009 on.
+if [[ "$(sqlite3 "$DB" "select count(*) from pragma_foreign_key_list('sessions');")" == 0 ]]; then
+    echo "e2e-clean: ${DB#"$REPO_DIR"/} is not at migration 0009 (sessions has no foreign key), so its cascades are not there; start the server on it to migrate it first. Nothing was removed." >&2
+    exit 1
+fi
+
 # Escape any single quotes in the prefix for safe inlining into the LIKE.
 esc_prefix=${PREFIX//\'/\'\'}
 
 n=$(sqlite3 "$DB" "select count(*) from players where display_name like '${esc_prefix}%';")
 
+# `foreign_keys` is off by default on a connection, and the pragma is a no-op
+# inside a transaction, so it comes first. With it on, deleting a game removes
+# its moves, messages, seats, invitations and log by cascade and keeps the rating
+# history, with no game (RET-2); deleting a player removes their sessions, reset
+# tokens, ratings and history.
 sqlite3 "$DB" <<SQL
+pragma foreign_keys = on;
 begin;
 create temp table _p as select id from players where display_name like '${esc_prefix}%';
 create temp table _g as select distinct game_id from game_participants where player_id in (select id from _p);
-
-delete from game_moves        where game_id in (select game_id from _g);
-delete from game_messages     where game_id in (select game_id from _g);
-delete from game_participants where game_id in (select game_id from _g);
-delete from game_invitations  where game_id in (select game_id from _g);
-delete from rating_history    where game_id in (select game_id from _g);
-delete from games             where id      in (select game_id from _g);
-
-delete from sessions              where player_id in (select id from _p);
-delete from password_reset_tokens where player_id in (select id from _p);
-delete from player_ratings    where subject_kind = 'player' and subject_id in (select id from _p);
-delete from rating_history    where subject_kind = 'player' and subject_id in (select id from _p);
-delete from players           where id in (select id from _p);
+delete from games   where id in (select game_id from _g);
+delete from players where id in (select id from _p);
 commit;
 SQL
 
