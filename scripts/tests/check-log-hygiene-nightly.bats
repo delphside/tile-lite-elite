@@ -1,9 +1,10 @@
 #!/usr/bin/env bats
 
 # check-log-hygiene-nightly.sh, with a stub journalctl and a stub post-metric.sh
-# beside a copy of the script, and the real validator and schema. The metric is
-# on the clean path only: a dirty run, which exits 1 and writes its exceptions,
-# posts nothing, and that silence is what the alarm watches for (#224 R1).
+# beside a copy of the script, and the real validator and schema. The recorded
+# time and the metric are on the clean path only: a dirty run, which exits 1 and
+# writes its exceptions, records and posts nothing, and the growing age is what
+# the alarm watches for (#224 R1).
 
 setup() {
   bats_load_library bats-support
@@ -32,11 +33,45 @@ nightly() { run env PATH="$D/bin:$PATH" bash "$D/ops/check-log-hygiene-nightly.s
   assert_output 0
 }
 
-@test "a dirty run fails, writes its exceptions, and posts nothing" {
+@test "a clean run records its time as epoch seconds, for the disk timer's age" {
+  : > "$D/journal"
+  BEFORE="$(date -u +%s)"
+  nightly
+  assert_success
+  RECORDED="$(cat "$D/.tile-lite-elite-last-logcheck")"
+  assert [ "$RECORDED" -ge "$BEFORE" ]
+  assert [ "$RECORDED" -le "$(date -u +%s)" ]
+}
+
+@test "a clean run whose time cannot be recorded exits 3, names the rerun, and still posts" {
+  : > "$D/journal"
+  mkdir "$D/.tile-lite-elite-last-logcheck.new"
+  nightly
+  assert_equal "$status" 3
+  assert_output --partial "not recorded"
+  assert_output --partial "systemctl start tile-lite-elite-log-check.service"
+  assert_equal "$(cat "$D/posts")" "JobSucceeded 1 job=logcheck"
+}
+
+@test "a record and a post that both fail still exit 3, not the post's status" {
+  : > "$D/journal"
+  mkdir "$D/.tile-lite-elite-last-logcheck.new"
+  POST_EXIT=2 nightly
+  assert_equal "$status" 3
+}
+
+@test "a clean run whose post fails still records the time" {
+  : > "$D/journal"
+  POST_EXIT=75 nightly
+  assert [ -s "$D/.tile-lite-elite-last-logcheck" ]
+}
+
+@test "a dirty run fails, writes its exceptions, and records and posts nothing" {
   echo '{"timestamp":"2026-08-21T19:11:15Z","level":"INFO","message":"x","target":"t","email":"a@b.com"}' > "$D/journal"
   nightly
   assert_equal "$status" 1
   assert [ ! -e "$D/posts" ]
+  assert [ ! -e "$D/.tile-lite-elite-last-logcheck" ]
   run grep -c EXCEPTIONS "$EXCEPTIONS"
   assert_output 1
 }

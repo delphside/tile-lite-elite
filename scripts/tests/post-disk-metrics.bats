@@ -7,7 +7,9 @@
 # The restore-drill alarm fires above 100 days, so the boundary is the case that
 # matters: 100 days must post 100 and 101 must post 101. And a host with no
 # recorded drill must post a figure far above it, because an alarm that waits for
-# a datapoint never fires on a host that never had one (#224).
+# a datapoint never fires on a host that never had one (#224). The backup and log
+# check ages follow the same model in hours, to one decimal, so a threshold of
+# 26 hours is passed at 26.1 and not at 26.0.
 
 setup() {
   bats_load_library bats-support
@@ -45,6 +47,9 @@ disk() { run env PATH="$D/bin:$PATH" bash "$D/ops/post-disk-metrics.sh" "$@"; }
 record() { run env PATH="$D/bin:$PATH" bash "$D/ops/record-restore-drill.sh" "$@"; }
 
 drill_days_ago() { echo $(( NOW - $1 * 86400 - ${2:-0} )) > "$DRILL_FILE"; }
+# job_seconds_ago <job> <seconds>
+job_seconds_ago() { echo $(( NOW - $2 )) > "$D/.tile-lite-elite-last-$1"; }
+job_age() { grep "^JobAgeHours .* job=$1\$" "$D/posts"; }
 
 @test "DiskFreePercent is posted with the mount dimension" {
   disk
@@ -107,8 +112,88 @@ drill_days_ago() { echo $(( NOW - $1 * 86400 - ${2:-0} )) > "$DRILL_FILE"; }
   assert_equal "$(grep '^RestoreDrillAgeDays' "$D/posts")" "RestoreDrillAgeDays 9999"
 }
 
-@test "a failed disk post still posts the drill age, and the run exits 3, completed with errors" {
+@test "a backup exactly 26 hours ago posts 26.0, and 6 minutes later 26.1" {
+  job_seconds_ago backup $(( 26 * 3600 ))
+  disk
+  assert_success
+  assert_equal "$(job_age backup)" "JobAgeHours 26.0 job=backup"
+  : > "$D/posts"
+  job_seconds_ago backup $(( 26 * 3600 + 360 ))
+  disk
+  assert_equal "$(job_age backup)" "JobAgeHours 26.1 job=backup"
+}
+
+@test "a log check 36 hours and 6 minutes ago posts 36.1" {
+  job_seconds_ago logcheck $(( 36 * 3600 + 360 ))
+  disk
+  assert_equal "$(job_age logcheck)" "JobAgeHours 36.1 job=logcheck"
+}
+
+@test "each job's age reads its own record" {
+  job_seconds_ago backup 3600
+  job_seconds_ago logcheck 7200
+  disk
+  assert_equal "$(job_age backup)" "JobAgeHours 1.0 job=backup"
+  assert_equal "$(job_age logcheck)" "JobAgeHours 2.0 job=logcheck"
+}
+
+@test "a job that just succeeded posts 0.0" {
+  job_seconds_ago backup 0
+  disk
+  assert_equal "$(job_age backup)" "JobAgeHours 0.0 job=backup"
+}
+
+@test "a recorded time later than now posts 9999 with a warning, not an age held at zero" {
+  job_seconds_ago backup -600
+  disk
+  assert_success
+  assert_output --partial "later than now"
+  assert_equal "$(job_age backup)" "JobAgeHours 9999 job=backup"
+}
+
+@test "a record with a leading zero is read as decimal, and every age still posts" {
+  printf '0%s\n' $(( NOW - 3600 )) > "$D/.tile-lite-elite-last-backup"
+  disk
+  assert_success
+  assert_equal "$(job_age backup)" "JobAgeHours 1.0 job=backup"
+  run grep -c '^RestoreDrillAgeDays' "$D/posts"
+  assert_output 1
+}
+
+# The existence case for the jobs: a rebuilt host, or one where a job never ran.
+@test "no recorded job posts 9999 for each, so its threshold alarm fires" {
+  disk
+  assert_success
+  assert_equal "$(job_age backup)" "JobAgeHours 9999 job=backup"
+  assert_equal "$(job_age logcheck)" "JobAgeHours 9999 job=logcheck"
+}
+
+@test "an unreadable job record posts 9999 with a warning" {
+  echo "last night" > "$D/.tile-lite-elite-last-logcheck"
+  disk
+  assert_success
+  assert_output --partial "warning"
+  assert_equal "$(job_age logcheck)" "JobAgeHours 9999 job=logcheck"
+}
+
+@test "every run posts all four, in one call each" {
+  disk
+  assert_success
+  run wc -l < "$D/posts"
+  assert_output 4
+}
+
+@test "a failed disk post still posts every age, and the run exits 3, completed with errors" {
   POST_FAIL=DiskFreePercent disk
+  assert_equal "$status" 3
+  run grep -c '^RestoreDrillAgeDays' "$D/posts"
+  assert_output 1
+  run grep -c '^JobAgeHours' "$D/posts"
+  assert_output 2
+}
+
+@test "a failed age post still posts the rest, and the run exits 3" {
+  POST_FAIL=JobAgeHours disk
   assert_equal "$status" 3
   run grep -c '^RestoreDrillAgeDays' "$D/posts"
   assert_output 1

@@ -10,8 +10,8 @@
 # stub, so nothing reaches a bucket either way. The upload function itself is
 # tested in upload.bats. post-metric.sh is a stub beside a copy of the script
 # (which finds it, and upload.sh, by its own directory) that records its
-# arguments: the metric is on the success path only, so a failing run must leave
-# the record empty (#224 R1).
+# arguments. The recorded time and the metric are on the success path only, so a
+# failing run must leave both empty (#224 R1).
 
 setup() {
   bats_load_library bats-support
@@ -74,11 +74,49 @@ backup() {  # [PAR_URL]
   assert [ ! -e "$D/posts" ]
 }
 
-@test "a failed post warns but does not fail the backup" {
+@test "a good backup records its time as epoch seconds, for the disk timer's age" {
+  tools ok 0 0
+  BEFORE="$(date -u +%s)"
+  backup "https://example.invalid/p/x/o/"
+  assert_success
+  RECORDED="$(cat "$D/.tile-lite-elite-last-backup")"
+  assert [ "$RECORDED" -ge "$BEFORE" ]
+  assert [ "$RECORDED" -le "$(date -u +%s)" ]
+  assert [ ! -e "$D/.tile-lite-elite-last-backup.new" ]
+}
+
+@test "a failed post warns, still records the time and does not fail the backup" {
   tools ok 0 1
   backup "https://example.invalid/p/x/o/"
   assert_success
+  assert_output --partial "JobSucceeded did not post"
+  assert [ -s "$D/.tile-lite-elite-last-backup" ]
+}
+
+@test "a time that cannot be recorded exits 3, says the alarm will fire, and still posts" {
+  tools ok 0 0
+  mkdir "$D/.tile-lite-elite-last-backup.new"
+  backup "https://example.invalid/p/x/o/"
+  assert_equal "$status" 3
+  assert_output --partial "not recorded"
+  assert_output --partial "systemctl start tile-lite-elite-backup.service"
   assert_output --partial "the alarm will fire"
+  assert [ ! -e "$D/.tile-lite-elite-last-backup" ]
+  assert_equal "$(cat "$D/posts")" "JobSucceeded 1 job=backup"
+}
+
+@test "a failed upload records no time" {
+  tools ok 1 0
+  backup "https://example.invalid/p/x/o/"
+  assert_failure
+  assert [ ! -e "$D/.tile-lite-elite-last-backup" ]
+}
+
+@test "a corrupt copy records no time" {
+  tools "*** in database main ***" 0 0
+  backup "https://example.invalid/p/x/o/"
+  assert_failure
+  assert [ ! -e "$D/.tile-lite-elite-last-backup" ]
 }
 
 # The metric replaced the marker object: nothing but the database goes to the
