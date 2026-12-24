@@ -612,10 +612,40 @@ pub async fn update_player_details(
     Ok(result.rows_affected() > 0)
 }
 
-/// Signs out every session for this player — used after a self-service
-/// password change, so a leaked/stolen session token stops working the
-/// moment the account holder reacts to it, rather than staying valid
-/// indefinitely alongside the new password.
+/// Sets a player's password and deletes every session they have, in one
+/// transaction — the admin reset (ACC-6). Either both happen or neither, so a
+/// failure leaves the account as it was and the operator re-runs the reset.
+/// `false` when no player has this id, with nothing changed.
+pub async fn reset_player_password_and_end_sessions(
+    pool: &Pool<Sqlite>,
+    player_id: &str,
+    password_hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let updated =
+        sqlx::query("update players set password_hash = ?1, updated_at = ?2 where id = ?3")
+            .bind(password_hash)
+            .bind(now_unix_seconds())
+            .bind(player_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+    if !updated {
+        return Ok(false);
+    }
+    sqlx::query("delete from sessions where player_id = ?1")
+        .bind(player_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Signs out every session for this player — after a password change, the
+/// emailed reset and the admin CLI's `users sign-out`, so a leaked or stolen
+/// session token stops working the moment the account holder or an operator
+/// reacts to it.
 pub async fn invalidate_sessions_for_player(
     pool: &Pool<Sqlite>,
     player_id: &str,

@@ -297,13 +297,19 @@ pub(crate) async fn admin_reset_password(
     // admin reset landing during a login flurry should queue with them rather
     // than adding to the total.
     let password_hash = hash_password_bounded(&state, &request.new_password).await?;
-    let updated = persistence::update_player_password(&state.db, &player_id, &password_hash)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
+    // Ends every session as well, as a password change and the emailed reset
+    // do (ACC-6): an operator resetting a password may be acting on a
+    // compromised account, and a session left valid would outlive the reset.
+    // One transaction, so a failure changes nothing and the CLI, which never
+    // printed the generated password, can simply run the reset again.
+    let updated =
+        persistence::reset_player_password_and_end_sessions(&state.db, &player_id, &password_hash)
+            .await
+            .map_err(ApiProblem::from_sqlx)?;
     if !updated {
         return Err(ApiProblem::new(Reason::PlayerNotFound, "Player not found"));
     }
-    tracing::warn!(player_id, "admin: password reset");
+    tracing::warn!(player_id, "admin: password reset; all sessions invalidated");
     Ok(StatusCode::NO_CONTENT)
 }
 

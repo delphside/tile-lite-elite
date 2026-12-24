@@ -126,8 +126,9 @@ enum UsersAction {
         /// Display name or account id, as for `delete`.
         user: String,
     },
-    /// Reset a user's password. Prints the new password if you don't
-    /// supply one — there's no email flow to deliver it any other way.
+    /// Reset a user's password and end every session they have. Prints the
+    /// new password if you don't supply one — there's no email flow to
+    /// deliver it any other way.
     ResetPassword {
         /// Display name or account id, as for `delete`.
         user: String,
@@ -628,7 +629,7 @@ fn run_users(
                     .map_err(fmt_err)?,
             )?;
             output.confirm(
-                &format!("Password reset for {player_id}.\nNew password: {new_password}"),
+                &format!("Password reset for {player_id}; every session it had is ended.\nNew password: {new_password}"),
                 serde_json::json!({ "player_id": player_id, "new_password": new_password }),
             );
         }
