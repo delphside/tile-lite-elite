@@ -691,6 +691,25 @@ test('an offer stays when reading it again after a refusal fails too', async ({ 
   await expect(card(page)).toHaveCount(0);
 });
 
+test('an offer goes when a refusal shows that its invitation has gone', async ({ page, stub }) => {
+  await stub.put(emailed());
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.followLink(page, 'link');
+  await expect(button(page, 'Accept as Bob')).toBeVisible();
+  const gone = {
+    ...LIMITED,
+    status: 404,
+    json: { status: 404, reason: 'INVITATION_NOT_FOUND', detail: 'There is no such invitation.' },
+  };
+  await page.route(/\/(accept|preview)$/, (route) => route.fulfill(gone));
+  await button(page, 'Accept as Bob').click();
+  await expect(card(page).getByRole('button', { name: /Accept|Decline/ })).toHaveCount(0);
+  await expect(card(page)).toContainText('There is no such invitation.');
+  await button(page, 'Close').click();
+  await expect(card(page)).toHaveCount(0);
+});
+
 test('a decline taken while the link is being read again stays declined', async ({
   page,
   stub,

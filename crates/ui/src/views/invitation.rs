@@ -135,7 +135,7 @@ pub fn use_invitation(client: Client, is_session_known: Signal<bool>) -> Invitat
 impl Invitation {
     /// Reads what the link is for this visitor, in place of any reading still
     /// under way. A reading that fails says nothing against an offer already
-    /// shown, which can still be answered.
+    /// shown, unless it says that the link names no invitation.
     fn read(mut self) {
         self.stop_reading();
         let Some(link) = self.id.peek().clone() else {
@@ -145,6 +145,7 @@ impl Invitation {
             loop {
                 let answer = self.client.preview(&link).await;
                 let retry_ms = answer.as_ref().err().and_then(Failure::retry_ms);
+                let is_gone = matches!(answer, Err(Failure::NotTheirs { .. }));
                 let answer = match answer.map(Destination::from) {
                     Ok(Destination::Game(game)) => {
                         self.client.select(game);
@@ -154,7 +155,7 @@ impl Invitation {
                     Err(failure) => Err(failure.sentence()),
                 };
                 let is_offered = matches!(*self.found.peek(), Some(Ok(Found::Offer(_))));
-                if answer.is_ok() || !is_offered {
+                if answer.is_ok() || is_gone || !is_offered {
                     self.found.set(Some(answer));
                 }
                 let Some(retry_ms) = retry_ms else { return };
