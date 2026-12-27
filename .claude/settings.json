@@ -21,6 +21,16 @@
             "statusMessage": "Installing the build and test tools (cloud only)..."
           }
         ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/programme-hook.sh rule-hook.py",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -54,6 +64,16 @@
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/programme-hook.sh comment-check.sh",
             "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Agent|Task|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/programme-hook.sh rule-hook.py",
+            "timeout": 10
           }
         ]
       }
