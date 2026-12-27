@@ -44,9 +44,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
     let args = Args::parse();
-    let endpoint = Endpoint::new(args.url);
-    // From the environment only, never an argument: a command line is visible
-    // to every process on the machine.
+    // The cookie and the password come from the environment only, never an
+    // argument: a command line is visible to every process on the machine.
+    let endpoint = Endpoint::new(args.url).with_cookie(std::env::var("TLE_TEST_COOKIE").ok());
     let password = std::env::var("TLE_TEST_PASSWORD")
         .map_err(|_| "TLE_TEST_PASSWORD is not set, or is not text")?;
     let session = Session::sign_in(&endpoint, &args.user, &password)

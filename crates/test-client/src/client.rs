@@ -148,7 +148,7 @@ impl Client {
             "/auth/register",
             Some(&RegisterPlayerRequest {
                 display_name: display_name.to_string(),
-                email: format!("{}@example.com", display_name.to_lowercase()),
+                email: format!("{}@e2e.test", display_name.to_lowercase()),
                 password: PASSWORD.to_string(),
                 stay_logged_in: false,
             }),
