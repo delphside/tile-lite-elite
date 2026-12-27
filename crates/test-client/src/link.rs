@@ -138,11 +138,7 @@ impl ExternalLink {
         ));
         let mut request = tungstenite::client::IntoClientRequest::into_client_request(url)
             .map_err(|_| SubscribeError::Unreachable)?;
-        if let Some(address) = endpoint.forwarded_for
-            && let Ok(value) = address.to_string().parse()
-        {
-            request.headers_mut().insert("x-forwarded-for", value);
-        }
+        request.headers_mut().extend(endpoint.headers());
         let (stream, _) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|error| match error {

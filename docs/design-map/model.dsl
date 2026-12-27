@@ -50,7 +50,7 @@ workspace "Tile Lite Elite" "The design map: the application as it is on main." 
                 }
                 auth = component "Accounts" "Registration, sign-in, sessions, passwords, player details and player search." {
                     properties {
-                        "artefact" "crates/server-game/src/app/auth.rs"
+                        "artefact" "crates/server-game/src/app/auth.rs, crates/api/src/display_name.rs"
                     }
                 }
                 games = component "Game service" "Creates, lists, reads and previews games, and takes each message that changes one: applies, saves and publishes it." {

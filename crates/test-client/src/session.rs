@@ -9,17 +9,15 @@ use std::time::Duration;
 
 use api::{ApiError, LoginPlayerRequest, PlayerSessionDto, Reason};
 use game_wire::{ErrorDto, SubmitError};
+use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// How long one request may take before the server counts as unreachable.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where the server is: one the client reaches directly, on localhost or a
-/// local stack. Rehearsal is not: it sits behind a proxy that wants its access
-/// cookie and replaces `forwarded_for`, and its accounts must already exist;
-/// running against it waits for step 13 of #71.
-#[derive(Debug, Clone)]
+/// Where the server is, and what every request to it carries.
+#[derive(Clone)]
 pub struct Endpoint {
     /// `http://host:port` or `https://host`, with no trailing slash.
     pub base_url: String,
@@ -29,6 +27,21 @@ pub struct Endpoint {
     /// the registration and sign-in limits (4.4.1) meant for one source. A
     /// server behind a proxy that sets the header itself ignores it.
     pub forwarded_for: Option<IpAddr>,
+    /// The `Cookie` header, as `name=value`: Rehearsal's proxy refuses a
+    /// request without its access cookie (#240). A credential, so it is never
+    /// printed.
+    pub cookie: Option<String>,
+}
+
+/// The cookie is a credential: it is never printed.
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("base_url", &self.base_url)
+            .field("forwarded_for", &self.forwarded_for)
+            .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Endpoint {
@@ -36,7 +49,33 @@ impl Endpoint {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             forwarded_for: None,
+            cookie: None,
         }
+    }
+
+    /// Sends this `Cookie` header with every request, the WebSocket handshake
+    /// included; `None` or an empty one sends none.
+    pub fn with_cookie(mut self, cookie: Option<String>) -> Self {
+        self.cookie = cookie.filter(|cookie| !cookie.is_empty());
+        self
+    }
+
+    /// The headers every request to this server carries.
+    pub(crate) fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(address) = self.forwarded_for
+            && let Ok(value) = address.to_string().parse()
+        {
+            headers.insert("x-forwarded-for", value);
+        }
+        if let Some(cookie) = &self.cookie {
+            let mut value: HeaderValue = cookie
+                .parse()
+                .expect("the cookie holds only what a header may");
+            value.set_sensitive(true);
+            headers.insert(COOKIE, value);
+        }
+        headers
     }
 
     pub fn from_address(mut self, address: IpAddr) -> Self {
@@ -174,6 +213,17 @@ impl Session {
         .await
     }
 
+    /// A `GET` answered as it came, status and headers included, for a test
+    /// that reads them; `None` if the server did not answer.
+    pub async fn get_response(&self, path: &str) -> Option<reqwest::Response> {
+        self.http
+            .get(format!("{}{path}", self.endpoint.base_url))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .ok()
+    }
+
     /// A `POST` with no body whose success has none either (204).
     pub async fn post_for_no_content(&self, path: &str) -> Result<(), SubmitError> {
         succeed(
@@ -203,14 +253,8 @@ impl Session {
 }
 
 fn http_client(endpoint: &Endpoint) -> reqwest::Client {
-    let mut headers = reqwest::header::HeaderMap::new();
-    if let Some(address) = endpoint.forwarded_for
-        && let Ok(value) = address.to_string().parse()
-    {
-        headers.insert("x-forwarded-for", value);
-    }
     reqwest::Client::builder()
-        .default_headers(headers)
+        .default_headers(endpoint.headers())
         .timeout(REQUEST_TIMEOUT)
         .build()
         .expect("an HTTP client builds")
@@ -284,18 +328,20 @@ async fn succeed(request: reqwest::RequestBuilder) -> Result<reqwest::Response, 
 mod tests {
     use super::*;
 
-    /// A session's `Debug` is what a log line prints, and the token in it is
-    /// a credential.
+    /// A session's `Debug` is what a log line prints, and the token and the
+    /// cookie in it are credentials.
     #[test]
-    fn a_sessions_debug_never_shows_its_token() {
+    fn a_sessions_debug_never_shows_its_token_or_cookie() {
         let session = Session {
             http: reqwest::Client::new(),
-            endpoint: Endpoint::new("http://localhost:3000"),
+            endpoint: Endpoint::new("http://localhost:3000")
+                .with_cookie(Some("rehearsal=a-secret-cookie-value".to_string())),
             player_id: "p1".to_string(),
             token: "a-secret-token-value".to_string(),
         };
         let shown = format!("{session:?}");
         assert!(!shown.contains("a-secret-token-value"), "{shown}");
-        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(!shown.contains("a-secret-cookie-value"), "{shown}");
+        assert_eq!(shown.matches("<redacted>").count(), 2, "{shown}");
     }
 }

@@ -1,10 +1,10 @@
 //! The server the component tests run against: their own, started in-process
 //! on `127.0.0.1:0` with a temporary SQLite database, or, where
-//! `TLE_TEST_SERVER_URL` is set, the running server it names, which the client
-//! must reach directly (localhost or a local stack), so the same tests cover
-//! the external transport on a real server. Not Rehearsal: that needs its
-//! access cookie and accounts registered beforehand, which step 13 of #71
-//! adds.
+//! `TLE_TEST_SERVER_URL` is set, the running server it names, so the same tests
+//! cover the external transport on a real server. `TLE_TEST_COOKIE` is the
+//! access cookie Rehearsal's proxy wants. A proxy replaces the address each
+//! client claims, so every account there comes from one address and meets the
+//! registration limit (4.4.1): run such a server's tests one at a time.
 //!
 //! The in-process server is `server_game`'s own `AppState` and router, the
 //! pair the binary serves, so it differs from a deployed one only in its
@@ -44,7 +44,7 @@ impl TestServer {
             .filter(|url| !url.is_empty())
         {
             return Self {
-                endpoint: Endpoint::new(url),
+                endpoint: Endpoint::new(url).with_cookie(std::env::var("TLE_TEST_COOKIE").ok()),
                 state: None,
                 database: None,
                 task: None,
@@ -134,9 +134,11 @@ impl Drop for TestServer {
     }
 }
 
+/// `T-` marks a test account, as the browser suite's names do
+/// (`e2e/naming.ts`).
 fn unique(name: &str) -> String {
     let run = uuid::Uuid::new_v4().simple().to_string();
-    format!("{name}-{}", &run[..8])
+    format!("T-{name}-{}", &run[..8])
 }
 
 /// The state an update carries, and the event that made it.
