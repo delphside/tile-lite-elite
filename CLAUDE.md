@@ -24,9 +24,9 @@
 
 ## Changes
 
-- [4.1.6](docs/4.1.6-document-map.md) is generated: after a rebase, run
-  `./programme/scripts/docs/document-map.py --write` and commit it, stamped, if
-  it changed.
+- [4.1.6](docs/4.1.6-document-map.md) is generated: after a merge of `main`,
+  run `./programme/scripts/docs/document-map.py --write` and commit it,
+  stamped, if it changed.
 - This application's commit stamp is `app X.Y.Z api M.N:`.
 
 ## Deliveries and releases
