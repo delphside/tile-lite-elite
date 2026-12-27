@@ -51,8 +51,11 @@ node_modules/
 # Agents are versioned for the same reason: a subagent's instructions are part
 # of how an activity is run (the programme's docs/1.5's reference-review).
 !.claude/agents/
+# The rules Claude Code loads when a matching file is opened: a link into the
+# programme's.
+!.claude/rules
 # The session setup script is tooling by the same test, and tooling is an
-# artefact whether it runs in production or not (owner, 2026-09-03). The three
+# artefact whether it runs in production or not (owner, 2026-09-03). The
 # hooks that run each turn are the programme's, in its `.claude/hooks/` (#485);
 # `settings.json` below runs them from the `programme/` submodule through the
 # wrapper, which says so, and does not fail, when it is not initialised.
