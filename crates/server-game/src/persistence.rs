@@ -872,15 +872,24 @@ pub async fn update_player_password(
     player_id: &str,
     password_hash: &str,
 ) -> Result<bool, sqlx::Error> {
-    let now = now_unix_seconds();
+    write_password_hash(pool, player_id, password_hash).await
+}
+
+/// The one statement that changes an account's password hash, on its own or in
+/// a transaction, so that no caller can give a bot's account one.
+async fn write_password_hash(
+    executor: impl sqlx::SqliteExecutor<'_>,
+    player_id: &str,
+    password_hash: &str,
+) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
         "update players set password_hash = ?1, updated_at = ?2
              where id = ?3 and email is not null",
     )
     .bind(password_hash)
-    .bind(now)
+    .bind(now_unix_seconds())
     .bind(player_id)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)
 }
@@ -921,23 +930,15 @@ pub async fn update_player_details(
 /// Sets a player's password and deletes every session they have, in one
 /// transaction — the admin reset (ACC-6). Either both happen or neither, so a
 /// failure leaves the account as it was and the operator re-runs the reset.
-/// `false` when no player has this id, with nothing changed.
+/// `false` when no player has this id or the account is a bot's, with nothing
+/// changed.
 pub async fn reset_player_password_and_end_sessions(
     pool: &Pool<Sqlite>,
     player_id: &str,
     password_hash: &str,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let updated =
-        sqlx::query("update players set password_hash = ?1, updated_at = ?2 where id = ?3")
-            .bind(password_hash)
-            .bind(now_unix_seconds())
-            .bind(player_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            > 0;
-    if !updated {
+    if !write_password_hash(&mut *tx, player_id, password_hash).await? {
         return Ok(false);
     }
     sqlx::query("delete from sessions where player_id = ?1")

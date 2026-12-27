@@ -1231,14 +1231,20 @@ async fn an_admin_cannot_set_a_password_on_a_bots_account() {
         .expect("the server starts");
 }
 
-/// The call under the route writes no hash on a row with no email either, so no
-/// caller can put one there.
+/// The calls that set a password, the reset route's among them, write no hash on
+/// a row with no email either, so no caller can put one there.
 #[tokio::test]
-async fn the_persistence_call_writes_no_password_hash_on_a_row_with_no_email() {
+async fn the_persistence_calls_write_no_password_hash_on_a_row_with_no_email() {
     let state = create_test_state(&test_database_url()).await;
     let bot = greedy_account(&state);
     assert!(
         !persistence::update_player_password(&state.db, &bot, "$argon2id$x")
+            .await
+            .unwrap(),
+        "no row was changed"
+    );
+    assert!(
+        !persistence::reset_player_password_and_end_sessions(&state.db, &bot, "$argon2id$x")
             .await
             .unwrap(),
         "no row was changed"

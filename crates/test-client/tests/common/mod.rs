@@ -2,9 +2,8 @@
 //! on `127.0.0.1:0` with a temporary SQLite database, or, where
 //! `TLE_TEST_SERVER_URL` is set, the running server it names, so the same tests
 //! cover the external transport on a real server. `TLE_TEST_COOKIE` is the
-//! access cookie Rehearsal's proxy wants. A proxy replaces the address each
-//! client claims, so every account there comes from one address and meets the
-//! registration limit (4.4.1): run such a server's tests one at a time.
+//! access cookie Rehearsal's proxy wants. How to run them there is in 4.3.7
+//! §2.1.
 //!
 //! The in-process server is `server_game`'s own `AppState` and router, the
 //! pair the binary serves, so it differs from a deployed one only in its
