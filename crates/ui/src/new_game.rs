@@ -1,12 +1,13 @@
 //! A new game from its button to its start (71-07, *Setting up a game*): the
-//! seats and terms held in the page until the first invitation creates it, and
-//! the line that adds a seat.
+//! seats and terms held in the page until the first invitation or the start
+//! creates it, and the line that adds a seat.
 
 use api::settings::{
     DEFAULT_MOVE_TIME_LIMIT_SECONDS, MAX_MOVE_TIME_LIMIT_SECONDS, MIN_MOVE_TIME_LIMIT_SECONDS,
 };
 use api::{CreateGameRequest, CreateSeatRequest, SeatClaim, SeatKind};
 use game_wire::{GameId, NewSeat, PlayerId, SeatId};
+use serde::{Deserialize, Serialize};
 
 use crate::seats::{SeatRow, Standing, bot_name};
 
@@ -31,19 +32,24 @@ pub fn hours_allowed() -> (u32, u32) {
     )
 }
 
+/// Why nobody can say whether a new game was created.
+pub(crate) const ANSWER_LOST: &str = "The server's answer was lost.";
+
 /// Where a new game has got to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stage {
     /// Only the page knows of it.
     Local,
-    /// The server has been asked to create it and has not answered.
-    Sending,
+    /// The server has been asked to create it, and to start it too or to invite
+    /// somebody, and has not answered.
+    Sending { is_starting: bool },
     /// It exists, and its state is the server's.
+    #[serde(skip)]
     Created(GameId),
 }
 
 /// A seat that needs nobody's answer, so it waits in the page for the game.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LocalSeat {
     Own,
     Bot,
@@ -53,23 +59,30 @@ pub enum LocalSeat {
 }
 
 /// A new game. Its seats and terms are read only until it is created.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewGame {
     pub stage: Stage,
-    seats: Vec<(SeatId, LocalSeat)>,
+    /// Each with the number that stands for its seat's ID here.
+    seats: Vec<(u32, LocalSeat)>,
     pub edition: String,
     /// The text in the box rather than a parsed number, so that what is shown
     /// is always what will be sent.
     pub hours: String,
+    /// The line that adds a seat to it.
+    pub line: AddLine,
+    /// An answer about it was lost, so the server may have saved it.
+    pub may_be_saved: bool,
 }
 
 impl NewGame {
-    pub fn new(seats: &[LocalSeat]) -> Self {
+    pub fn new(seats: &[LocalSeat], adding: AddedSeat) -> Self {
         let mut game = Self {
             stage: Stage::Local,
             seats: Vec::new(),
             edition: DEFAULT_EDITION.to_string(),
             hours: hours_from_seconds(DEFAULT_MOVE_TIME_LIMIT_SECONDS).to_string(),
+            line: AddLine::of(adding),
+            may_be_saved: false,
         };
         for seat in seats {
             game.add(seat.clone());
@@ -78,16 +91,31 @@ impl NewGame {
     }
 
     pub fn add(&mut self, seat: LocalSeat) {
-        let last = self.seats.iter().map(|(id, _)| id.0).max();
-        self.seats.push((SeatId(last.map_or(0, |id| id + 1)), seat));
+        let last = self.seats.iter().map(|(id, _)| *id).max();
+        self.seats.push((last.map_or(0, |id| id + 1), seat));
     }
 
     pub fn remove(&mut self, seat: SeatId) {
-        self.seats.retain(|(id, _)| *id != seat);
+        self.seats.retain(|(id, _)| *id != seat.0);
+    }
+
+    /// Its creation was asked for and nobody can say whether it was done, so it
+    /// may exist. It is not asked for again until the player does.
+    pub fn may_have_been_created(&mut self, why: &str, was_starting: bool) {
+        let done = if was_starting {
+            "The game may have been started"
+        } else {
+            "The invitation may have been sent"
+        };
+        self.stage = Stage::Local;
+        self.may_be_saved = true;
+        self.line.problem = Some(format!(
+            "{why} {done}: look for the game in your list before you try again."
+        ));
     }
 
     pub fn swap(&mut self, a: SeatId, b: SeatId) {
-        let place = |seat| self.seats.iter().position(|(id, _)| *id == seat);
+        let place = |seat: SeatId| self.seats.iter().position(|(id, _)| *id == seat.0);
         if let (Some(a), Some(b)) = (place(a), place(b)) {
             self.seats.swap(a, b);
         }
@@ -101,7 +129,7 @@ impl NewGame {
             .zip(0..)
             .map(|((id, seat), number)| {
                 let row = SeatRow {
-                    id: *id,
+                    id: SeatId(*id),
                     number,
                     name: creator_name.to_string(),
                     is_bot: false,
@@ -142,7 +170,8 @@ impl NewGame {
     }
 
     /// What creates the game: its seats in the order shown, then the one being
-    /// invited. `None` while the time limit is not one the server would take.
+    /// invited. With nobody invited it asks for the start as well. `None` while
+    /// the time limit is not one the server would take.
     ///
     /// The server takes one seat by the creator's claim, so a second of theirs
     /// goes by name, which it gives them on the spot.
@@ -187,6 +216,7 @@ impl NewGame {
             language: None,
             board_layout: None,
             move_time_limit_seconds: Some(u64::from(hours) * 3600),
+            start: invited.is_none(),
         })
     }
 }
@@ -232,7 +262,7 @@ pub fn local_seat(seat: &NewSeat, creator_name: &str) -> Option<LocalSeat> {
 // ----- the line that adds a seat ----------------------------------------------
 
 /// The kinds of seat a creator can add to a game that has not started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AddedSeat {
     #[default]
     Named,
@@ -284,7 +314,7 @@ impl AddedSeat {
 }
 
 /// What the line that adds a seat holds.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AddLine {
     pub kind: AddedSeat,
     pub typed: String,
@@ -333,8 +363,13 @@ mod tests {
 
     #[test]
     fn seats_are_added_moved_and_removed_in_the_page() {
-        let mut game = NewGame::new(&[LocalSeat::Own, LocalSeat::Bot]);
-        let ids = |game: &NewGame| game.seats.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let mut game = NewGame::new(&[LocalSeat::Own, LocalSeat::Bot], AddedSeat::Named);
+        let ids = |game: &NewGame| {
+            game.seats
+                .iter()
+                .map(|(id, _)| SeatId(*id))
+                .collect::<Vec<_>>()
+        };
         let [own, bot] = ids(&game)[..] else {
             panic!("two seats");
         };
@@ -354,12 +389,13 @@ mod tests {
 
     #[test]
     fn the_request_has_the_seats_in_order_then_the_one_invited() {
-        let mut game = NewGame::new(&[
+        let seats = [
             LocalSeat::Bot,
             LocalSeat::Own,
             LocalSeat::Own,
             LocalSeat::BotNamed("Rex (bot)".to_string()),
-        ]);
+        ];
+        let mut game = NewGame::new(&seats, AddedSeat::Named);
         game.hours = " 5 ".to_string();
         game.edition = "german".to_string();
         let request = game.request("Alice", Some(&by_name("Bob"))).unwrap();
@@ -390,11 +426,13 @@ mod tests {
         );
         assert_eq!(request.variant.as_deref(), Some("german"));
         assert_eq!(request.move_time_limit_seconds, Some(5 * 3600));
+        assert!(!request.start);
+        assert!(game.request("Alice", None).unwrap().start);
     }
 
     #[test]
     fn a_time_limit_the_server_would_refuse_asks_for_nothing() {
-        let mut game = NewGame::new(&[LocalSeat::Bot, LocalSeat::Bot]);
+        let mut game = NewGame::new(&[LocalSeat::Bot, LocalSeat::Bot], AddedSeat::Named);
         assert!(game.request("Alice", None).is_some());
         let (least, most) = hours_allowed();
         for (hours, is_allowed) in [

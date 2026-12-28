@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use game_wire::{GameId, GameMessage, GameStatus, GameView, MoveKind, MoveRecord, NewSeat, SeatId};
 
 use crate::app::IS_ONLINE;
-use crate::client::{Client, use_held};
+use crate::client::{Client, SeatLine};
 use crate::components::name_input::NameAutocompleteInput;
 use crate::new_game::{AddLine, AddedSeat};
 use crate::seats::{
@@ -20,7 +20,7 @@ pub fn OpenGame(
     game: GameRow,
     screen: Option<Screen>,
 ) -> Element {
-    let line = use_held(AddLine::default);
+    let line = SeatLine::Game(game.id.clone());
     let viewer = client.viewer();
     let is_loading = client.is_loading();
     let status = screen.as_ref().map_or(game.status, Screen::status);
@@ -66,7 +66,7 @@ pub fn OpenGame(
                     client,
                     line,
                     is_ready: true,
-                    on_add: move |seat| client.add_seat(line, seat),
+                    on_add: move |seat| client.add_seat(seat),
                 }
             }
             if status == GameStatus::Waiting {
@@ -338,7 +338,7 @@ pub fn SeatTable(
         let is_you = seat.is_held_by(viewer.as_ref());
         // A seat that has left stays in the table, greyed out, so that it still
         // shows who was in the game. How it left is in its last-move cell.
-        let has_left = matches!(seat.standing, Standing::Departed | Standing::Declined | Standing::Withdrawn);
+        let has_left = seat.standing == Standing::Departed || seat.is_spent();
         let row_class = match (is_you, has_left) {
             (true, true) => "player-table-you player-table-exited",
             (true, false) => "player-table-you",
@@ -538,24 +538,25 @@ pub fn SeatTable(
 #[component]
 pub fn AddSeat(
     client: Client,
-    line: Signal<AddLine>,
+    line: SeatLine,
     /// Whether the rest of what a seat needs is there.
     is_ready: bool,
     on_add: EventHandler<NewSeat>,
 ) -> Element {
-    let mut line = line;
+    let shown = client.seat_line(&line);
+    let can_submit = is_ready && !client.is_loading() && shown.seat().is_some();
     let AddLine {
         kind,
         typed,
         problem,
-    } = line();
-    let can_submit = is_ready && !client.is_loading() && line.read().seat().is_some();
-    let mut set_typed = move |typed: String| {
-        line.with_mut(|line| {
+    } = shown;
+    let (typed_in, asked_on) = (line.clone(), line.clone());
+    let set_typed = use_callback(move |typed: String| {
+        client.change_seat_line(&typed_in, |line| {
             line.typed = typed;
             line.problem = None;
         });
-    };
+    });
     // A real `<form>` rather than per-input `onkeydown`, so Enter works from the
     // name field, the email field, and the picker — and for the reason
     // `auth_panel` documents: a browser autofill selection dispatches a
@@ -570,7 +571,7 @@ pub fn AddSeat(
             // the default only when the handler asks. See auth_panel.
             onsubmit: move |event: FormEvent| {
                 event.prevent_default();
-                let seat = line.peek().seat();
+                let seat = client.seat_line(&asked_on).seat();
                 if let Some(seat) = seat.filter(|_| can_submit) {
                     on_add.call(seat);
                 }
@@ -579,20 +580,20 @@ pub fn AddSeat(
                 value: kind.value(),
                 onchange: move |event| {
                     if let Some(chosen) = AddedSeat::of(&event.value()) {
-                        line.with_mut(|line| {
+                        client.change_seat_line(&line, |line| {
                             line.kind = chosen;
                             line.problem = None;
                         });
                     }
                 },
-                for (_, value, label) in AddedSeat::ALL {
-                    option { value, "{label}" }
+                for (choice, value, label) in AddedSeat::ALL {
+                    option { value, selected: choice == kind, "{label}" }
                 }
             }
             if kind == AddedSeat::Named {
                 NameAutocompleteInput {
                     value: typed,
-                    on_change: move |value| set_typed(value),
+                    on_change: move |value| set_typed.call(value),
                     server_url: (client.server_url)(),
                     token: client.token(),
                     placeholder: "Player to invite".to_string(),
@@ -603,7 +604,7 @@ pub fn AddSeat(
                     r#type: "email",
                     placeholder: "Email to invite",
                     value: "{typed}",
-                    oninput: move |event| set_typed(event.value()),
+                    oninput: move |event| set_typed.call(event.value()),
                 }
             }
             button {

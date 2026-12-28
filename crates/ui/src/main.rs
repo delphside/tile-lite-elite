@@ -9,6 +9,7 @@ mod edition_label;
 mod link;
 mod local_storage;
 mod new_game;
+mod new_games;
 mod seats;
 mod seen_clock;
 mod state;

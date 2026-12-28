@@ -66,6 +66,7 @@ pub(super) async fn create(state: &AppState, token: &str, seats: Vec<CreateSeatR
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -2430,7 +2431,7 @@ async fn saves_of_different_games_at_the_same_moment_all_succeed() {
         .into_iter()
         .map(|session| {
             let pool = state.db.clone();
-            tokio::spawn(async move { persistence::save_game_logged(&pool, &session, None).await })
+            tokio::spawn(async move { persistence::save_game_logged(&pool, &session, &[]).await })
         })
         .collect();
     for save in saves {

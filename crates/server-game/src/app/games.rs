@@ -193,7 +193,7 @@ pub(crate) async fn create_game(
 
     // One is enough to create it, so that a creator with no seat of their own
     // can invite people one at a time. The start is what needs two (GAME-3),
-    // and checks for them.
+    // and checks for them, here too where the request starts the game.
     if request.seats.is_empty() {
         return Err(ApiProblem::new(
             Reason::TooFewSeats,
@@ -399,7 +399,7 @@ pub(crate) async fn create_game(
     // stays stored: a stored game is never without a handle.
     let game_id = game.id.clone();
     let seats = game.seats().to_vec();
-    let handle = game_service::create(&state, game, &creator_player_id).await?;
+    let handle = game_service::create(&state, game, &creator_player_id, request.start).await?;
 
     // Every invited seat's invitation goes out with the game (71-04, *Adding
     // an invited seat sends its invitation*): a row under the ID the seat was

@@ -124,6 +124,7 @@ pub mod settings;
 // and `PlayerStatsDto`, which say which edition a rating is in (a rating is one
 // for each edition), `RatingPointDto.rating_before`, and
 // `HealthDto.test_version`: additive on 3.0, fields a client reads or ignores.
+// `CreateGameRequest.start` is one a client may leave out.
 pub const API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 0 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,6 +276,9 @@ pub struct CreateGameRequest {
     /// How long a seat may sit on its turn before being auto-retired.
     /// `None` falls back to `settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS`.
     pub move_time_limit_seconds: Option<u64>,
+    /// Starts the game too, in the same step: both happen or neither does.
+    #[serde(default)]
+    pub start: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -2,13 +2,14 @@ use std::collections::HashMap;
 
 use api::game::GameRelationship;
 use dioxus::prelude::*;
-use game_wire::GameStatus;
+use game_wire::{GameStatus, PlayerId};
 
 use crate::client::Client;
 use crate::components::new_game_panel::NewGamePanel;
 use crate::components::open_game::OpenGame;
 use crate::edition_label::edition_label;
 use crate::new_game::{AddedSeat, LocalSeat, NewGame, Stage};
+use crate::new_games::NewGameId;
 use crate::seats::{GameList, GameRow, OpenSeatRow, only_invitation, seats_of, start_waits_for};
 use crate::time_format::format_relative_time;
 
@@ -67,24 +68,30 @@ pub fn GamesPanel(
     let can_create = client.viewer().is_some();
     let new_game = client.new_game();
     // The game in the panel is not in the list as well.
-    let set_up = new_game.as_ref().and_then(|game| match &game.stage {
+    let new_games = client.new_games_listed();
+    let set_up = new_game.as_ref().and_then(|(_, game)| match &game.stage {
         Stage::Created(game) => Some(game.clone()),
-        Stage::Local | Stage::Sending => None,
+        Stage::Local | Stage::Sending { .. } => None,
     });
 
     let GameList { games, open_seats } = (client.games)();
-    let nothing_listed = games.is_empty() && open_seats.is_empty();
-    let section = |title: &'static str, belongs: fn(GameRelationship) -> bool| {
+    let nothing_listed = games.is_empty() && open_seats.is_empty() && new_games.is_empty();
+    let section = |title: &'static str,
+                   new_games: Vec<(NewGameId, NewGame)>,
+                   belongs: fn(GameRelationship) -> bool| {
         let rows: Vec<GameRow> = games
             .iter()
             .filter(|game| belongs(game.relationship) && Some(&game.id) != set_up.as_ref())
             .cloned()
             .collect();
         rsx! {
-            if !rows.is_empty() {
+            if !rows.is_empty() || !new_games.is_empty() {
                 div { class: "games-list-section",
                     h3 { class: "games-list-section-title", "{title}" }
                     div { class: "games-list",
+                        for (id , game) in new_games {
+                            NewGameEntry { key: "new-{id}", client, id, game }
+                        }
                         for game in rows {
                             GameEntry {
                                 key: "{game.id.0}",
@@ -123,15 +130,15 @@ pub fn GamesPanel(
                             disabled: is_loading,
                             onclick: move |_| {
                                 let (seats, adding) = button.starts_with();
-                                client.set_up(NewGame::new(seats), adding);
+                                client.set_up(NewGame::new(seats, adding));
                             },
                             "{button.label()}"
                         }
                     }
                 }
 
-                if let Some(game) = new_game {
-                    NewGamePanel { client, game }
+                if let Some((id, game)) = new_game {
+                    NewGamePanel { key: "{id}", client, id, game }
                 }
             } else {
                 p { class: "empty-copy", "Sign in to create or join games." }
@@ -140,13 +147,13 @@ pub fn GamesPanel(
             if nothing_listed {
                 p { class: "empty-copy", "No games yet." }
             }
-            {section("Your turn", |r| r == GameRelationship::YourTurn)}
+            {section("Your turn", Vec::new(), |r| r == GameRelationship::YourTurn)}
             // A game you created and hold no seat in is yours to watch and
             // manage, so it is listed with the ones you play.
-            {section("Your games", |r| {
+            {section("Your games", new_games, |r| {
                 matches!(r, GameRelationship::Participant | GameRelationship::Creator)
             })}
-            {section("Invited by name", |r| r == GameRelationship::Invited)}
+            {section("Invited by name", Vec::new(), |r| r == GameRelationship::Invited)}
             if !open_seats.is_empty() {
                 div { class: "games-list-section",
                     h3 { class: "games-list-section-title", "Open invitations" }
@@ -188,11 +195,7 @@ fn GameEntry(client: Client, game: GameRow, has_unread: bool) -> Element {
         .filter(|seat| !seat.is_spent())
         .map(|seat| seat.name.as_str())
         .collect();
-    let sides = if sides.is_empty() {
-        "No seats yet".to_string()
-    } else {
-        sides.join(" vs ")
-    };
+    let sides = name_sides(&sides);
     let to_select = game.id.clone();
     // The open game's invitations are answered on its own seats, so there is
     // one Accept for each seat on the page.
@@ -261,6 +264,38 @@ fn GameEntry(client: Client, game: GameRow, has_unread: bool) -> Element {
                 }
             }
         }
+    }
+}
+
+/// A new game that is not in the panel, which choosing it puts there.
+#[component]
+fn NewGameEntry(client: Client, id: NewGameId, game: NewGame) -> Element {
+    let seats = client.session.read().as_ref().map_or_else(Vec::new, |own| {
+        game.rows(&PlayerId(own.player_id.clone()), &own.display_name)
+    });
+    let sides: Vec<&str> = seats.iter().map(|seat| seat.name.as_str()).collect();
+    rsx! {
+        div { class: "game-row-wrapper",
+            button {
+                class: "game-row",
+                onclick: move |_| client.choose_new_game(id),
+                div { class: "game-row-top",
+                    span { class: "game-status-badge game-status-new",
+                        if game.may_be_saved { "May have been saved" } else { "Not saved" }
+                    }
+                }
+                p { class: "game-row-participants", "{name_sides(&sides)}" }
+                p { class: "game-row-variant", "{edition_label(&game.edition)}" }
+            }
+        }
+    }
+}
+
+fn name_sides(sides: &[&str]) -> String {
+    if sides.is_empty() {
+        "No seats yet".to_string()
+    } else {
+        sides.join(" vs ")
     }
 }
 

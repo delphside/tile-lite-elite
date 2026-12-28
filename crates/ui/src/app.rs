@@ -172,7 +172,7 @@ pub fn RootApp() -> Element {
                     // The server no longer takes this token: drop it from both
                     // stores, but keep any remembered display name.
                     Err(Failure::NotSignedIn | Failure::SessionEnded) => {
-                        crate::local_storage::clear_tokens();
+                        crate::local_storage::clear_session();
                         break;
                     }
                     // Nothing was said about the token, so it is asked again.
@@ -184,6 +184,7 @@ pub fn RootApp() -> Element {
             }
             is_checking_session.set(false);
             is_session_known.set(true);
+            client.take_back_new_games();
             client.reload();
         });
         // The live socket covers only the open game, so the list is read again
@@ -357,7 +358,7 @@ pub fn RootApp() -> Element {
         // this condition stops holding on its own; the flag is cleared where a
         // *new* session is established, which is the moment it stops being true.
         if SESSION_INVALID() && session.peek().is_some() {
-            crate::local_storage::clear_tokens();
+            crate::local_storage::clear_session();
             client.sign_out();
         }
     });
@@ -588,7 +589,7 @@ pub fn RootApp() -> Element {
                     logout(&server_url, &token).await;
                 });
             }
-            crate::local_storage::clear_tokens();
+            crate::local_storage::clear_session();
             client.sign_out();
             info_message.set(Some("Logged out".to_string()));
         })
@@ -640,6 +641,7 @@ pub fn RootApp() -> Element {
                             // As at the start: a fresh session invalidates the flag.
                             *SESSION_INVALID.write() = false;
                             session.set(Some(new_session));
+                            client.take_back_new_games();
                             client.reload();
                             invitation.on_signed_in();
                         },
@@ -650,7 +652,7 @@ pub fn RootApp() -> Element {
                             // that made the request — so the client just needs
                             // to drop its own local copy, same as a manual
                             // logout, and prompt a fresh login.
-                            crate::local_storage::clear_tokens();
+                            crate::local_storage::clear_session();
                             client.sign_out();
                             info_message.set(Some("Password changed — please log in again.".to_string()));
                         },
@@ -1367,6 +1369,8 @@ pub(crate) enum Failure {
     /// A 403 or a 404: what was asked about is not there for this caller, who is
     /// signed in, and a refusal never ends the session.
     NotTheirs { sentence: String },
+    /// A 500: something went wrong, and how much was done first is not known.
+    Broken { sentence: String },
     /// Anything else, with the sentence to show.
     Refused { sentence: String },
 }
@@ -1403,7 +1407,9 @@ impl Failure {
             ),
             Self::SessionEnded => SESSION_INVALID_MESSAGE.to_string(),
             Self::NotSignedIn => NOT_SIGNED_IN_MESSAGE.to_string(),
-            Self::NotTheirs { sentence } | Self::Refused { sentence } => sentence.clone(),
+            Self::NotTheirs { sentence }
+            | Self::Broken { sentence }
+            | Self::Refused { sentence } => sentence.clone(),
         }
     }
 
@@ -1440,6 +1446,8 @@ impl Failure {
         let sentence = refusal_message(status, retry_after, sentence);
         if matches!(status, 403 | 404) {
             Self::NotTheirs { sentence }
+        } else if status == 500 {
+            Self::Broken { sentence }
         } else {
             Self::said(sentence)
         }
@@ -1581,7 +1589,17 @@ mod error_body_tests {
                 true,
                 None,
                 "<html>",
-                said("The server refused that (HTTP 500)."),
+                Failure::Broken {
+                    sentence: "The server refused that (HTTP 500).".to_string(),
+                },
+            ),
+            (
+                "what it refuses for any other reason",
+                409,
+                true,
+                None,
+                &body(409, Reason::SeatsNotFilled, "Not yet."),
+                said("Not yet."),
             ),
         ] {
             assert_eq!(

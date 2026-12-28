@@ -66,7 +66,7 @@ pub(super) async fn waiting_game(state: &AppState) -> String {
         3600,
     );
     let id = game.id.clone();
-    game_service::create(state, game, ALICE)
+    game_service::create(state, game, ALICE, false)
         .await
         .expect("a new game is saved");
     id
@@ -990,6 +990,7 @@ async fn the_answer_to_creating_a_game_is_the_saved_game() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -1130,6 +1131,7 @@ async fn an_engines_turns_are_logged_as_its_bots_account_and_published_one_at_a_
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,

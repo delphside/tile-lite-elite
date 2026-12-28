@@ -376,6 +376,15 @@ async fn an_admin_abort_and_a_sweeps_deletion_reach_the_subscribers_as_a_request
 // ---- creating a game, and the seats of one --------------------------------------
 
 async fn create_request(state: &AppState, token: &str, seats: Vec<CreateSeatRequest>) -> Answer {
+    create_and_perhaps_start(state, token, seats, false).await
+}
+
+async fn create_and_perhaps_start(
+    state: &AppState,
+    token: &str,
+    seats: Vec<CreateSeatRequest>,
+    start: bool,
+) -> Answer {
     send_json_auth(
         build_router(state.clone()),
         Method::POST,
@@ -388,6 +397,7 @@ async fn create_request(state: &AppState, token: &str, seats: Vec<CreateSeatRequ
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start,
         },
     )
     .await
@@ -402,6 +412,15 @@ async fn games_in_the_database(state: &AppState) -> Vec<String> {
 fn named(name: &str) -> SeatClaim {
     SeatClaim::Named {
         display_name: name.to_string(),
+    }
+}
+
+fn bot() -> CreateSeatRequest {
+    CreateSeatRequest {
+        kind: api::SeatKind::Engine,
+        display_name: "Greedy".to_string(),
+        engine_id: Some("greedy-v1".to_string()),
+        claim: None,
     }
 }
 
@@ -446,12 +465,6 @@ async fn a_create_with_no_seat_is_refused_and_one_seat_is_enough_until_the_start
     .await;
     assert!(listed.is_empty());
 
-    let bot = || CreateSeatRequest {
-        kind: api::SeatKind::Engine,
-        display_name: "Greedy".to_string(),
-        engine_id: Some("greedy-v1".to_string()),
-        claim: None,
-    };
     let email = SeatClaim::Email {
         email: "carol@example.com".to_string(),
     };
@@ -497,6 +510,71 @@ async fn a_create_with_no_seat_is_refused_and_one_seat_is_enough_until_the_start
         accepted(send(&state, token, &game_id, add_own()).await).await;
         accepted(start().await).await;
     }
+}
+
+/// U15, 71-07 *Setting up a game*: a create that also starts does both or
+/// neither. Refused by either of the start's rules, or not saved, it leaves no
+/// game, no invitation and no event behind. Accepted, the answer is a game in
+/// play whose log holds the creation and then the start, and a bot whose turn it
+/// is plays with nobody sending the game anything more.
+#[tokio::test]
+async fn a_create_that_starts_saves_a_started_game_or_none() {
+    let log = start_capturing_log_on_this_thread();
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    register_player(build_router(state.clone()), "Bob").await;
+    let token = &alice.session_token;
+    let own = || human("Alice", SeatClaim::Creator);
+    let create_started = |seats| create_and_perhaps_start(&state, token, seats, true);
+    let mails = mails_to(&log, "@example.com");
+    let nothing_is_left = || async {
+        assert!(games_in_the_database(&state).await.is_empty());
+        assert!(state.games.read().await.is_empty());
+        let rows: i64 = sqlx::query_scalar(
+            "select (select count(*) from game_invitations) + (select count(*) from game_events)",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "invitations and events");
+        assert_eq!(state.bots.count(), 0);
+        assert_eq!(mails_to(&log, "@example.com"), mails);
+    };
+
+    let one_seat = create_started(vec![own()]).await;
+    refused(one_seat, 400, Reason::TooFewSeats).await;
+    nothing_is_left().await;
+
+    let invited = vec![own(), bot(), human("Bob", named("Bob"))];
+    refused(create_started(invited).await, 400, Reason::SeatsNotFilled).await;
+    nothing_is_left().await;
+
+    super::tests_game_service::fail_next_saves(&state, [sqlx::Error::RowNotFound]);
+    let unsaved = create_started(vec![own(), bot()]).await;
+    refused(unsaved, 503, Reason::ServiceBusy).await;
+    nothing_is_left().await;
+
+    let started: api::game::GameStateDto =
+        read_json(create_started(vec![bot(), bot()]).await).await;
+    assert_eq!(started.status, api::GameStatus::Active);
+    let logged = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let events = super::tests_game_service::log(&state, &started.id).await;
+            if events.len() > 2 {
+                break events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the bot whose turn it is plays");
+    let first: Vec<_> = logged[..2]
+        .iter()
+        .map(|row| (row.kind.as_str(), row.actor_id.as_deref()))
+        .collect();
+    let creator = Some(alice.player_id.as_str());
+    assert_eq!(first, [("created", creator), ("started", creator)]);
+    assert_eq!((logged[0].version, logged[1].version), (1, 2));
 }
 
 /// Box 43, GAME-9: a create or an added seat naming an account that does not

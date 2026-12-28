@@ -94,6 +94,7 @@ pub(super) async fn another_game(app: Router, creator_name: &str) -> (GameStateD
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,

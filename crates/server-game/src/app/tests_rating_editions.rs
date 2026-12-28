@@ -44,6 +44,7 @@ async fn rated_game_in(
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,

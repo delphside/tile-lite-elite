@@ -205,6 +205,7 @@ fn game_request(seats: Vec<CreateSeatRequest>, limit: Option<u64>) -> Value {
         language: None,
         board_layout: None,
         move_time_limit_seconds: limit,
+        start: false,
     })
     .unwrap()
 }

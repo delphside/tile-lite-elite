@@ -89,6 +89,7 @@ async fn create(app: &Router, creator: &PlayerSessionDto, seats: Vec<CreateSeatR
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -530,7 +531,7 @@ async fn a_game_is_held_from_the_moment_it_is_saved_so_a_rename_reaches_it() {
     let id = game.id.clone();
 
     // Nothing else has been awaited: the emails and the view come after this.
-    game_service::create(&state, game, &cast.alice.player_id)
+    game_service::create(&state, game, &cast.alice.player_id, false)
         .await
         .expect("a new game is saved");
     assert!(state.game_handle(&id).await.is_some(), "the game is held");

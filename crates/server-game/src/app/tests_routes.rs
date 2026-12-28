@@ -163,6 +163,7 @@ impl World {
                         language: None,
                         board_layout: None,
                         move_time_limit_seconds: None,
+                        start: false,
                     })
                     .unwrap(),
                 ),

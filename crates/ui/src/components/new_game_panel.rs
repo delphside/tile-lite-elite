@@ -1,20 +1,21 @@
 use dioxus::prelude::*;
 use game_wire::{GameStatus, PlayerId};
 
-use crate::client::Client;
+use crate::client::{Client, SeatLine};
 use crate::components::open_game::{AbortGame, AddSeat, Chat, SeatTable, StartRow};
 use crate::edition_label::edition_label;
 use crate::new_game::{NewGame, Stage, hours_allowed, hours_from_seconds};
+use crate::new_games::NewGameId;
 use crate::seats::{seats_of, start_waits_for};
 
 /// One panel for a new game from its button to its start (71-07, *Setting up a
 /// game*). Creating the game changes where its rows come from and nothing about
 /// where they are.
 #[component]
-pub fn NewGamePanel(client: Client, game: NewGame) -> Element {
+pub fn NewGamePanel(client: Client, id: NewGameId, game: NewGame) -> Element {
     // The game's own state, once it exists.
     let screen = match &game.stage {
-        Stage::Local | Stage::Sending => None,
+        Stage::Local | Stage::Sending { .. } => None,
         Stage::Created(_) => client.screen(),
     };
     let view = screen.as_ref().map(|screen| screen.view.clone());
@@ -43,13 +44,16 @@ pub fn NewGamePanel(client: Client, game: NewGame) -> Element {
                 variant: game.edition.clone(),
                 screen,
                 is_creator: true,
-                on_change: move |message| client.change_seats(message),
+                on_change: move |message| client.change_seats(id, message),
             }
             AddSeat {
                 client,
-                line: client.new_game_line,
+                line: match &game.stage {
+                    Stage::Created(game) => SeatLine::Game(game.clone()),
+                    Stage::Local | Stage::Sending { .. } => SeatLine::NewGame(id),
+                },
                 is_ready,
-                on_add: move |seat| client.add_to_new_game(seat),
+                on_add: move |seat| client.add_to_new_game(id, seat),
             }
             if let Some(view) = &view {
                 p { class: "game-builder-terms",
@@ -59,12 +63,12 @@ pub fn NewGamePanel(client: Client, game: NewGame) -> Element {
                     "Time per move: {hours_from_seconds(view.move_time_limit_seconds)} hours"
                 }
             } else {
-                Terms { client, game: game.clone(), is_fixed }
+                Terms { client, id, game: game.clone(), is_fixed }
             }
             StartRow {
                 client,
                 waits_for,
-                on_start: move |_| client.start_new_game(),
+                on_start: move |_| client.start_new_game(id),
             }
             if let Some(view) = view {
                 AbortGame { client }
@@ -74,7 +78,7 @@ pub fn NewGamePanel(client: Client, game: NewGame) -> Element {
                     button {
                         class: "toggle-button toggle-button-muted",
                         disabled: is_fixed,
-                        onclick: move |_| client.cancel_new_game(),
+                        onclick: move |_| client.cancel_new_game(id),
                         "Cancel"
                     }
                 }
@@ -86,7 +90,7 @@ pub fn NewGamePanel(client: Client, game: NewGame) -> Element {
 /// What the game is played by, which can be changed until somebody is invited
 /// to play by it.
 #[component]
-fn Terms(client: Client, game: NewGame, is_fixed: bool) -> Element {
+fn Terms(client: Client, id: NewGameId, game: NewGame, is_fixed: bool) -> Element {
     let (least, most) = hours_allowed();
     rsx! {
         div { class: "game-builder-variant",
@@ -96,10 +100,16 @@ fn Terms(client: Client, game: NewGame, is_fixed: bool) -> Element {
                 disabled: is_fixed,
                 value: "{game.edition}",
                 onchange: move |event| {
-                    client.change_new_game(|game| game.edition = event.value());
+                    client.change_new_game(id, |game| game.edition = event.value());
                 },
+                // A list drawn afresh is given its value before it has options, so
+                // the one chosen says so itself.
                 for name in rules_shared::VariantRules::EDITION_NAMES {
-                    option { value: "{name}", "{edition_label(name)}" }
+                    option {
+                        value: "{name}",
+                        selected: game.edition == *name,
+                        "{edition_label(name)}"
+                    }
                 }
             }
         }
@@ -114,7 +124,7 @@ fn Terms(client: Client, game: NewGame, is_fixed: bool) -> Element {
                 class: "seat-draft-name-input",
                 value: "{game.hours}",
                 oninput: move |event| {
-                    client.change_new_game(|game| game.hours = event.value());
+                    client.change_new_game(id, |game| game.hours = event.value());
                 },
             }
             if game.hours().is_none() {

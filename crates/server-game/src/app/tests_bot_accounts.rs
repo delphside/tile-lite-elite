@@ -648,6 +648,7 @@ async fn a_bot_seat_naming_no_listed_bot_is_refused_by_both_routes() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await
@@ -700,6 +701,7 @@ fn create_naming(name: &str) -> api::CreateGameRequest {
         language: None,
         board_layout: None,
         move_time_limit_seconds: None,
+        start: false,
     }
 }
 
