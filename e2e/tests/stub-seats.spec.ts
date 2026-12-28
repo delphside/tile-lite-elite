@@ -1684,28 +1684,65 @@ test('a later invitation refused while another game is open says so on return', 
   await expect(page.getByPlaceholder('Player to invite')).toHaveValue('Crl');
 });
 
-test('a later invitation refused once the game has started elsewhere says so', async ({
-  page,
-  stub,
-}) => {
+/// Alice's invitation to Carol, awaiting its answer in a game with Bob that has
+/// since been started elsewhere.
+const STARTED = 'The game has started';
+const inviteAndStartElsewhere = async (page: Page, stub: Stub) => {
   await stub.signIn(page, 'alice');
   await button(page, 'Play Friend').click();
   const game = waiting({ seats: [OWN, BOB] });
   await stub.answer({ on: 'create', then: game });
   await invite(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(2);
-  const detail = 'The game has started';
   await stub.answer({
     on: 'seat_added',
     hold: true,
-    refuse: { status: 400, reason: 'GAME_NOT_WAITING', detail },
+    refuse: { status: 400, reason: 'GAME_NOT_WAITING', detail: STARTED },
   });
   await invite(page, 'named', 'Carol');
   await expect.poll(() => stub.said()).toEqual(['create', 'seat_added']);
   await stub.put(playing(game));
   await expect(page.locator('.rack-tile')).toHaveCount(3);
+};
+
+test('a later invitation refused once the game has started elsewhere says so', async ({
+  page,
+  stub,
+}) => {
+  await inviteAndStartElsewhere(page, stub);
   await stub.release('seat_added');
-  await expect(page.locator('.preview-banner-error')).toHaveText(detail);
+  await expect(page.locator('.preview-banner-error')).toHaveText(STARTED);
+});
+
+test('what is refused in a game that was left is not said over one still loading', async ({
+  page,
+  stub,
+}) => {
+  // Another game's state comes by its socket or by its own request.
+  let isLoading = false;
+  let load = () => {};
+  const loaded = new Promise<void>((resolve) => (load = resolve));
+  await page.routeWebSocket(/.*/, (socket) => {
+    if (!isLoading) socket.connectToServer();
+  });
+  await page.route(/\/games\/[^/]+$/, async (route) => {
+    if (isLoading) await loaded;
+    await route.continue();
+  });
+  await stub.put(other());
+  await inviteAndStartElsewhere(page, stub);
+
+  isLoading = true;
+  await listed(page, 'Dan').click();
+  await expect(page.locator('.game-row-active')).toContainText('Dan');
+  const refused = page.waitForResponse((answer) => answer.status() === 400);
+  await stub.release('seat_added');
+  await (await refused).finished();
+  await page.waitForTimeout(300);
+  await expect(page.getByText(STARTED)).toHaveCount(0);
+  load();
+  await expect(page.locator('.rack-tile')).toHaveCount(4);
+  await expect(page.getByText(STARTED)).toHaveCount(0);
 });
 
 test('new games come back after a reload, for the same player only', async ({ page, stub }) => {

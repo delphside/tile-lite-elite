@@ -429,10 +429,13 @@ impl Client {
 
     /// Whether the game is the open one and is no longer waiting for players.
     fn has_started(&self, game: &GameId) -> bool {
-        self.cache
-            .peek()
-            .as_ref()
-            .is_some_and(|view| view.game_id == *game && view.status != GameStatus::Waiting)
+        // The last game's state is held until a game just opened is loaded.
+        !self.has_left(game)
+            && self
+                .cache
+                .peek()
+                .as_ref()
+                .is_some_and(|view| view.game_id == *game && view.status != GameStatus::Waiting)
     }
 
     /// Reads the player's games and the seats anybody may take. The seats it

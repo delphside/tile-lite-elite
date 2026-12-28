@@ -44,6 +44,21 @@ pub(crate) async fn within_request<T>(work: impl std::future::Future<Output = T>
     REQUEST_ID.scope(new_request_id(), work).await
 }
 
+/// Runs `work` to its end though the request it is for is dropped, as one is
+/// when its caller goes away. The work is a task of its own, which logs with the
+/// request's ID, and a panic in it is the request's own panic.
+pub(crate) async fn finish_though_dropped<T: Send + 'static>(
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let task = match current_request_id() {
+        Some(id) => tokio::spawn(REQUEST_ID.scope(id, work)),
+        None => tokio::spawn(work),
+    };
+    // Nothing aborts the task, so a panic is the one way it can fail.
+    task.await
+        .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// 12 Crockford base32 characters from 60 random bits: short enough to read

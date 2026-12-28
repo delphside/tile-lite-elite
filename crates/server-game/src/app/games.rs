@@ -426,10 +426,7 @@ pub(crate) async fn create_game(
             Ok::<_, SubmitError>(handle)
         }
     };
-    let handle = tokio::spawn(creating).await.map_err(|error| {
-        tracing::error!(%error, "creating a game panicked");
-        ApiProblem::internal()
-    })??;
+    let handle = error::finish_though_dropped(creating).await?;
 
     // The game as it stands now, which is the saved game or a later version of
     // it if a change (a rename) came in meanwhile. Like every reader it is read

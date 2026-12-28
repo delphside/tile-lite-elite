@@ -143,8 +143,8 @@ To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
    and a higher `version` is a move arriving.
 3. Sign in one of its players.
 4. Before each message the page is to send, say how it is answered. For a
-   message to a game, only `on` is needed; without `then` or `refuse` the message is
-   accepted and the game stays as it is:
+   message to a game, only `on` is needed; without `then` or `refuse` the
+   message is accepted and the game stays as it is:
 
    | Field | Holds |
    | --- | --- |
