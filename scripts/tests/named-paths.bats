@@ -73,6 +73,7 @@ hooks() {
   assert_line 'programme/.claude/hooks/inbox-hook.sh'
   assert_line 'programme/.claude/hooks/turn-check.sh'
   assert_line 'programme/.claude/hooks/comment-check.sh'
+  assert_line 'programme/.claude/hooks/rule-hook.py'
   local h
   for h in $output; do
     [[ -x "$ROOT/$h" ]] || fail "$h is not an executable file"
@@ -117,6 +118,15 @@ hooks() {
   assert_success
   assert_output --partial "programme submodule is not initialised"
   assert_output --partial "git submodule update --init"
+  [[ "$(printf '%s\n' "$output" | wc -l)" -eq 1 ]]
+}
+
+@test "programme-hook.sh: with a submodule older than the hook it says so in one line and exits 0" {
+  local proj="$BATS_TEST_TMPDIR/proj"
+  mkdir -p "$proj/programme/.claude/hooks"
+  run env CLAUDE_PROJECT_DIR="$proj" "$ROOT/.claude/programme-hook.sh" new-hook.py
+  assert_success
+  assert_output --partial "behind its pin, so new-hook.py did not run"
   [[ "$(printf '%s\n' "$output" | wc -l)" -eq 1 ]]
 }
 
