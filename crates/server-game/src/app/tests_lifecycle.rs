@@ -403,6 +403,20 @@ async fn create_and_perhaps_start(
     .await
 }
 
+/// Asks until there is an answer, for up to a minute.
+async fn eventually<T, F: Future<Output = Option<T>>>(ask: impl Fn() -> F) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if let Some(answer) = ask().await {
+                break answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it happens within a minute")
+}
+
 async fn games_in_the_database(state: &AppState) -> Vec<String> {
     persistence::list_game_ids(&state.db)
         .await
@@ -557,17 +571,12 @@ async fn a_create_that_starts_saves_a_started_game_or_none() {
     let started: api::game::GameStateDto =
         read_json(create_started(vec![bot(), bot()]).await).await;
     assert_eq!(started.status, api::GameStatus::Active);
-    let logged = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let events = super::tests_game_service::log(&state, &started.id).await;
-            if events.len() > 2 {
-                break events;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+    // The bot whose turn it is plays.
+    let logged = eventually(|| async {
+        let events = super::tests_game_service::log(&state, &started.id).await;
+        (events.len() > 2).then_some(events)
     })
-    .await
-    .expect("the bot whose turn it is plays");
+    .await;
     let first: Vec<_> = logged[..2]
         .iter()
         .map(|row| (row.kind.as_str(), row.actor_id.as_deref()))
@@ -575,6 +584,48 @@ async fn a_create_that_starts_saves_a_started_game_or_none() {
     let creator = Some(alice.player_id.as_str());
     assert_eq!(first, [("created", creator), ("started", creator)]);
     assert_eq!((logged[0].version, logged[1].version), (1, 2));
+}
+
+/// 71-07 *Setting up a game*: a create whose caller goes away once the game is
+/// saved, as a page reloaded does, is finished all the same. The game is held,
+/// its bots play and its invitations go out.
+#[tokio::test]
+async fn a_create_is_finished_though_its_caller_has_gone() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    register_player(build_router(state.clone()), "Bob").await;
+
+    for (seats, start) in [
+        (vec![bot(), bot()], true),
+        (vec![bot(), human("Bob", named("Bob"))], false),
+    ] {
+        let before = games_in_the_database(&state).await;
+        // The game is saved, and then waits here to be held.
+        let held = state.games.write().await;
+        let request = tokio::spawn({
+            let (state, token) = (state.clone(), alice.session_token.clone());
+            async move { create_and_perhaps_start(&state, &token, seats, start).await }
+        });
+        let game_id = eventually(|| async {
+            let games = games_in_the_database(&state).await;
+            games.into_iter().find(|game| !before.contains(game))
+        })
+        .await;
+        request.abort();
+        assert!(request.await.is_err(), "the request was dropped");
+        drop(held);
+
+        eventually(|| async {
+            let done = if start {
+                super::tests_game_service::log(&state, &game_id).await.len() > 2
+            } else {
+                let sent = persistence::get_invitations_for_game(&state.db, &game_id).await;
+                sent.unwrap().len() == 1
+            };
+            (done && state.games.read().await.contains_key(&game_id)).then_some(())
+        })
+        .await;
+    }
 }
 
 /// Box 43, GAME-9: a create or an added seat naming an account that does not

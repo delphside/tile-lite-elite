@@ -318,7 +318,7 @@ impl AddedSeat {
 pub struct AddLine {
     pub kind: AddedSeat,
     pub typed: String,
-    /// Why the last seat asked for was not added.
+    /// Why the last seat asked for was not added, or a new game not started.
     pub problem: Option<String>,
 }
 

@@ -1291,6 +1291,7 @@ test('a first invitation is sent once, and answered late opens over nothing', as
   await expect(edition(page)).toBeDisabled();
   await expect(hours(page)).toBeDisabled();
   for (const act of await roster(page).getByRole('button').all()) await expect(act).toBeDisabled();
+  await line(page).getByRole('textbox').fill('Carol');
 
   await page.locator('.game-row').click();
   await expect(panel(page)).toHaveCount(0);
@@ -1303,6 +1304,10 @@ test('a first invitation is sent once, and answered late opens over nothing', as
   await expect(page.locator('.rack-tile')).toHaveCount(4);
   await expect(panel(page)).toHaveCount(0);
   expect(await stub.said()).toEqual(['create']);
+
+  // What was typed while the answer was awaited is still in the game's line.
+  await listed(page, 'Bob').click();
+  await expect(page.getByPlaceholder('Player to invite')).toHaveValue('Carol');
 });
 
 test('a declined seat and a withdrawn one are told apart', async ({ page, stub }) => {
@@ -1679,6 +1684,30 @@ test('a later invitation refused while another game is open says so on return', 
   await expect(page.getByPlaceholder('Player to invite')).toHaveValue('Crl');
 });
 
+test('a later invitation refused once the game has started elsewhere says so', async ({
+  page,
+  stub,
+}) => {
+  await stub.signIn(page, 'alice');
+  await button(page, 'Play Friend').click();
+  const game = waiting({ seats: [OWN, BOB] });
+  await stub.answer({ on: 'create', then: game });
+  await invite(page, 'named', 'Bob');
+  await expect(roster(page)).toHaveCount(2);
+  const detail = 'The game has started';
+  await stub.answer({
+    on: 'seat_added',
+    hold: true,
+    refuse: { status: 400, reason: 'GAME_NOT_WAITING', detail },
+  });
+  await invite(page, 'named', 'Carol');
+  await expect.poll(() => stub.said()).toEqual(['create', 'seat_added']);
+  await stub.put(playing(game));
+  await expect(page.locator('.rack-tile')).toHaveCount(3);
+  await stub.release('seat_added');
+  await expect(page.locator('.preview-banner-error')).toHaveText(detail);
+});
+
 test('new games come back after a reload, for the same player only', async ({ page, stub }) => {
   await stub.put(other());
   await stub.signIn(page, 'alice');
@@ -1738,6 +1767,12 @@ test('a new game reloaded before its answer may have been saved', async ({ page,
   await stub.answer({ on: 'create', hold: true, then: waiting({ seats: [OWN, BOB] }) });
   await invite(page, 'named', 'Bob');
   await expect.poll(() => stub.said()).toEqual(['create']);
+  // A reload may give up the request first, which is an answer lost like any
+  // other. Kept as it is now, the game comes back still awaiting its answer.
+  const KEPT = 'tile_lite_elite_new_games';
+  const kept = await page.evaluate((key) => sessionStorage.getItem(key), KEPT);
+  expect(kept).toContain('Sending');
+  await page.addInitScript(([key, held]) => sessionStorage.setItem(key, held), [KEPT, kept!]);
   await page.reload();
   await expect(problem(page)).toContainText('The invitation may have been sent');
   await expect(line(page).getByRole('textbox')).toHaveValue('Bob');

@@ -55,7 +55,7 @@ pub struct Client {
     pub games: Signal<GameList>,
     /// The game the player has open.
     selected: Signal<Option<GameId>>,
-    /// Written by `change_new_games`, which keeps them for a reload.
+    /// Changed by `change_new_games`, which keeps them for a reload.
     new_games: Signal<NewGames>,
     /// Each game's line for adding a seat, which outlives the game's being
     /// open, as an answer may come later.
@@ -427,6 +427,14 @@ impl Client {
         self.selected.peek().as_ref() != Some(game)
     }
 
+    /// Whether the game is the open one and is no longer waiting for players.
+    fn has_started(&self, game: &GameId) -> bool {
+        self.cache
+            .peek()
+            .as_ref()
+            .is_some_and(|view| view.game_id == *game && view.status != GameStatus::Waiting)
+    }
+
     /// Reads the player's games and the seats anybody may take. The seats it
     /// could not read are left as they were.
     pub async fn load_games(mut self) -> Result<(), String> {
@@ -605,7 +613,8 @@ impl Client {
         });
     }
 
-    /// Drops a new game nobody has been told of.
+    /// Drops a new game from the page. One that may have been saved stays on the
+    /// server if it was.
     pub fn cancel_new_game(self, id: NewGameId) {
         if self.is_local(id) {
             self.change_new_games(|games| games.remove(id));
@@ -808,6 +817,8 @@ impl Client {
                     self.answered(view);
                     self.relist().await;
                 }
+                // A game that has started meanwhile has no line to say it by.
+                Err(problem) if self.has_started(&game) => return Err(problem),
                 Err(problem) => {
                     self.change_seat_line(&line, |line| line.problem = Some(problem));
                 }

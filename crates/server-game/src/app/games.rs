@@ -393,29 +393,43 @@ pub(crate) async fn create_game(
         move_time_limit_seconds,
     );
 
-    // Saved at version 1 with `Created` as the first row of its log, and held
-    // from that moment: a rename sent while the emails below go out reaches it.
-    // Were the view or an email to fail from here, the game stays held, as it
-    // stays stored: a stored game is never without a handle.
+    // Saved with `Created` as the first row of its log, and held from that
+    // moment: a rename sent while the emails below go out reaches it. Were the
+    // view or an email to fail from here, the game stays held, as it stays
+    // stored. The work is a task of its own, because a request is dropped where
+    // its caller goes away (a page reloaded), and one dropped just after the
+    // save would leave a stored game that is not held, whose bots do not play.
     let game_id = game.id.clone();
     let seats = game.seats().to_vec();
-    let handle = game_service::create(&state, game, &creator_player_id, request.start).await?;
+    let creating = {
+        let (state, creator_player_id) = (state.clone(), creator_player_id.clone());
+        async move {
+            let handle =
+                game_service::create(&state, game, &creator_player_id, request.start).await?;
 
-    // Every invited seat's invitation goes out with the game (71-04, *Adding
-    // an invited seat sends its invitation*): a row under the ID the seat was
-    // added with, and an email where there is somebody to tell. The game is
-    // saved, so a failure to send is logged and the game is still answered.
-    for seat in seats.iter().filter(|seat| seat.is_pending()) {
-        send_invitation_of_saved_seat(&state, &game_id, seat, &creator_player_id).await;
-    }
+            // Every invited seat's invitation goes out with the game (71-04,
+            // *Adding an invited seat sends its invitation*): a row under the ID
+            // the seat was added with, and an email where there is somebody to
+            // tell. The game is saved, so a failure to send is logged and the
+            // game is still answered.
+            for seat in seats.iter().filter(|seat| seat.is_pending()) {
+                send_invitation_of_saved_seat(&state, &game_id, seat, &creator_player_id).await;
+            }
 
-    tracing::info!(
-        game_id = %game_id,
-        creator_player_id = %creator_player_id,
-        seats = seats.len(),
-        move_time_limit_seconds,
-        "game created"
-    );
+            tracing::info!(
+                game_id = %game_id,
+                creator_player_id = %creator_player_id,
+                seats = seats.len(),
+                move_time_limit_seconds,
+                "game created"
+            );
+            Ok::<_, SubmitError>(handle)
+        }
+    };
+    let handle = tokio::spawn(creating).await.map_err(|error| {
+        tracing::error!(%error, "creating a game panicked");
+        ApiProblem::internal()
+    })??;
 
     // The game as it stands now, which is the saved game or a later version of
     // it if a change (a rename) came in meanwhile. Like every reader it is read
