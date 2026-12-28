@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { register, uniqueName } from './helpers';
+import { logIn, register, uniqueName } from './helpers';
 
 /// The add-seat form on a game that exists but has not started: a real
 /// `<form>`, so a seat is added by submitting it. dioxus 0.7 suppresses a
@@ -24,7 +24,8 @@ test('the add-seat form adds a seat without reloading the page', async ({ browse
 
   const guestName = uniqueName('seatgst');
   await register(guest, guestName);
-  await register(host, uniqueName('seathost'));
+  const hostName = uniqueName('seathost');
+  await register(host, hostName);
 
   // A waiting game with one seat: the host, who has none, has invited the guest,
   // who has not accepted.
@@ -58,6 +59,14 @@ test('the add-seat form adds a seat without reloading the page', async ({ browse
     () => (window as unknown as { __sameDocument?: boolean }).__sameDocument === true,
   );
   expect(sameDocument, 'adding a seat must not reload the page').toBe(true);
+
+  // GAME-3: the game is saved, though its only invitation is unanswered.
+  const again = await hostContext.newPage();
+  await host.close();
+  await again.goto('/');
+  await logIn(again, hostName);
+  await expect(again.locator('.game-row')).toHaveCount(1);
+  await expect(again.locator('.game-row')).toContainText(guestName);
 
   await hostContext.close();
   await guestContext.close();

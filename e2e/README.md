@@ -20,11 +20,11 @@ What each file holds:
 | [`tests/ui-state.spec.ts`](tests/ui-state.spec.ts) | the panes follow the selected game, including after **Remove** and **Log out** |
 | [`tests/live.spec.ts`](tests/live.spec.ts) | an accepted invitation is pushed to the inviter |
 | [`tests/add-seat.spec.ts`](tests/add-seat.spec.ts) | the add-seat form on a waiting game adds a seat without reloading the page |
-| [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
+| [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build or with a version under test, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
 | [`tests/bundle.spec.ts`](tests/bundle.spec.ts) | an idle tab notices a new bundle after a deploy |
 | [`tests/stub.ts`](tests/stub.ts) | what a test says to the stub server, and helpers that read the board ([*The stub server*](#the-stub-server)) |
 | [`tests/stub-play.spec.ts`](tests/stub-play.spec.ts) | the board, the rack and playback when states arrive late, together, twice or not at all; what the page says and keeps when the server refuses, is away or is busy; and a change of account |
-| [`tests/stub-seats.spec.ts`](tests/stub-seats.spec.ts) | seats, invitation links, open seats, chat after the end, the brand mark and a deleted game |
+| [`tests/stub-seats.spec.ts`](tests/stub-seats.spec.ts) | setting up a new game, seats, invitation links, open seats, chat after the end, the brand mark and a deleted game |
 | [`tests/naming.spec.ts`](tests/naming.spec.ts) | the account-name format, with no browser or server |
 
 ## Running
@@ -64,6 +64,7 @@ says when an image has one):
 
 | case | runs on | skips on |
 | --- | --- | --- |
+| the top bar with a version under test | both | neither |
 | the dev top bar | the local web client (`dx serve`), which has none | a stamped image |
 | the release top bar, and the three becoming-visible cases | a stamped image | the local web client |
 
@@ -141,13 +142,13 @@ To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
 2. Put the game as it stands. Putting it again with the move added to `moves`
    and a higher `version` is a move arriving.
 3. Sign in one of its players.
-4. Before each message the page is to send, say how it is answered. Only `on` is
-   always needed; without `then` or `refuse` the message is accepted and the game
-   stays as it is:
+4. Before each message the page is to send, say how it is answered. For a message
+   to a game, only `on` is needed; without `then` or `refuse` the message is
+   accepted and the game stays as it is:
 
    | Field | Holds |
    | --- | --- |
-   | `on` | the message's `kind`; `create` for a new game; or `accept` or `decline` for the answer to a link |
+   | `on` | the message's `kind`; `create` for a new game, which always needs `then` or `refuse`; or `accept` or `decline` for the answer to a link |
    | `then` | the game as the message leaves it, which everybody watching is sent |
    | `unlist` | `true` to take the game off the games list, as `hide` does |
    | `refuse` | in place of `then`, an error's `status`, `reason` and `detail` |

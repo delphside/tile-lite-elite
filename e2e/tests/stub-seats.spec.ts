@@ -964,6 +964,16 @@ const playing = (game: Game): Game => ({
   seats: game.seats.map((seat) => ({ ...seat, state: 'playing', rack: 'DOG' })),
 });
 
+/// Closes the page, opens it again and signs in, as Alice does who comes back
+/// later.
+async function comeBack(page: Page, stub: Stub) {
+  const again = await page.context().newPage();
+  await page.close();
+  await stub.signIn(again, 'alice');
+  await expect(button(again, 'Refresh')).toBeEnabled();
+  return again;
+}
+
 /// Asks for a seat for somebody on the panel's line.
 async function invite(page: Page, kind: 'named' | 'email' | 'open', who?: string) {
   await line(page).locator('select').selectOption(kind);
@@ -1230,6 +1240,13 @@ test('a new game nobody is invited to is dropped', async ({ page, stub }) => {
   await page.locator('.game-row', { hasText: 'Bob' }).click();
   await expect(page.locator('.game-row-active')).toContainText('Bob');
   await expect(panel(page)).toHaveCount(0);
+
+  await button(page, 'Play Greedy Bot').click();
+  await expect(roster(page)).toHaveCount(2);
+  const again = await comeBack(page, stub);
+  await expect(again.locator('.game-row')).toHaveCount(2);
+  await expect(panel(again)).toHaveCount(0);
+  expect(await stub.said()).toEqual(['create']);
 });
 
 test('a first invitation is sent once, and answered late opens over nothing', async ({
@@ -1316,8 +1333,7 @@ test('a game whose only invited player declines stays', async ({ page, stub }) =
   await expect(roster(page).nth(2)).toContainText('Invited');
   expect(await stub.said()).toEqual(['create', 'seat_added']);
 
-  await page.reload();
-  await expect(page.locator('.game-row')).toHaveCount(1);
+  await expect((await comeBack(page, stub)).locator('.game-row')).toHaveCount(1);
 });
 
 test("the creator's own name is their own seat", async ({ page, stub }) => {
