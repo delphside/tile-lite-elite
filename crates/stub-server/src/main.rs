@@ -55,8 +55,8 @@ const DICTIONARY: &str = "AT CAT CATS COAT DO DOG DOGS GO GOAT OAT OATS SO TO TO
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Answer {
-    /// The message's `kind`, or `accept` or `decline` for an invitation's
-    /// link.
+    /// The message's `kind`, `create` for a new game, or `accept` or `decline`
+    /// for an invitation's link.
     on: String,
     /// Keep the caller waiting until the test releases this kind.
     #[serde(default)]
@@ -266,6 +266,7 @@ async fn health() -> Json<api::HealthDto> {
         api_version: api::API_VERSION,
         app_version: "stub".to_string(),
         schema_version: None,
+        test_version: None,
     })
 }
 
@@ -525,6 +526,22 @@ async fn message(
     let said = json!({ "player": caller.player, "game": game, "message": message });
     match answer(&stub, &caller, &kind, &game, said).await {
         Ok(game) => Json(AcceptedDto { game, reason: None }).into_response(),
+        Err(refusal) => *refusal,
+    }
+}
+
+async fn create(
+    Shared(stub): Shared<Stub>,
+    headers: HeaderMap,
+    Json(request): Json<api::CreateGameRequest>,
+) -> Response {
+    let Some(caller) = caller(&headers) else {
+        return sign_in();
+    };
+    let said = json!({ "player": caller.player, "create": request });
+    // It has no state of its own to fall back on, so its script gives one.
+    match answer(&stub, &caller, "create", "", said).await {
+        Ok(game) => Json(game).into_response(),
         Err(refusal) => *refusal,
     }
 }
@@ -919,7 +936,7 @@ fn router(stub: Stub) -> Router {
         .route("/auth/register", post(register))
         .route("/auth/logout", post(|| async { StatusCode::NO_CONTENT }))
         .route("/dictionaries/{name}", get(dictionary))
-        .route("/games", get(games))
+        .route("/games", get(games).post(create))
         .route("/games/{id}", get(game))
         .route("/games/{id}/messages", post(message))
         .route("/games/{id}/events", get(events))

@@ -26,6 +26,13 @@ const SPENT_SEAT_NAME: &str = "Closed seat";
 /// *Display names*).
 const BOT_SUFFIX: &str = " (bot)";
 
+/// What a bot's account is called without the ending that says it is one, or
+/// `None` for a person's. In any case, as the server finds an account by name.
+pub(crate) fn bot_name(name: &str) -> Option<&str> {
+    let (bot, suffix) = name.split_at_checked(name.len().checked_sub(BOT_SUFFIX.len())?)?;
+    suffix.eq_ignore_ascii_case(BOT_SUFFIX).then_some(bot)
+}
+
 /// Where a seat has got to, as the roster shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
@@ -34,8 +41,11 @@ pub enum Standing {
     Invited(Option<PlayerId>),
     /// Anybody may take it.
     Open,
-    /// Declined or withdrawn: nobody will hold it.
-    Spent,
+    /// The player asked said no.
+    Declined,
+    /// Taken back by the creator or given up by its player. The server does not
+    /// say which.
+    Withdrawn,
     Claimed,
     Playing,
     /// Its player has left the game.
@@ -63,7 +73,7 @@ impl SeatRow {
     /// The name without the mark a bot's account carries, for where the seat
     /// is shown as a bot some other way.
     pub fn unmarked_name(&self) -> &str {
-        self.name.strip_suffix(BOT_SUFFIX).unwrap_or(&self.name)
+        bot_name(&self.name).unwrap_or(&self.name)
     }
 
     /// Whether this player holds it: they claimed it, and it was not given up.
@@ -80,6 +90,11 @@ impl SeatRow {
     pub fn invites(&self, viewer: Option<&PlayerId>) -> bool {
         viewer.is_some()
             && matches!(&self.standing, Standing::Invited(addressee) if addressee.as_ref() == viewer)
+    }
+
+    /// Declined or withdrawn: nobody will hold it.
+    pub fn is_spent(&self) -> bool {
+        matches!(self.standing, Standing::Declined | Standing::Withdrawn)
     }
 
     pub fn is_held(&self) -> bool {
@@ -113,7 +128,7 @@ fn row(
         .unwrap_or_else(|| {
             match standing {
                 Standing::Invited(_) => EMAIL_SEAT_NAME,
-                Standing::Spent => SPENT_SEAT_NAME,
+                Standing::Declined | Standing::Withdrawn => SPENT_SEAT_NAME,
                 _ => OPEN_SEAT_NAME,
             }
             .to_string()
@@ -122,7 +137,7 @@ fn row(
     SeatRow {
         id,
         number,
-        is_bot: name.ends_with(BOT_SUFFIX),
+        is_bot: bot_name(&name).is_some(),
         name,
         rating: matches!(
             standing,
@@ -163,8 +178,8 @@ fn seat_of(seat: &SeatView, people: &People) -> SeatRow {
         }
         SeatState::Invited(Invitation::Open) => (Standing::Open, None),
         SeatState::Claimed => (Standing::Claimed, None),
-        SeatState::Declined { address } => (Standing::Spent, address.clone()),
-        SeatState::Withdrawn => (Standing::Spent, None),
+        SeatState::Declined { address } => (Standing::Declined, address.clone()),
+        SeatState::Withdrawn => (Standing::Withdrawn, None),
         SeatState::Playing { .. } => (Standing::Playing, None),
         SeatState::Departed { .. } => (Standing::Departed, None),
     };
@@ -206,8 +221,8 @@ fn seat_of_dto(seat: &SeatDto, people: &People) -> SeatRow {
             InvitationDto::Open => (Standing::Open, None),
         },
         SeatStateDto::Claimed => (Standing::Claimed, None),
-        SeatStateDto::Declined { address } => (Standing::Spent, address.clone()),
-        SeatStateDto::Withdrawn => (Standing::Spent, None),
+        SeatStateDto::Declined { address } => (Standing::Declined, address.clone()),
+        SeatStateDto::Withdrawn => (Standing::Withdrawn, None),
         SeatStateDto::Playing => (Standing::Playing, None),
         SeatStateDto::Departed { .. } => (Standing::Departed, None),
     };
@@ -257,7 +272,7 @@ pub fn short_names(seats: &[SeatRow]) -> Vec<String> {
 /// accepted (GAME-3). A spent seat is dropped by the start, so it holds nothing
 /// back and counts for nothing.
 pub fn start_waits_for(seats: &[SeatRow]) -> Option<String> {
-    let staying = seats.iter().filter(|seat| seat.standing != Standing::Spent);
+    let staying = seats.iter().filter(|seat| !seat.is_spent());
     if staying.clone().any(|seat| !seat.is_held()) {
         Some("Waiting for every seat to be filled".to_string())
     } else if staying.count() < MINIMUM_SEATS {
@@ -531,8 +546,8 @@ mod tests {
             ]
         );
         assert_eq!(rows[5].standing, Standing::Open);
-        assert_eq!(rows[6].standing, Standing::Spent);
-        assert_eq!(rows[7].standing, Standing::Spent);
+        assert_eq!(rows[6].standing, Standing::Declined);
+        assert_eq!(rows[7].standing, Standing::Withdrawn);
         assert_eq!(rows[1].unmarked_name(), "greedy-v1");
     }
 

@@ -157,7 +157,7 @@ export async function startTwoPlayerGame(browser: Browser) {
   const suggestion = host.locator('.name-autocomplete-item', { hasText: guestName });
   await expect(suggestion).toBeVisible();
   await suggestion.click();
-  await host.getByRole('button', { name: 'Invite', exact: true }).click();
+  await host.getByRole('button', { name: '+ Add seat' }).click();
 
   // Each step waits on the *other* player's list catching up, which happens on
   // a ten-second poll. A plain click hopes the poll lands inside its own

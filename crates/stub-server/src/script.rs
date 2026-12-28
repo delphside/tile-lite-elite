@@ -35,6 +35,10 @@ fn one() -> i64 {
     1
 }
 
+fn three_days() -> u64 {
+    3 * 86_400
+}
+
 fn bag() -> u16 {
     50
 }
@@ -67,6 +71,8 @@ pub struct Game {
     pub final_bonus: Option<(u8, i32)>,
     #[serde(default = "bag")]
     pub bag: u16,
+    #[serde(default = "three_days")]
+    pub move_time_limit_seconds: u64,
     pub seats: Vec<Seat>,
     #[serde(default)]
     pub moves: Vec<Move>,
@@ -213,7 +219,7 @@ impl Game {
                 .final_bonus
                 .map(|(seat, points)| FinalBonus { seat, points }),
             bag_count: self.bag,
-            move_time_limit_seconds: 3 * 86_400,
+            move_time_limit_seconds: self.move_time_limit_seconds,
             turn_started_at: now(),
             seats,
             board,

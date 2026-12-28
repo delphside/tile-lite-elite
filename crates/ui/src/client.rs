@@ -18,14 +18,15 @@ use api::game::{
 use dioxus::core::{ScopeId, Task, spawn_forever};
 use dioxus::prelude::*;
 use game_wire::{
-    GameId, GameLink, GameMessage, GameUpdate, GameView, PlayerId, SeatId, game_from_dto,
+    GameId, GameLink, GameMessage, GameStatus, GameUpdate, GameView, NewSeat, PlayerId, SeatId,
+    game_from_dto,
 };
 use rules_shared::{Alphabet, BoardState, Rack, TieredDictionary, VariantRules};
 
 use crate::app::{Failure, get, mark_offline, post, post_for_text, sleep_ms};
-use crate::components::games_panel::CustomGameSubmission;
 use crate::compose::{RackTile, in_order, move_in_order, rack_tiles, shuffle};
 use crate::link::{StreamEnd, WebLink, refusal_sentence, unreadable};
+use crate::new_game::{AddLine, AddedSeat, NewGame, Stage, local_seat};
 use crate::seats::{GameList, hide_messages, is_member};
 use crate::state::{
     Composition, CompositionKey, Drawn, MOVE_HOLD_MS, Playback, Screen, SeatChoice, current_view,
@@ -52,6 +53,11 @@ pub struct Client {
     pub games: Signal<GameList>,
     /// The game the player has open.
     selected: Signal<Option<GameId>>,
+    /// The game being set up in the panel, until it starts or another is
+    /// opened.
+    new_game: Signal<Option<NewGame>>,
+    /// That panel's line for adding a seat.
+    pub new_game_line: Signal<AddLine>,
     /// The last state the server sent of the selected game. Written by
     /// `on_server_state` alone.
     cache: Signal<Option<GameView>>,
@@ -92,6 +98,8 @@ pub fn use_client(server_url: impl FnOnce() -> String) -> Client {
         session: use_held(|| None),
         games: use_held(GameList::default),
         selected: use_held(|| None),
+        new_game: use_held(|| None),
+        new_game_line: use_held(AddLine::default),
         cache: use_held(|| None),
         compositions: use_held(HashMap::new),
         playback: use_held(|| None),
@@ -133,6 +141,27 @@ impl Client {
 
     pub fn selected(&self) -> Option<GameId> {
         self.selected.read().clone()
+    }
+
+    /// The game being set up in the panel at the top of the list, if one is:
+    /// one that exists is there for as long as it is open and has not started.
+    pub fn new_game(&self) -> Option<NewGame> {
+        let new_game = self.new_game.read().clone()?;
+        let is_set_up_here = match &new_game.stage {
+            Stage::Local | Stage::Sending => true,
+            Stage::Created(game) => self
+                .view()
+                .is_some_and(|view| view.game_id == *game && view.status == GameStatus::Waiting),
+        };
+        is_set_up_here.then_some(new_game)
+    }
+
+    fn display_name_now(&self) -> String {
+        self.session
+            .peek()
+            .as_ref()
+            .map(|session| session.display_name.clone())
+            .unwrap_or_default()
     }
 
     /// The open game, once its state is here.
@@ -272,7 +301,7 @@ impl Client {
     /// Closes a game the player can no longer watch, and says why.
     fn leave(mut self, game: &GameId, why: &str) {
         if self.selected.peek().as_ref() == Some(game) {
-            self.selected.set(None);
+            self.turn_to(None);
             self.error_message.set(Some(why.to_string()));
         }
         spawn_forever(async move {
@@ -327,14 +356,28 @@ impl Client {
             .map(|session| session.session_token.clone())
     }
 
+    /// Changes which game is open. That puts away the new game's panel, unless
+    /// what is opened is the game set up there.
+    fn turn_to(mut self, game: Option<GameId>) {
+        let stays = match (self.new_game.peek().as_ref(), &game) {
+            (Some(new_game), Some(game)) => new_game.stage == Stage::Created(game.clone()),
+            (Some(new_game), None) => !matches!(new_game.stage, Stage::Created(_)),
+            (None, _) => true,
+        };
+        if !stays {
+            self.new_game.set(None);
+        }
+        if *self.selected.peek() != game {
+            // A game just opened is drawn whole.
+            self.playback.set(None);
+            self.selected.set(game);
+        }
+    }
+
     /// Opens a game: its last known state at once if that is held, and its
     /// current one when it comes.
     pub fn select(mut self, game: GameId) {
-        if self.selected.peek().as_ref() != Some(&game) {
-            // A game just opened is drawn whole.
-            self.playback.set(None);
-            self.selected.set(Some(game.clone()));
-        }
+        self.turn_to(Some(game.clone()));
         self.run(async move {
             self.info_message.set(None);
             self.load_game(&game).await
@@ -343,15 +386,12 @@ impl Client {
 
     /// Opens a game whose state has just come in an answer.
     fn open(mut self, view: GameView) {
-        if self.selected.peek().as_ref() != Some(&view.game_id) {
-            self.playback.set(None);
-            self.selected.set(Some(view.game_id.clone()));
-        }
+        self.turn_to(Some(view.game_id.clone()));
         self.info_message.set(None);
         self.on_server_state(view);
     }
 
-    async fn load_game(mut self, game: &GameId) -> Result<(), String> {
+    async fn load_game(self, game: &GameId) -> Result<(), String> {
         let token = self.token();
         let answer: Result<GameStateDto, Failure> =
             get(&self.url(&format!("/games/{}", game.0)), token.as_deref()).await;
@@ -366,7 +406,7 @@ impl Client {
                 // Only an answer that the game is not theirs to see closes it.
                 // One the server could not give now may come next time.
                 if matches!(failure, Failure::NotTheirs { .. }) {
-                    self.selected.set(None);
+                    self.turn_to(None);
                 }
                 Err(failure.sentence())
             }
@@ -412,7 +452,8 @@ impl Client {
     }
 
     /// Reads everything on the screen again: at the start, after signing in
-    /// and after a reconnect. With no game open, opens the latest.
+    /// and after a reconnect. With no game open, opens the latest, unless one is
+    /// being set up, which opening another would lose.
     pub async fn load(mut self) -> Result<(), String> {
         if self.token().is_none() {
             self.info_message
@@ -428,10 +469,13 @@ impl Client {
                 self.info_message.set(None);
                 self.load_game(&game).await.and(listed)
             }
+            (None, Some(_)) if self.new_game.peek().is_some() => {
+                self.info_message.set(None);
+                listed
+            }
             (None, Some(game)) => {
                 self.info_message.set(None);
-                self.playback.set(None);
-                self.selected.set(Some(game.clone()));
+                self.turn_to(Some(game.clone()));
                 self.load_game(&game).await.and(listed)
             }
             (None, None) => {
@@ -464,6 +508,8 @@ impl Client {
         self.session.set(None);
         self.games.set(GameList::default());
         self.selected.set(None);
+        self.new_game.set(None);
+        self.new_game_line.set(AddLine::default());
         self.cache.set(None);
         self.compositions.set(HashMap::new());
         self.playback.set(None);
@@ -472,32 +518,139 @@ impl Client {
         self.chat_drafts.set(HashMap::new());
         self.drag.set(None);
     }
+}
 
-    pub fn create_game(self, submission: CustomGameSubmission) {
+// ----- a new game -------------------------------------------------------------
+
+impl Client {
+    /// Opens the panel on a new game, which only the page knows of yet.
+    pub fn set_up(mut self, game: NewGame, adding: AddedSeat) {
+        self.new_game_line.set(AddLine::of(adding));
+        self.new_game.set(Some(game));
+    }
+
+    /// Changes the new game while it is only in the page: once its creation has
+    /// been asked for, what was asked for stands.
+    pub fn change_new_game(mut self, change: impl FnOnce(&mut NewGame)) {
+        let is_local = self
+            .new_game
+            .peek()
+            .as_ref()
+            .is_some_and(|game| game.stage == Stage::Local);
+        if is_local {
+            self.new_game.with_mut(|game| game.as_mut().map(change));
+        }
+    }
+
+    /// Drops a new game nobody has been told of.
+    pub fn cancel_new_game(mut self) {
+        if self.is_at(&Stage::Local) {
+            self.new_game.set(None);
+        }
+    }
+
+    fn is_at(&self, stage: &Stage) -> bool {
+        self.new_game
+            .peek()
+            .as_ref()
+            .is_some_and(|game| game.stage == *stage)
+    }
+
+    /// Whether the new game exists, and so is the open one. While its creation
+    /// is awaited the open game is another, which nothing done in the panel is
+    /// meant for.
+    fn has_new_game(&self) -> bool {
+        self.new_game
+            .peek()
+            .as_ref()
+            .is_some_and(|game| matches!(game.stage, Stage::Created(_)))
+    }
+
+    /// Adds a seat to the new game. One that needs nobody's answer waits in the
+    /// page; the first that invites somebody creates the game.
+    pub fn add_to_new_game(mut self, seat: NewSeat) {
+        if self.has_new_game() {
+            return self.add_seat(self.new_game_line, seat);
+        }
+        if !self.is_at(&Stage::Local) {
+            return;
+        }
+        match local_seat(&seat, &self.display_name_now()) {
+            Some(local) => {
+                let typed = self.new_game_line.peek().typed.clone();
+                self.new_game_line.with_mut(|line| line.added(&typed));
+                self.change_new_game(|game| game.add(local));
+            }
+            None => self.create_game(Some(seat)),
+        }
+    }
+
+    /// Does to the new game's seats what a message would do to a game's own,
+    /// which it is sent once there is one.
+    pub fn change_seats(self, message: GameMessage) {
+        if self.has_new_game() {
+            return self.send(message);
+        }
+        self.change_new_game(|game| match message {
+            GameMessage::SeatsSwapped { a, b } => game.swap(a, b),
+            GameMessage::SeatWithdrawn { seat } => game.remove(seat),
+            _ => {}
+        });
+    }
+
+    /// Starts the new game, creating it first where nobody was invited.
+    pub fn start_new_game(self) {
+        if self.has_new_game() {
+            self.send(GameMessage::Start);
+        } else if self.is_at(&Stage::Local) {
+            self.create_game(None);
+        }
+    }
+
+    /// Creates the new game, with the first person invited to it, or, with
+    /// nobody to wait for, starts it as well. Asked once: where the answer is
+    /// lost the game may exist, so asking again is the player's to choose.
+    ///
+    /// The player may open another game before the answer comes. What was asked
+    /// for is still done, and shows in the list alone.
+    fn create_game(mut self, invited: Option<NewSeat>) {
+        let Some(request) = self
+            .new_game
+            .peek()
+            .as_ref()
+            .and_then(|game| game.request(&self.display_name_now(), invited.as_ref()))
+        else {
+            return;
+        };
+        let typed = self.new_game_line.peek().typed.clone();
+        self.new_game_line.with_mut(|line| line.problem = None);
+        self.set_stage(Stage::Sending);
         self.run(async move {
-            let request = api::CreateGameRequest {
-                seats: submission.seats,
-                seed: None,
-                variant: submission.variant,
-                language: None,
-                board_layout: None,
-                move_time_limit_seconds: submission.move_time_limit_seconds,
+            let answer = post_for_text(&self.url("/games"), self.token().as_deref(), &request)
+                .await
+                // An answer that cannot be read is as good as lost.
+                .map(|text| {
+                    let created: Option<GameStateDto> = serde_json::from_str(&text).ok();
+                    created.and_then(|dto| game_from_dto(&dto).ok())
+                });
+            let is_here = self.is_at(&Stage::Sending);
+            let view = match answer {
+                Ok(Some(view)) => view,
+                Ok(None) => return self.not_created(&Failure::Unreachable, &invited).await,
+                Err(failure) => return self.not_created(&failure, &invited).await,
             };
-            let created: GameStateDto =
-                post(&self.url("/games"), self.token().as_deref(), &request)
-                    .await
-                    .map_err(|failure| failure.sentence())?;
-            let view = game_from_dto(&created).map_err(|error| unreadable(&error).sentence())?;
-            // Only now that the server has taken it: a refusal leaves the form
-            // up with the values that caused it.
-            let mut draft_open = submission.draft_open;
-            draft_open.set(false);
             let game = view.game_id.clone();
-            // Open before the start, so that the bots' moves are seen as they
-            // are made, and listed, since the open game shows in its own row.
-            self.open(view);
+            if is_here {
+                self.set_stage(Stage::Created(game.clone()));
+                self.new_game_line.with_mut(|line| line.added(&typed));
+                // Open before the start, so that the bots' moves are seen as
+                // they are made.
+                self.open(view);
+            }
+            // Listed before the start too, since a started game shows in its
+            // own row.
             self.relist().await;
-            if submission.start_immediately {
+            if invited.is_none() {
                 let started = match self.submit(&game, GameMessage::Start).await {
                     Err(_) if self.has_left(&game) => return Ok(()),
                     answer => answer?,
@@ -507,6 +660,49 @@ impl Client {
             }
             Ok(())
         });
+    }
+
+    fn set_stage(mut self, stage: Stage) {
+        self.new_game.with_mut(|game| {
+            if let Some(game) = game {
+                game.stage = stage;
+            }
+        });
+    }
+
+    /// Leaves the panel as it was, saying why beside the line. Unless the game
+    /// was refused it may exist, so the list is read again: here, or once the
+    /// server can be reached.
+    async fn not_created(
+        mut self,
+        failure: &Failure,
+        invited: &Option<NewSeat>,
+    ) -> Result<(), String> {
+        if self.is_at(&Stage::Sending) {
+            self.set_stage(Stage::Local);
+            let problem = match failure {
+                Failure::Unreachable => {
+                    let done = match invited {
+                        Some(_) => "The invitation may have been sent",
+                        None => "The game may have been created",
+                    };
+                    format!(
+                        "The server's answer was lost. {done}: look for the game in your list \
+                         before you try again."
+                    )
+                }
+                Failure::Busy { retry_after: None } => {
+                    format!("{} Try again.", failure.sentence())
+                }
+                failure => failure.sentence(),
+            };
+            self.new_game_line
+                .with_mut(|line| line.problem = Some(problem));
+        }
+        if !matches!(failure, Failure::Refused { .. } | Failure::NotTheirs { .. }) {
+            self.relist().await;
+        }
+        Ok(())
     }
 }
 
@@ -548,6 +744,28 @@ impl Client {
         });
     }
 
+    /// Adds a seat to the open game from the line it was asked for on, which
+    /// keeps what was typed until the seat is there, and says why if it is not.
+    pub fn add_seat(self, mut line: Signal<AddLine>, seat: NewSeat) {
+        let Some(game) = self.selected.peek().clone() else {
+            return;
+        };
+        let typed = line.peek().typed.clone();
+        line.with_mut(|line| line.problem = None);
+        self.run(async move {
+            match self.submit(&game, GameMessage::SeatAdded { seat }).await {
+                Ok(view) => {
+                    line.with_mut(|line| line.added(&typed));
+                    self.answered(view);
+                    self.relist().await;
+                }
+                Err(_) if self.has_left(&game) => {}
+                Err(problem) => line.with_mut(|line| line.problem = Some(problem)),
+            }
+            Ok(())
+        });
+    }
+
     /// Shows the game as an accepted message left it, or closes it where the
     /// message took the player out of it. The server closes the game's socket
     /// then too, maybe before this answer comes, and that is no error.
@@ -560,7 +778,7 @@ impl Client {
             .as_ref()
             .is_none_or(|open| *open == view.game_id)
         {
-            self.selected.set(None);
+            self.turn_to(None);
             self.error_message.set(None);
         }
     }
@@ -670,14 +888,14 @@ impl Client {
 
     /// Takes a game the player is done with off their list, and closes it if it is
     /// open.
-    pub fn hide(mut self, view: GameView) {
+    pub fn hide(self, view: GameView) {
         let Some(viewer) = self.viewer() else { return };
         self.run(async move {
             for message in hide_messages(&view, &viewer) {
                 self.submit(&view.game_id, message).await?;
             }
             if self.selected.peek().as_ref() == Some(&view.game_id) {
-                self.selected.set(None);
+                self.turn_to(None);
             }
             self.relist().await;
             Ok(())

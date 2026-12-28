@@ -1,14 +1,12 @@
 use dioxus::prelude::*;
-use game_wire::{
-    GameMessage, GameStatus, GameView, MoveKind, MoveRecord, NewSeat, PlayerId, SeatId,
-};
+use game_wire::{GameId, GameMessage, GameStatus, GameView, MoveKind, MoveRecord, NewSeat, SeatId};
 
 use crate::app::IS_ONLINE;
-use crate::client::Client;
-use crate::components::games_panel::DEFAULT_ENGINE_ID;
+use crate::client::{Client, use_held};
 use crate::components::name_input::NameAutocompleteInput;
+use crate::new_game::{AddLine, AddedSeat};
 use crate::seats::{
-    GameRow, Standing, hide_messages, is_member, seats_of, short_names, start_waits_for,
+    GameRow, SeatRow, Standing, hide_messages, is_member, seats_of, short_names, start_waits_for,
 };
 use crate::state::Screen;
 use crate::time_format::format_relative_time;
@@ -22,7 +20,7 @@ pub fn OpenGame(
     game: GameRow,
     screen: Option<Screen>,
 ) -> Element {
-    let mut confirming_abort = use_signal(|| false);
+    let line = use_held(AddLine::default);
     let viewer = client.viewer();
     let is_loading = client.is_loading();
     let status = screen.as_ref().map_or(game.status, Screen::status);
@@ -50,37 +48,38 @@ pub fn OpenGame(
 
     rsx! {
         div { class: "games-panel-detail",
-            SeatTable { client, game: game.clone(), screen: screen.clone() }
+            SeatTable {
+                client,
+                game: Some(game.id.clone()),
+                status,
+                seats,
+                variant: game.variant.clone(),
+                screen: screen.clone(),
+                is_creator,
+                on_change: move |message| client.send(message),
+            }
             if let Some(creator) = creator {
                 p { class: "games-panel-hint game-creator", "Created by {creator}" }
             }
             if status == GameStatus::Waiting && is_creator {
-                AddSeat { client }
+                AddSeat {
+                    client,
+                    line,
+                    is_ready: true,
+                    on_add: move |seat| client.add_seat(line, seat),
+                }
             }
             if status == GameStatus::Waiting {
-                div { class: "game-builder-add-row",
-                    button {
-                        class: "toggle-button",
-                        disabled: is_loading || !(IS_ONLINE() && waits_for.is_none() && is_creator),
-                        onclick: move |_| client.send(GameMessage::Start),
-                        "Start"
-                    }
-                    if let Some(waits_for) = &waits_for {
-                        span { class: "games-panel-hint", "{waits_for}" }
-                    } else if !is_creator {
-                        span { class: "games-panel-hint", "Only the creator can start" }
-                    }
+                StartRow {
+                    client,
+                    waits_for: waits_for.or_else(|| {
+                        (!is_creator).then(|| "Only the creator can start".to_string())
+                    }),
+                    on_start: move |_| client.send(GameMessage::Start),
                 }
             }
             if is_creator && view.as_ref().is_some_and(|view| !view.status.is_over()) {
-                div { class: "game-builder-add-row",
-                    button {
-                        class: "toggle-button toggle-button-muted",
-                        disabled: is_loading,
-                        onclick: move |_| confirming_abort.set(true),
-                        "Abort game"
-                    }
-                }
+                AbortGame { client }
             }
             if let Some(view) = to_hide {
                 div { class: "game-builder-add-row",
@@ -92,31 +91,6 @@ pub fn OpenGame(
                     }
                 }
             }
-            if confirming_abort() {
-                div { class: "modal-backdrop",
-                    div { class: "modal-card",
-                        h2 { class: "modal-title", "Abort this game?" }
-                        p { class: "modal-copy",
-                            "This ends the game for everyone right away and can't be undone. It won't affect anyone's rating."
-                        }
-                        div { class: "modal-actions",
-                            button {
-                                class: "toggle-button toggle-button-muted",
-                                onclick: move |_| confirming_abort.set(false),
-                                "Cancel"
-                            }
-                            button {
-                                class: "toggle-button",
-                                onclick: move |_| {
-                                    confirming_abort.set(false);
-                                    client.send(GameMessage::Abort);
-                                },
-                                "Abort game"
-                            }
-                        }
-                    }
-                }
-            }
             if let Some(view) = chat {
                 Chat { client, view }
             }
@@ -124,9 +98,69 @@ pub fn OpenGame(
     }
 }
 
+/// The button that starts a game, or creates and starts it, and what the start
+/// still waits for.
+#[component]
+pub fn StartRow(client: Client, waits_for: Option<String>, on_start: EventHandler<()>) -> Element {
+    rsx! {
+        div { class: "game-builder-add-row",
+            button {
+                class: "toggle-button",
+                disabled: client.is_loading() || !IS_ONLINE() || waits_for.is_some(),
+                onclick: move |_| on_start.call(()),
+                "Start"
+            }
+            if let Some(waits_for) = &waits_for {
+                span { class: "games-panel-hint", "{waits_for}" }
+            }
+        }
+    }
+}
+
+/// Ends the open game for everybody, once its creator has said they are sure.
+#[component]
+pub fn AbortGame(client: Client) -> Element {
+    let mut confirming_abort = use_signal(|| false);
+    rsx! {
+        div { class: "game-builder-add-row",
+            button {
+                class: "toggle-button toggle-button-muted",
+                disabled: client.is_loading(),
+                onclick: move |_| confirming_abort.set(true),
+                "Abort game"
+            }
+        }
+        if confirming_abort() {
+            div { class: "modal-backdrop",
+                div { class: "modal-card",
+                    h2 { class: "modal-title", "Abort this game?" }
+                    p { class: "modal-copy",
+                        "This ends the game for everyone right away and can't be undone. It won't affect anyone's rating."
+                    }
+                    div { class: "modal-actions",
+                        button {
+                            class: "toggle-button toggle-button-muted",
+                            onclick: move |_| confirming_abort.set(false),
+                            "Cancel"
+                        }
+                        button {
+                            class: "toggle-button",
+                            onclick: move |_| {
+                                confirming_abort.set(false);
+                                client.send(GameMessage::Abort);
+                            },
+                            "Abort game"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The game's messages, and the field for another.
 #[component]
-fn Chat(client: Client, view: GameView) -> Element {
+pub fn Chat(client: Client, view: GameView) -> Element {
     let viewer = client.viewer();
     let messages = &view.messages;
     let game = view.game_id.clone();
@@ -262,27 +296,38 @@ fn standing_label(standing: &Standing) -> Option<&'static str> {
     match standing {
         Standing::Invited(_) => Some("Invited — awaiting response"),
         Standing::Open => Some("Waiting for a player"),
-        Standing::Spent => Some("Declined or withdrawn"),
-        Standing::Claimed | Standing::Playing | Standing::Departed => None,
+        Standing::Claimed => Some("Joined"),
+        Standing::Declined => Some("Declined"),
+        Standing::Withdrawn => Some("Withdrawn"),
+        Standing::Playing | Standing::Departed => None,
     }
 }
 
 /// Who is in the game, in turn order, how each is doing, and what the player
-/// may do about each seat.
+/// may do about each seat. A new game that only the page knows of has the same
+/// table, so what is done to a seat is given to `on_change` as the message a
+/// game would be sent.
 #[component]
-fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
+pub fn SeatTable(
+    client: Client,
+    /// `None` for a game that only the page knows of.
+    game: Option<GameId>,
+    status: GameStatus,
+    seats: Vec<SeatRow>,
+    variant: String,
+    screen: Option<Screen>,
+    is_creator: bool,
+    on_change: EventHandler<GameMessage>,
+) -> Element {
     let mut confirming = use_signal(|| None::<SeatAction>);
     let viewer = client.viewer();
     let is_busy = client.is_loading();
     let view = screen.as_ref().map(|screen| &screen.view);
-    let is_creator = viewer.is_some() && view.map(|view| &view.creator) == viewer.as_ref();
-    let status = screen.as_ref().map_or(game.status, Screen::status);
-    let seats = view.map_or_else(|| game.seats.clone(), seats_of);
     let names = short_names(&seats);
     let moves: &[MoveRecord] = screen
         .as_ref()
         .map_or(&[], |screen| screen.drawn.moves(&screen.view));
-    let link_words = is_english_dictionary(&game.variant);
+    let link_words = is_english_dictionary(&variant);
     let can_reorder = status == GameStatus::Waiting && is_creator && IS_ONLINE();
     let show_manage_column = matches!(status, GameStatus::Waiting | GameStatus::Active);
     let ids: Vec<SeatId> = seats.iter().map(|seat| seat.id).collect();
@@ -293,7 +338,7 @@ fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
         let is_you = seat.is_held_by(viewer.as_ref());
         // A seat that has left stays in the table, greyed out, so that it still
         // shows who was in the game. How it left is in its last-move cell.
-        let has_left = matches!(seat.standing, Standing::Departed | Standing::Spent);
+        let has_left = matches!(seat.standing, Standing::Departed | Standing::Declined | Standing::Withdrawn);
         let row_class = match (is_you, has_left) {
             (true, true) => "player-table-you player-table-exited",
             (true, false) => "player-table-you",
@@ -312,21 +357,22 @@ fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
         let below = ids.get(place + 1).copied();
         let swap = move |other: Option<SeatId>| {
             if let Some(other) = other {
-                client.send(GameMessage::SeatsSwapped { a: id, b: other });
+                on_change.call(GameMessage::SeatsSwapped { a: id, b: other });
             }
         };
         let is_waiting = status == GameStatus::Waiting;
         let is_invited = is_waiting && seat.invites(viewer.as_ref());
         // The creator adds a seat of their own rather than taking an open one.
         let is_open = is_waiting && viewer.is_some() && !is_creator && seat.standing == Standing::Open;
-        let can_remove = is_waiting && is_creator && !is_you && seat.standing != Standing::Spent;
-        let can_withdraw = is_waiting && is_you;
+        let can_remove = is_waiting && is_creator && !seat.is_spent();
+        let can_withdraw = is_waiting && is_you && !is_creator;
         let can_force_resign = view.is_some_and(|view| view.status == GameStatus::Active)
             && is_creator
             && !is_you
             && seat.standing == Standing::Playing;
-        let is_claimed = seat.is_held();
-        let (accept, decline) = (game.id.clone(), game.id.clone());
+        // A claim is given up only once somebody else may have counted on it.
+        let asks_first = seat.is_held() && game.is_some();
+        let (accept, decline) = (game.clone(), game.clone());
 
         rsx! {
             tr { key: "{id.0}", class: "{row_class}",
@@ -384,7 +430,11 @@ fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
                             button {
                                 class: "toggle-button",
                                 disabled: is_busy,
-                                onclick: move |_| client.accept(accept.clone(), id),
+                                onclick: move |_| {
+                                    if let Some(game) = accept.clone() {
+                                        client.accept(game, id);
+                                    }
+                                },
                                 "Accept"
                             }
                         }
@@ -392,7 +442,11 @@ fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
                             button {
                                 class: "toggle-button toggle-button-muted",
                                 disabled: is_busy,
-                                onclick: move |_| client.decline(decline.clone(), id),
+                                onclick: move |_| {
+                                    if let Some(game) = decline.clone() {
+                                        client.decline(game, id);
+                                    }
+                                },
                                 "Reject"
                             }
                         }
@@ -401,12 +455,16 @@ fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
                                 class: "toggle-button toggle-button-muted seat-draft-remove",
                                 disabled: is_busy,
                                 onclick: move |_| {
-                                    let action = SeatAction::Remove(id);
-                                    if is_claimed {
+                                    let action = if is_you {
+                                        SeatAction::Withdraw(id)
+                                    } else {
+                                        SeatAction::Remove(id)
+                                    };
+                                    if asks_first {
                                         confirming.set(Some(action));
                                     } else {
                                         // Nobody loses anything by it.
-                                        client.send(action.message());
+                                        on_change.call(action.message());
                                     }
                                 },
                                 "Remove"
@@ -464,7 +522,7 @@ fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
                             class: "toggle-button",
                             onclick: move |_| {
                                 confirming.set(None);
-                                client.send(action.message());
+                                on_change.call(action.message());
                             },
                             "Confirm"
                         }
@@ -475,65 +533,29 @@ fn SeatTable(client: Client, game: GameRow, screen: Option<Screen>) -> Element {
     }
 }
 
-/// The kinds of seat a creator can add to a game that has not started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddedSeat {
-    Named,
-    Open,
-    Email,
-    Bot,
-    Own,
-}
-
-impl AddedSeat {
-    const ALL: [(Self, &'static str, &'static str); 5] = [
-        (Self::Named, "named", "Invite by name"),
-        (Self::Open, "open", "Open seat (any player may claim)"),
-        (Self::Email, "email", "Invite by email"),
-        (Self::Bot, "engine", "Bot (Greedy)"),
-        (Self::Own, "own", "A seat for yourself"),
-    ];
-
-    fn value(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(kind, ..)| *kind == self)
-            .map_or("", |(_, value, _)| value)
-    }
-
-    fn of(value: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|(_, known, _)| *known == value)
-            .map(|(kind, ..)| *kind)
-    }
-
-    /// The seat to ask the server for, or `None` while a name or an address is
-    /// still wanted.
-    fn new_seat(self, typed: &str) -> Option<NewSeat> {
-        let typed = typed.trim().to_string();
-        match self {
-            Self::Named => (!typed.is_empty()).then_some(NewSeat::ByName {
-                display_name: typed,
-            }),
-            Self::Email => (!typed.is_empty()).then_some(NewSeat::ByEmail { email: typed }),
-            Self::Open => Some(NewSeat::Open),
-            Self::Own => Some(NewSeat::Own),
-            Self::Bot => Some(NewSeat::Bot {
-                player: PlayerId(DEFAULT_ENGINE_ID.to_string()),
-            }),
-        }
-    }
-}
-
 /// Adds a seat to a game that has not started. An invited seat's invitation is
 /// sent with it.
 #[component]
-fn AddSeat(client: Client) -> Element {
-    let mut kind = use_signal(|| AddedSeat::Named);
-    let mut name = use_signal(String::new);
-    let is_busy = client.is_loading();
-    let can_submit = !is_busy && kind().new_seat(&name()).is_some();
+pub fn AddSeat(
+    client: Client,
+    line: Signal<AddLine>,
+    /// Whether the rest of what a seat needs is there.
+    is_ready: bool,
+    on_add: EventHandler<NewSeat>,
+) -> Element {
+    let mut line = line;
+    let AddLine {
+        kind,
+        typed,
+        problem,
+    } = line();
+    let can_submit = is_ready && !client.is_loading() && line.read().seat().is_some();
+    let mut set_typed = move |typed: String| {
+        line.with_mut(|line| {
+            line.typed = typed;
+            line.problem = None;
+        });
+    };
     // A real `<form>` rather than per-input `onkeydown`, so Enter works from the
     // name field, the email field, and the picker — and for the reason
     // `auth_panel` documents: a browser autofill selection dispatches a
@@ -548,37 +570,40 @@ fn AddSeat(client: Client) -> Element {
             // the default only when the handler asks. See auth_panel.
             onsubmit: move |event: FormEvent| {
                 event.prevent_default();
-                if let Some(seat) = kind().new_seat(&name()).filter(|_| can_submit) {
-                    client.send(GameMessage::SeatAdded { seat });
-                    name.set(String::new());
+                let seat = line.peek().seat();
+                if let Some(seat) = seat.filter(|_| can_submit) {
+                    on_add.call(seat);
                 }
             },
             select {
-                value: kind().value(),
+                value: kind.value(),
                 onchange: move |event| {
                     if let Some(chosen) = AddedSeat::of(&event.value()) {
-                        kind.set(chosen);
+                        line.with_mut(|line| {
+                            line.kind = chosen;
+                            line.problem = None;
+                        });
                     }
                 },
                 for (_, value, label) in AddedSeat::ALL {
                     option { value, "{label}" }
                 }
             }
-            if kind() == AddedSeat::Named {
+            if kind == AddedSeat::Named {
                 NameAutocompleteInput {
-                    value: name(),
-                    on_change: move |value| name.set(value),
+                    value: typed,
+                    on_change: move |value| set_typed(value),
                     server_url: (client.server_url)(),
                     token: client.token(),
                     placeholder: "Player to invite".to_string(),
                 }
-            } else if kind() == AddedSeat::Email {
+            } else if kind == AddedSeat::Email {
                 input {
                     class: "seat-draft-name-input",
                     r#type: "email",
                     placeholder: "Email to invite",
-                    value: "{name}",
-                    oninput: move |event| name.set(event.value()),
+                    value: "{typed}",
+                    oninput: move |event| set_typed(event.value()),
                 }
             }
             button {
@@ -586,6 +611,9 @@ fn AddSeat(client: Client) -> Element {
                 disabled: !can_submit,
                 r#type: "submit",
                 "+ Add seat"
+            }
+            if let Some(problem) = problem {
+                p { class: "add-seat-problem", role: "alert", "{problem}" }
             }
         }
     }
@@ -765,43 +793,6 @@ mod tests {
         assert_eq!(last_move_cell(&moves, 2), LastMoveCell::None);
         assert_eq!(seat_total_time_us(&moves, 0), Some(8_040_000));
         assert_eq!(seat_total_time_us(&moves, 2), None);
-    }
-
-    #[test]
-    fn a_seat_is_asked_for_once_it_says_who_it_is_for() {
-        for (kind, typed, expected) in [
-            (AddedSeat::Named, "  ", None),
-            (
-                AddedSeat::Named,
-                " Bob ",
-                Some(NewSeat::ByName {
-                    display_name: "Bob".to_string(),
-                }),
-            ),
-            (AddedSeat::Email, "", None),
-            (
-                AddedSeat::Email,
-                "a@example.test",
-                Some(NewSeat::ByEmail {
-                    email: "a@example.test".to_string(),
-                }),
-            ),
-            (AddedSeat::Open, "", Some(NewSeat::Open)),
-            (AddedSeat::Own, "", Some(NewSeat::Own)),
-            (
-                AddedSeat::Bot,
-                "",
-                Some(NewSeat::Bot {
-                    player: PlayerId(DEFAULT_ENGINE_ID.to_string()),
-                }),
-            ),
-        ] {
-            assert_eq!(kind.new_seat(typed), expected, "{kind:?} {typed:?}");
-        }
-        for (kind, value, _) in AddedSeat::ALL {
-            assert_eq!(AddedSeat::of(value), Some(kind));
-            assert_eq!(kind.value(), value);
-        }
     }
 
     #[test]

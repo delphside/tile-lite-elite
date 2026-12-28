@@ -44,13 +44,15 @@ export type Game = {
   winner_seat?: number;
   final_bonus?: [number, number];
   bag?: number;
+  move_time_limit_seconds?: number;
   seats: Seat[];
   moves?: Move[];
   messages?: { player: string; body: string }[];
 };
 
 type Answer = {
-  /// The message's `kind`, or `accept` or `decline` for an invitation's link.
+  /// The message's `kind`, `create` for a new game, or `accept` or `decline`
+  /// for an invitation's link.
   on: string;
   hold?: boolean;
   refuse?: { status: number; reason: string; detail: string };
@@ -64,6 +66,7 @@ type Log = {
     game?: string;
     accept?: string;
     decline?: string;
+    create?: Record<string, unknown>;
     message?: Record<string, unknown>;
   }[];
   unexpected: string[];
@@ -110,10 +113,11 @@ export class Stub {
     return (await fetch(`${STUB_URL}/stub/${this.world}`)).json();
   }
 
-  /// Every message sent so far, as its kind, or `accept` or `decline` and the
-  /// link.
+  /// Every message sent so far, as its kind, or `create`, or `accept` or
+  /// `decline` and the link.
   async said(): Promise<string[]> {
-    return (await this.log()).messages.map(({ accept, decline, message }) => {
+    return (await this.log()).messages.map(({ accept, decline, create, message }) => {
+      if (create) return 'create';
       if (accept) return `accept ${accept}`;
       if (decline) return `decline ${decline}`;
       return String(message?.kind);

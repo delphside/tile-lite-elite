@@ -147,7 +147,7 @@ To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
 
    | Field | Holds |
    | --- | --- |
-   | `on` | the message's `kind`, or `accept` or `decline` for the answer to a link |
+   | `on` | the message's `kind`; `create` for a new game; or `accept` or `decline` for the answer to a link |
    | `then` | the game as the message leaves it, which everybody watching is sent |
    | `unlist` | `true` to take the game off the games list, as `hide` does |
    | `refuse` | in place of `then`, an error's `status`, `reason` and `detail` |
@@ -204,8 +204,8 @@ A test fails on what it did not foresee:
 
 | The failure says | Meaning |
 | --- | --- |
-| *requests the script did not foresee* | a page sent a message, or answered a link, with no answer waiting, or a signed-in page asked for something the stub has no route for. The run's output has it too, on a line containing `stub-server:` |
-| *answers scripted and never asked for* | the page did not send a message the test was ready for |
+| *requests the script did not foresee* | a page sent a message, asked for a new game or answered a link with no answer waiting, or a signed-in page asked for something the stub has no route for. The run's output has it too, on a line containing `stub-server:` |
+| *answers scripted and never asked for* | the page did not send something the test was ready for |
 
 `stub.log()` holds every message sent, whole. `--trace on` records the page for
 [the trace viewer](https://playwright.dev/docs/trace-viewer).

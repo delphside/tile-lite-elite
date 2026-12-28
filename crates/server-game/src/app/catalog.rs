@@ -6,6 +6,7 @@ pub(crate) async fn health(State(state): State<AppState>) -> Json<api::HealthDto
         api_version: api::API_VERSION,
         app_version: app_version(),
         schema_version: state.schema_version,
+        test_version: state.test_version,
     })
 }
 

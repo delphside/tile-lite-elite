@@ -1,6 +1,5 @@
 use super::*;
 use api::game::{GameRelationship, GameStateDto, GameSummaryDto, SeatDto};
-use api::settings::MINIMUM_SEATS;
 
 /// **The caller's games** (`GET /games`): the games where a seat names them
 /// and is not hidden (a seat they hold, or held at the start, until they hide
@@ -192,15 +191,13 @@ pub(crate) async fn create_game(
     // seat, so creating a game requires being signed in.
     let creator_player_id = require_session(&state, &headers, "Sign in to create a game").await?;
 
-    // Two, not one. A single-seat game is not merely pointless: the game ends
-    // as soon as one seat or fewer is still unresigned, which is true of a
-    // solo game from its first turn, so it finished after one move and
-    // declared that seat the winner. The finish rule is right — somebody left
-    // and one remains — and this is the precondition it always assumed.
-    if request.seats.len() < MINIMUM_SEATS {
+    // One is enough to create it, so that a creator with no seat of their own
+    // can invite people one at a time. The start is what needs two (GAME-3),
+    // and checks for them.
+    if request.seats.is_empty() {
         return Err(ApiProblem::new(
             Reason::TooFewSeats,
-            format!("A game needs at least {MINIMUM_SEATS} seats"),
+            "A new game needs at least one seat",
         ));
     }
 

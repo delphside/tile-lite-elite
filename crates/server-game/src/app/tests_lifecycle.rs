@@ -413,57 +413,90 @@ fn mails_to(log: &super::tests::LogCapture, address: &str) -> usize {
         .count()
 }
 
-/// Box 42, GAME-3 at creation: a create with one seat, or none, is refused and
-/// creates nothing, and with two it succeeds.
+/// U11, GAME-3 at creation and at the start: a create with no seat is refused
+/// and creates nothing; one seat of any kind is enough, and sends the invitation
+/// it asks for; and the game starts only once two seats are held, however it
+/// came to have one.
 #[tokio::test]
-async fn a_create_with_one_seat_or_none_is_refused_and_creates_nothing_and_two_succeed() {
+async fn a_create_with_no_seat_is_refused_and_one_seat_is_enough_until_the_start() {
+    let log = start_capturing_log_on_this_thread();
     let state = create_test_state(&test_database_url()).await;
     let alice = register_player(build_router(state.clone()), "Alice").await;
+    let bob = register_player(build_router(state.clone()), "Bob").await;
     let token = &alice.session_token;
 
-    for (what, seats) in [
-        ("no seat", vec![]),
-        ("one seat", vec![human("Alice", SeatClaim::Creator)]),
-        (
-            "one seat, an open one",
-            vec![human("Open seat", SeatClaim::Open)],
-        ),
-    ] {
-        refused(
-            create_request(&state, token, seats).await,
-            400,
-            Reason::TooFewSeats,
-        )
-        .await;
-        assert!(
-            games_in_the_database(&state).await.is_empty(),
-            "{what}: no game is stored"
-        );
-        assert!(state.games.read().await.is_empty(), "{what}: none is held");
-        let listed: Vec<api::game::GameSummaryDto> = read_json(
-            send_empty_auth(
-                build_router(state.clone()),
-                Method::GET,
-                "/games",
-                Some(token),
-            )
-            .await,
-        )
-        .await;
-        assert!(listed.is_empty(), "{what}: none is listed");
-    }
-
-    let two = create_request(
-        &state,
-        token,
-        vec![
-            human("Alice", SeatClaim::Creator),
-            human("Open seat", SeatClaim::Open),
-        ],
+    let refusal = refused(
+        create_request(&state, token, vec![]).await,
+        400,
+        Reason::TooFewSeats,
     )
     .await;
-    assert_eq!(two.status(), StatusCode::OK);
-    assert_eq!(games_in_the_database(&state).await.len(), 1);
+    assert_eq!(refusal.sentence(), "A new game needs at least one seat");
+    assert!(games_in_the_database(&state).await.is_empty());
+    assert!(state.games.read().await.is_empty());
+    let listed: Vec<api::game::GameSummaryDto> = read_json(
+        send_empty_auth(
+            build_router(state.clone()),
+            Method::GET,
+            "/games",
+            Some(token),
+        )
+        .await,
+    )
+    .await;
+    assert!(listed.is_empty());
+
+    let bot = || CreateSeatRequest {
+        kind: api::SeatKind::Engine,
+        display_name: "Greedy".to_string(),
+        engine_id: Some("greedy-v1".to_string()),
+        claim: None,
+    };
+    let email = SeatClaim::Email {
+        email: "carol@example.com".to_string(),
+    };
+    for (what, only, invitations) in [
+        ("the creator's own", human("Alice", SeatClaim::Creator), 0),
+        ("a bot's", bot(), 0),
+        ("by name", human("Bob", named("Bob")), 1),
+        ("by email", human("carol", email), 1),
+        ("open", human("Open seat", SeatClaim::Open), 1),
+    ] {
+        let game_id = create(&state, token, vec![only]).await;
+        let sent = persistence::get_invitations_for_game(&state.db, &game_id)
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), invitations, "{what}");
+        let start = || async { send(&state, token, &game_id, M::Start).await };
+        if invitations == 1 {
+            refused(start().await, 400, Reason::TooFewSeats).await;
+            if what == "by email" {
+                assert_eq!(mails_to(&log, "carol@example.com"), 1);
+                let seat = seat_id(&state, &game_id, 0).await;
+                let link = invitation_of(&state, &game_id, seat).await;
+                let taken = accept_link(&state, Some(&bob.session_token), &link).await;
+                assert_eq!(taken.status(), StatusCode::OK);
+            } else {
+                let seat = seat_id(&state, &game_id, 0).await;
+                let accept = M::InvitationAccepted { seat };
+                accepted(send(&state, &bob.session_token, &game_id, accept).await).await;
+            }
+        }
+        refused(start().await, 400, Reason::TooFewSeats).await;
+
+        // Up to two and back to one, which is no better than starting there.
+        let add_own = || M::SeatAdded {
+            seat: NewSeatDto::Own,
+        };
+        accepted(send(&state, token, &game_id, add_own()).await).await;
+        let seat = seat_id(&state, &game_id, 1).await;
+        let withdraw = M::SeatWithdrawn { seat };
+        accepted(send(&state, token, &game_id, withdraw).await).await;
+        refused(start().await, 400, Reason::TooFewSeats).await;
+
+        accepted(send(&state, token, &game_id, add_own()).await).await;
+        accepted(start().await).await;
+    }
 }
 
 /// Box 43, GAME-9: a create or an added seat naming an account that does not

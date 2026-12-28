@@ -26,20 +26,24 @@ test('the add-seat form adds a seat without reloading the page', async ({ browse
   await register(guest, guestName);
   await register(host, uniqueName('seathost'));
 
-  // A waiting game: the host has invited the guest, who has not accepted.
+  // A waiting game with one seat: the host, who has none, has invited the guest,
+  // who has not accepted.
   await host.getByRole('button', { name: 'Play Friend' }).click();
+  await host.locator('.game-builder').getByRole('button', { name: 'Remove' }).click();
   const field = host.locator('.name-autocomplete input').first();
   await field.click();
   await field.type(guestName, { delay: 20 });
   const suggestion = host.locator('.name-autocomplete-item', { hasText: guestName });
   await expect(suggestion).toBeVisible();
   await suggestion.click();
-  await host.getByRole('button', { name: 'Invite', exact: true }).click();
+  await host.getByRole('button', { name: '+ Add seat' }).click();
+  await expect(host.getByRole('button', { name: 'Abort game' })).toBeVisible();
 
   const form = host.locator('form.game-builder-add-row');
   await expect(form).toBeVisible();
   const seats = host.locator('.games-panel-detail .player-table tbody tr');
   const before = await seats.count();
+  expect(before).toBe(1);
 
   // Survives only if the document does: a reload clears it.
   await host.evaluate(() => {

@@ -565,14 +565,13 @@ pub fn RootApp() -> Element {
     // what GET /health reports: the two agree only when both came from one
     // build, and part when switching branches under `dx serve` rebuilds the
     // client and not the server. A dev build therefore adds the server's, from
-    // the last /health answer, so the difference can be seen.
-    let app_version = crate::app_version();
-    let api_version = api::API_VERSION.to_string();
-    let server_version = if cfg!(debug_assertions) {
-        server_version_label(SERVER_HEALTH().as_ref())
-    } else {
-        None
-    };
+    // the last /health answer, so the difference can be seen, and so does any
+    // build where the server names the version under test.
+    let version_line = version_line(
+        &crate::app_version(),
+        SERVER_HEALTH().as_ref(),
+        cfg!(debug_assertions),
+    );
 
     let stats_server_url = server_url.clone();
 
@@ -610,12 +609,7 @@ pub fn RootApp() -> Element {
                         img { class: "topbar-mark", src: BRAND_MARK, alt: "" }
                         div { class: "topbar-brand",
                             p { class: "topbar-kicker", "Tile Lite Elite" }
-                            p { class: "topbar-version",
-                                "client app {app_version} · api {api_version}"
-                                if let Some(server) = server_version {
-                                    " · {server}"
-                                }
-                            }
+                            p { class: "topbar-version", "{version_line}" }
                         }
                     }
                     if !IS_ONLINE() {
@@ -1018,8 +1012,8 @@ async fn check_api_version(server_url: &str) -> VersionCheck {
     match get_json::<api::HealthDto>(&format!("{server_url}/health")).await {
         Ok(health) => {
             let check = compare_api_version(health.api_version, api::API_VERSION);
-            // Kept, not dropped: a dev build's top bar shows what the server
-            // said about itself.
+            // Kept, not dropped: the top bar may show what the server said
+            // about itself.
             *SERVER_HEALTH.write() = Some(health);
             check
         }
@@ -1028,19 +1022,29 @@ async fn check_api_version(server_url: &str) -> VersionCheck {
 }
 
 /// The server's own answer to the latest `/health`, which `check_api_version`
-/// reads on first connect, on reconnect and when the page becomes visible. Only
-/// a dev build's top bar shows it.
+/// reads on first connect, on reconnect and when the page becomes visible.
+/// `version_line` says when the top bar shows it.
 static SERVER_HEALTH: GlobalSignal<Option<api::HealthDto>> = Signal::global(|| None);
 
-/// The top bar's server half, `server app X · api Y`, once `/health` has
-/// answered.
-fn server_version_label(health: Option<&api::HealthDto>) -> Option<String> {
-    health.map(|health| {
-        format!(
-            "server app {} · api {}",
-            health.app_version, health.api_version
-        )
-    })
+/// The top bar's line of versions: the client's own, and the server's as well
+/// on a development build or where the server names the version under test,
+/// which then comes first (71-07, *Naming the version under test*).
+fn version_line(client: &str, health: Option<&api::HealthDto>, is_development: bool) -> String {
+    let test_version = health.and_then(|health| health.test_version.clone());
+    let server = health
+        .filter(|_| is_development || test_version.is_some())
+        .map(|health| {
+            format!(
+                "server app {} · api {}",
+                health.app_version, health.api_version
+            )
+        });
+    let client = format!("client app {client} · api {}", api::API_VERSION);
+    let parts: Vec<String> = [test_version, Some(client), server]
+        .into_iter()
+        .flatten()
+        .collect();
+    parts.join(" · ")
 }
 
 /// Respond to a `VersionCheck` and report whether the client should keep
@@ -2431,9 +2435,10 @@ mod tests {
         assert!(!watches_for(Some("b2c3d4e"), Some("")));
     }
 
+    /// U14.
     #[test]
-    fn the_server_half_of_the_top_bar_names_the_servers_own_versions() {
-        let health = api::HealthDto {
+    fn the_top_line_names_the_version_under_test_and_then_both_halves() {
+        let health = |test_version: Option<&str>| api::HealthDto {
             status: "ok".to_string(),
             api_version: api::ApiVersion {
                 major: 2,
@@ -2441,12 +2446,26 @@ mod tests {
             },
             app_version: "0.11.0+abc1234".to_string(),
             schema_version: Some(1),
+            test_version: test_version.map(str::to_string),
         };
+        let client = format!("client app 1.2.3 · api {}", api::API_VERSION);
+        let server = "server app 0.11.0+abc1234 · api 2.17";
+        let line = |health: Option<&api::HealthDto>, is_development| {
+            super::version_line("1.2.3", health, is_development)
+        };
+        for is_development in [false, true] {
+            assert_eq!(
+                line(Some(&health(Some("WP B-2"))), is_development),
+                format!("WP B-2 · {client} · {server}")
+            );
+            // Before `/health` has answered.
+            assert_eq!(line(None, is_development), client);
+        }
+        assert_eq!(line(Some(&health(None)), false), client);
         assert_eq!(
-            server_version_label(Some(&health)).as_deref(),
-            Some("server app 0.11.0+abc1234 · api 2.17")
+            line(Some(&health(None)), true),
+            format!("{client} · {server}")
         );
-        assert_eq!(server_version_label(None), None);
     }
 
     #[test]

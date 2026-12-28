@@ -158,6 +158,8 @@ pub struct AppState {
     /// `persistence::applied_schema_version` for why it can't change later
     /// and what the deploy script does with it.
     pub schema_version: Option<i64>,
+    /// What `/health` calls the version under test, if it was given a name.
+    pub(crate) test_version: Option<String>,
     /// How many password hashes may run at once.
     ///
     /// Argon2 is deliberately memory-hard — `Argon2::default()` is the OWASP
@@ -200,6 +202,10 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) save_failures: Arc<std::sync::Mutex<std::collections::VecDeque<sqlx::Error>>>,
 }
+
+/// The setting that names the version under test, given on a Preview deploy's
+/// command line.
+const TEST_VERSION_SETTING: &str = "TILE_LITE_ELITE_TEST_VERSION";
 
 /// Read a concurrency limit from the environment, falling back to a default
 /// tuned for the production VM's two cores. Nonsense values fall back rather
@@ -246,14 +252,28 @@ impl From<BotListError> for StartError {
 }
 
 impl AppState {
-    /// The server, with its bots from `TILE_LITE_ELITE_BOTS`.
+    /// The server, with its bots from `TILE_LITE_ELITE_BOTS` and the name of
+    /// the version under test from `TILE_LITE_ELITE_TEST_VERSION`.
     pub async fn new(
         database_url: &str,
         public_base_url: String,
         email: crate::email::EmailConfig,
     ) -> Result<Self, StartError> {
         let bots = std::env::var(BOTS_SETTING).ok();
-        Self::new_with_bots(database_url, public_base_url, email, bots.as_deref()).await
+        let state =
+            Self::new_with_bots(database_url, public_base_url, email, bots.as_deref()).await?;
+        let test_version = std::env::var(TEST_VERSION_SETTING).ok();
+        Ok(state.with_test_version(test_version.as_deref()))
+    }
+
+    /// Names the version under test. Empty is no name, as Compose passes an
+    /// unset variable on as an empty one.
+    fn with_test_version(mut self, name: Option<&str>) -> Self {
+        self.test_version = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        self
     }
 
     /// [`AppState::new`] with the setting's value given, which a test uses
@@ -308,6 +328,7 @@ impl AppState {
             public_base_url,
             email,
             schema_version,
+            test_version: None,
             hash_limit,
             engine_limit,
             engine_turn_timeout: bots::ENGINE_TURN_TIMEOUT,

@@ -1029,42 +1029,34 @@ async fn persisted_games_reload_into_new_app_state() {
     assert_eq!(restored.seats().len(), 2);
 }
 
-/// GAME-3. A one-seat game is not a small game — it is over on its first
-/// turn, because the finish rule reads "one seat or fewer still unresigned"
-/// as somebody having left, which is true from the start when nobody else
-/// was ever there.
+/// U13: an unset variable reaches the server as an empty one, through Compose,
+/// so both are no name, and the field is then absent rather than null.
 #[tokio::test]
-async fn creating_a_game_with_one_seat_is_rejected() {
-    let database_url = test_database_url();
-    let state = create_test_state(&database_url).await;
-    let app = build_router(state);
-    let alice = register_player(app.clone(), "Alice").await;
-
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        "/games",
-        Some(&alice.session_token),
-        &CreateGameRequest {
-            seats: vec![CreateSeatRequest {
-                kind: SeatKind::Human,
-                display_name: "Alice".to_string(),
-                engine_id: None,
-                claim: Some(SeatClaim::Creator),
-            }],
-            seed: None,
-            variant: None,
-            language: None,
-            board_layout: None,
-            move_time_limit_seconds: None,
-        },
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+async fn health_names_the_version_under_test_only_where_one_was_given() {
+    let state = create_test_state(&test_database_url()).await;
+    for (given, named) in [
+        (Some("WP B-2"), Some("WP B-2")),
+        (Some("  WP B-2 "), Some("WP B-2")),
+        (None, None),
+        (Some(""), None),
+        (Some("   "), None),
+    ] {
+        let app = build_router(state.clone().with_test_version(given));
+        let health: serde_json::Value =
+            read_json(send_empty_auth(app, Method::GET, "/health", None).await).await;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(
+            health.get("test_version"),
+            named.map(serde_json::Value::from).as_ref(),
+            "{given:?}"
+        );
+    }
 }
 
-/// GAME-3, checked again where a roster can shrink. Seats may be removed
-/// after creation, so passing the check once is not enough.
+/// GAME-3, where a roster has shrunk. A one-seat game is not a small game: it
+/// is over on its first turn, because the finish rule reads "one seat or fewer
+/// still unresigned" as somebody having left, which is true from the start when
+/// nobody else was ever there.
 #[tokio::test]
 async fn starting_a_game_cut_down_to_one_seat_is_rejected() {
     let database_url = test_database_url();

@@ -34,7 +34,7 @@ test('an accepted invitation is pushed to the inviter', async ({ browser }, test
   const suggestion = host.locator('.name-autocomplete-item', { hasText: guestName });
   await expect(suggestion).toBeVisible();
   await suggestion.click();
-  await host.getByRole('button', { name: 'Invite', exact: true }).click();
+  await host.getByRole('button', { name: '+ Add seat' }).click();
 
   // Reaching the guest is a separate question; refreshing here keeps this test
   // about the reply.
@@ -49,7 +49,7 @@ test('an accepted invitation is pushed to the inviter', async ({ browser }, test
   await expect(
     host.getByRole('button', { name: 'Start', exact: true }),
     'the inviter must be pushed the acceptance, not left for the ten-second poll',
-  ).toBeVisible({ timeout: 4_000 });
+  ).toBeEnabled({ timeout: 4_000 });
 
   await hostContext.close();
   await guestContext.close();

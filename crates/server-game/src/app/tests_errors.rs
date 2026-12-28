@@ -335,10 +335,7 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
             Method::POST,
             "/games".into(),
             Some(alice),
-            Some(game_request(
-                vec![seat(SeatKind::Human, "A", Some(SeatClaim::Creator))],
-                None,
-            )),
+            Some(game_request(vec![], None)),
             Reason::TooFewSeats,
         ),
         (

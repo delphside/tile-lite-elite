@@ -65,6 +65,11 @@ services:
       TILE_LITE_ELITE_LIMIT_GLOBAL_PER_MIN: ${TILE_LITE_ELITE_LIMIT_GLOBAL_PER_MIN:-60000}
       TILE_LITE_ELITE_LIMIT_GLOBAL_BURST: ${TILE_LITE_ELITE_LIMIT_GLOBAL_BURST:-10000}
       TILE_LITE_ELITE_PUBLIC_BASE_URL: http://localhost:8081
+      # What the page's top line calls the version under test. Given on the
+      # deploy's own command line and never kept in the preview's `.env`, where
+      # it would name the next build wrongly (docs/4.4.1). Preview only: the
+      # compose file rehearsal and production use does not pass it on.
+      TILE_LITE_ELITE_TEST_VERSION: ${TILE_LITE_ELITE_TEST_VERSION:-}
       # Same fallback behavior as local dev: unset means every
       # email-triggering flow still works, it just logs the message
       # instead of sending it (crates/server-game/src/email.rs).

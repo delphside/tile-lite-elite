@@ -1239,7 +1239,7 @@ button:disabled {
 
 /* Wraps a "Named" seat's display-name input — positioned relative so the
    suggestions dropdown below can be positioned absolute against it rather
-   than the page, and sized to match the input it wraps (both draft-builder
+   than the page, and sized to match the input it wraps (both add-seat
    locations use the same flex-wrap row as every other seat-kind control,
    so this needs to participate in that layout the same way the bare
    `input` it replaced did). */
@@ -1304,6 +1304,18 @@ button:disabled {
     gap: 8px;
 }
 
+.add-seat-problem {
+    flex-basis: 100%;
+    margin: 0;
+    font-size: 0.85rem;
+    color: #8a2d1e;
+}
+
+.game-builder-terms {
+    margin: 0;
+    font-size: 0.85rem;
+}
+
 .game-builder-time-limit {
     display: flex;
     align-items: center;
@@ -1317,6 +1329,7 @@ button:disabled {
 
 .games-panel-detail {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 10px;
     padding: 14px 14px 14px 16px;
     margin: 0 0 4px 16px;
@@ -1338,21 +1351,6 @@ button:disabled {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-}
-
-/* The one cell that must not clip its own contents.
-   `.player-table td`'s `overflow: hidden` is there so a long display name
-   ends in an ellipsis rather than pushing the column wide — right for a
-   roster of names, and fatal for this cell, which holds the name-autocomplete
-   whose suggestion list is absolutely positioned and therefore *outside* the
-   cell's box. The list rendered, sized and positioned correctly, and was
-   clipped to nothing: the search ran, the matches arrived, and the user saw
-   an empty box.
-   That is why invite-by-name worked when adding a seat to an existing game —
-   a plain div row, nothing clipping — and not in the pre-creation builder,
-   which lays its seats out in a table. */
-.player-table td.seat-draft-name-cell {
-    overflow: visible;
 }
 
 .player-table th {
@@ -1381,30 +1379,21 @@ button:disabled {
     white-space: normal;
 }
 
-/* These column-position rules describe the real in-game roster table
-   (Player/Kind/Score/Last move[/Manage]) — the pre-creation draft
-   builder reuses the base `.player-table` class for its own, structurally
-   different 3-column table (Player/Kind/[Remove button]) via the extra
-   `.player-table-draft` class below, so it's deliberately excluded here:
-   applying a Score-column's width/alignment to a Remove *button*'s column
-   squeezed it down to an 11%-wide cell and clipped its own label. */
-
 /* Kind ("Human"/"Bot") and Score (up to 3 digits, bold) both need more
    room than an even split gives them — narrower than this and the base
    `.player-table td` rule's `nowrap`/`ellipsis` silently clips real
    digits/letters off the end instead of just looking a little cramped.
-   Fixed `em` widths rather than `%`, same reasoning as the draft table's
-   own columns below: this table's real container is the ~280-290px-wide
+   Fixed `em` widths rather than `%`: this table's real container is the ~280-290px-wide
    in-game roster card (measured live), not the full board-panel width —
    a `%` tuned by eye against a wider mockup silently clips "Human" to
    "H…" the moment it renders inside its actual, narrower card. */
-.player-table:not(.player-table-draft) th:nth-child(2),
-.player-table:not(.player-table-draft) td:nth-child(2) {
+.player-table th:nth-child(2),
+.player-table td:nth-child(2) {
     width: 4.2em;
 }
 
-.player-table:not(.player-table-draft) th:nth-child(3),
-.player-table:not(.player-table-draft) td:nth-child(3) {
+.player-table th:nth-child(3),
+.player-table td:nth-child(3) {
     width: 2.8em;
     text-align: right;
 }
@@ -1416,37 +1405,14 @@ button:disabled {
    Last Move at all once the optional Manage column made it 5th instead
    of 4th. Targeting the column by position keeps header and values
    aligned regardless of whether Manage is present. */
-.player-table:not(.player-table-draft) th:nth-child(4),
-.player-table:not(.player-table-draft) td:nth-child(4) {
+.player-table th:nth-child(4),
+.player-table td:nth-child(4) {
     width: 22%;
     text-align: right;
 }
 
-.player-table:not(.player-table-draft) td:nth-child(4) {
+.player-table td:nth-child(4) {
     white-space: normal;
-}
-
-/* Draft builder's own 3rd column (a Remove button, no header text) — needs
-   room for the button's real rendered width, not a fraction tuned for a
-   Score digit. Leaving it unconstrained (table-layout: fixed gives an
-   unspecified column whatever's left after the other two) is enough,
-   but overflow/white-space are relaxed too so a button never gets clipped
-   again if a future label runs longer than "Remove". */
-/* A fixed `em` width rather than a `%` — this table lives inside the
-   narrow, left-bordered `.game-builder` card, not the full panel width
-   the roster table's percentages were tuned against (measured ~266px vs
-   the roster table's ~390px), so the same 13%/20% that fit "Human" there
-   clipped it to "Hu…" here. `em` sizes off "Human"/"Bot"'s own text
-   directly, so it stays correct regardless of the surrounding card's width. */
-.player-table-draft th:nth-child(2),
-.player-table-draft td:nth-child(2) {
-    width: 5em;
-}
-
-.player-table-draft td:nth-child(3) {
-    overflow: visible;
-    white-space: normal;
-    text-align: right;
 }
 
 /* The optional 5th column (seat status + Send/Remove/Withdraw/Force-resign
@@ -1841,8 +1807,10 @@ button:disabled {
 }
 
 @media (max-width: 1080px) {
+    /* `minmax(0, …)`: with `1fr` alone the column is never narrower than its
+       widest line, so a row added to a game's panel widened the page. */
     .workspace-shell {
-        grid-template-columns: 1fr;
+        grid-template-columns: minmax(0, 1fr);
         height: auto;
     }
 
