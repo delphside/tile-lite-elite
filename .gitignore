@@ -56,9 +56,8 @@ node_modules/
 !.claude/rules
 # The session setup script is tooling by the same test, and tooling is an
 # artefact whether it runs in production or not (owner, 2026-09-03). The
-# hooks that run each turn are the programme's, in its `.claude/hooks/` (#485);
-# `settings.json` below runs them from the `programme/` submodule through the
-# wrapper, which says so, and does not fail, when it is not initialised.
+# other hooks are the programme's, in its `.claude/hooks/`; `settings.json`
+# below runs them from the `programme/` submodule through the wrapper.
 !.claude/cloud-setup.sh
 !.claude/programme-hook.sh
 # settings.json wires the hooks up, so without it they are versioned and

@@ -310,9 +310,9 @@ echo "alias sshkeys='ssh-add ~/.ssh/id_ed25519_gh ~/.ssh/oracle_tile_lite_elite 
 echo "    written to ~/.bashrc"
 
 echo "==> the programme submodule"
-# The generic documents, rules, skills and agents (#485): .claude/skills and
-# .claude/agents link into it. Pinned, so it moves when this repository takes a
-# newer commit of it, and `git pull` does not update it by itself.
+# The generic documents, rules, skills and agents: the links in .claude/ lead
+# into it. Pinned, so it moves when this repository takes a newer commit of it,
+# and `git pull` does not update it by itself.
 git submodule update --init
 echo "    programme/ at $(git -C programme rev-parse --short HEAD 2>/dev/null || echo 'unknown')"
 # The programme's *records* are a second clone, beside this one, never the
