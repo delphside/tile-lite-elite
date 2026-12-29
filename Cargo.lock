@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "admin-cli"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "api",
  "axum",
@@ -126,7 +126,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1881,7 +1881,7 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "rules-shared",
 ]
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "game-wire"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "api",
  "engine-core",
@@ -5066,7 +5066,7 @@ dependencies = [
 
 [[package]]
 name = "rules-shared"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5369,7 +5369,7 @@ dependencies = [
 
 [[package]]
 name = "server-game"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "api",
@@ -5858,7 +5858,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stub-server"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "api",
  "axum",
@@ -6069,7 +6069,7 @@ dependencies = [
 
 [[package]]
 name = "test-client"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "api",
  "axum",
@@ -6154,7 +6154,7 @@ dependencies = [
 
 [[package]]
 name = "tile-lite-elite-ui"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "api",
  "console_error_panic_hook",
@@ -7569,7 +7569,7 @@ checksum = "f17a85883d4e6d00e8a97c586de764dabcc06133f7f1d55dce5cdc070ad7fe59"
 
 [[package]]
 name = "wordlist-tools"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "rules-shared",
  "rustrict",
