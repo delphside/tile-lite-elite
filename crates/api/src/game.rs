@@ -432,9 +432,10 @@ pub struct GameSummaryDto {
     /// Set when `relationship` is `Invited`: the id of the seat the caller was
     /// invited to, which `InvitationAccepted { seat }` names.
     pub invitation_seat: Option<u32>,
-    /// When the newest chat message the caller did not send was posted. The
-    /// caller's own never counts as unread, and a client compares this with
-    /// its own watermark: the server keeps no read receipts.
+    /// When the newest chat entry the caller received was made: another
+    /// player's message, or one of the game's own to anybody but its creator,
+    /// who caused it. A client compares this with its own watermark: the server
+    /// keeps no read receipts.
     pub last_message_received_at: Option<i64>,
 }
 

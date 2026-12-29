@@ -507,7 +507,7 @@ pub fn RootApp() -> Element {
                     }
 
                     // One rule for "is anything unread", shared with the games
-                    // list: the newest message somebody else sent, later than
+                    // list: the newest entry the player received, later than
                     // the watermark. Derived here from the *live* messages
                     // rather than from the polled summary, which is up to
                     // GAME_LIST_POLL_MS stale — ten seconds is far too long for
@@ -1782,7 +1782,7 @@ fn chat_messages_are_visible() -> bool {
     true
 }
 
-/// Is a game unread: has somebody else's message arrived since the watermark?
+/// Is a game unread: has the player received an entry since the watermark?
 ///
 /// The one rule, so the rack indicator and every games-list row give the same
 /// answer for the same game. Only the *input* differs — live messages for the

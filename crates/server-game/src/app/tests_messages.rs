@@ -1044,7 +1044,7 @@ async fn an_abort_and_a_force_resignation_are_the_creators() {
     let answer = accepted(send(&state, &alice, &game_id, M::ForceResign { seat: 1 }).await).await;
     assert_eq!(answer.game.status, api::GameStatus::Finished);
 
-    // A finished game cannot be aborted, and a waiting one can.
+    // A finished game cannot be aborted, and a waiting one can be called off.
     refused(
         send(&state, &alice, &game_id, M::Abort).await,
         400,

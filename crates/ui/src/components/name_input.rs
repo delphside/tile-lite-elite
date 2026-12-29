@@ -22,7 +22,7 @@ enum NameSearch {
 /// game is created or the seat added, which is a worse time to discover a typo than while
 /// still typing.
 /// Controlled-input style (`value` + `on_change`), not a raw `Signal<String>`:
-/// the name is one field of the line that adds a seat, which a plain `Signal`
+/// the name is one field of the rows that add a seat, which a plain `Signal`
 /// can't point into.
 #[component]
 pub fn NameAutocompleteInput(

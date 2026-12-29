@@ -322,7 +322,7 @@ fn OpenSeat(client: Client, open: OpenSeatRow) -> Element {
 /// disagree with the rack indicator beside it. Both take the open game's answer
 /// from one place — see `HAS_UNREAD_CHAT`.
 ///
-/// `last_message_received_at` already excludes the viewer's own messages — the
+/// `last_message_received_at` counts only what the viewer received — the
 /// server answers that, since the games list carries no messages for a client
 /// to check for itself.
 ///

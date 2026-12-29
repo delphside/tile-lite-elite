@@ -1221,22 +1221,21 @@ impl GameSession {
         Ok(self.handle_seat_exit(seat_number, now))
     }
 
-    /// An administrator's abort (GAME-11), the creator's in all but the
-    /// record of who made it: the game is aborted, whether it is waiting or in
-    /// play, with no result and no rating change (RATE-1). A game already
-    /// over is refused, as `abort_game` refuses it, so a mistyped id cannot
-    /// turn a result into an abort.
+    /// An administrator's abort (GAME-11), of a game waiting or in play, which
+    /// stays on its creator's list. A game already over is refused, as
+    /// `abort_game` refuses it, so a mistyped id cannot turn a result into an
+    /// abort.
     fn admin_abort(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
         self.abort_game(now, "Game aborted by an administrator")
     }
 
-    /// The creator's "abort" — cancels the whole game at once, conceptually
-    /// force-resigning every seat still in play. Unlike `force_resign` (which
-    /// runs the last-seat-standing win logic via `handle_seat_exit`), an abort
-    /// has no winner and settles no ratings: it lands in its own terminal
-    /// `Aborted` state, distinct from a played-out `Finished`. Allowed from
-    /// `Waiting` (cancel before it starts) or `Active`; a game that's already
-    /// terminal is rejected so an abort can't overwrite a real result.
+    /// Ends the whole game at once, for the creator's abort and call-off and an
+    /// administrator's abort; whether the game has started is theirs to check.
+    /// Unlike `force_resign` (which runs the last-seat-standing win logic via
+    /// `handle_seat_exit`), it leaves no winner and settles no ratings
+    /// (RATE-1): the game lands in its own terminal `Aborted` state, distinct
+    /// from a played-out `Finished`. A game that's already terminal is refused
+    /// so an abort can't overwrite a real result.
     ///
     /// **Every seat stays as it stands** (GAME-1): `Invited` and `Claimed`
     /// seats of a game not started, `Playing` and `Departed` ones of a game in

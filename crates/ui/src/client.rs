@@ -507,7 +507,11 @@ impl Client {
         match (open, latest) {
             (Some(game), _) => {
                 self.info_message.set(None);
-                self.load_game(&game).await.and(listed)
+                let read = self.load_game(&game).await;
+                if listed.is_ok() && self.is_removed(&game) {
+                    self.turn_to(None);
+                }
+                read.and(listed)
             }
             (None, Some(_)) if self.new_games.peek().in_panel().is_some() => {
                 self.info_message.set(None);
@@ -525,6 +529,18 @@ impl Client {
                 Ok(())
             }
         }
+    }
+
+    /// Is an open game over, and off the player's list as just read? It was
+    /// removed by a message whose answer was lost with the connection.
+    fn is_removed(&self, game: &GameId) -> bool {
+        let is_over = self.cache.peek().as_ref().is_some_and(|view| {
+            view.game_id == *game
+                && matches!(view.status, GameStatus::Finished | GameStatus::Aborted)
+        });
+        is_over
+            && !self.has_left(game)
+            && !self.games.peek().games.iter().any(|row| row.id == *game)
     }
 
     /// Reads which bots there are to play with. The ones known stay where they

@@ -127,7 +127,9 @@ fn to_limit(move_time_limit_seconds: u64) -> M {
 async fn the_creator_alone_changes_the_terms_and_calls_the_game_off() {
     let game = waiting().await;
     let version = game.version().await;
-    for who in [&game.bob, &game.carol] {
+    // A player who joined, one invited and a stranger to the game.
+    let dave = register_player(build_router(game.state.clone()), "Dave").await;
+    for who in [&game.bob, &game.carol, &dave] {
         for message in [to_edition("german"), to_limit(LEAST), M::CallOff] {
             refused(game.send(who, message).await, 403, Reason::NotGameCreator).await;
         }
@@ -239,7 +241,7 @@ async fn a_change_that_is_not_saved_leaves_the_game_and_its_chat_as_they_were() 
     }
 }
 
-/// The start and a change of terms, sent at the same moment: whichever comes
+/// The start, an accept and a change of terms, in each order: whichever comes
 /// second finds what the first left.
 #[tokio::test]
 async fn a_change_of_terms_beside_a_start_or_an_accept_is_whole_in_either_order() {

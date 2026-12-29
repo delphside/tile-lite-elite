@@ -15,10 +15,10 @@ What each file holds:
 | [`global-setup.ts`](global-setup.ts) | the run ID ([*Test data and cleanup*](#test-data-and-cleanup)) |
 | [`global-teardown.ts`](global-teardown.ts) | best-effort call to [`scripts/develop/e2e-clean.sh`](../scripts/develop/e2e-clean.sh) for this run's accounts |
 | [`naming.ts`](naming.ts) | the one definition of a test account's name |
-| [`tests/helpers.ts`](tests/helpers.ts) | auth flows (register, log in, log out), `startTwoPlayerGame` and the naming helpers |
+| [`tests/helpers.ts`](tests/helpers.ts) | auth flows (register, log in, log out), `startTwoPlayerGame`, the rows that add a seat (`addSeat`, `inviteByName`) and the naming helpers |
 | [`tests/smoke.spec.ts`](tests/smoke.spec.ts) | registering, logging in and out, staying logged in, a password change, a bot game's board, unread chat, the invite-by-name dropdown, cache headers (Caddy targets only) and layout at phone widths |
-| [`tests/ui-state.spec.ts`](tests/ui-state.spec.ts) | the panes follow the selected game, including after **Remove** and **Log out** |
-| [`tests/live.spec.ts`](tests/live.spec.ts) | an accepted invitation is pushed to the inviter |
+| [`tests/ui-state.spec.ts`](tests/ui-state.spec.ts) | the panes follow the selected game, including after **Remove Game** and **Log out** |
+| [`tests/live.spec.ts`](tests/live.spec.ts) | an accepted invitation is pushed to the inviter, and a change of terms and a call-off to the other player |
 | [`tests/add-seat.spec.ts`](tests/add-seat.spec.ts) | the add-seat form on a waiting game adds a seat without reloading the page |
 | [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build or with a version under test, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
 | [`tests/bundle.spec.ts`](tests/bundle.spec.ts) | an idle tab notices a new bundle after a deploy |
@@ -150,7 +150,7 @@ To script a scenario, using what [`tests/stub.ts`](tests/stub.ts) offers:
    | --- | --- |
    | `on` | the message's `kind`; `create` for a new game, which always needs `then` or `refuse`; or `accept` or `decline` for the answer to a link |
    | `then` | the game as the message leaves it, which everybody watching is sent |
-   | `unlist` | `true` to take the game off the games list, as `hide` does |
+   | `unlist` | `true` to take the game off the games list, as `hide` and `call_off` do |
    | `refuse` | in place of `then`, an error's `status`, `reason` and `detail` |
    | `hold` | `true` to keep the answer back until `stub.release` names the same `on` |
 
@@ -199,6 +199,7 @@ What the stub answers without a script:
 | registering, signing in and out, and checking a session | any name, as itself |
 | the games list, a game's state, a link's preview, the open seats, a rating history | what the test has put there |
 | a search for a player | the names given with `stub.name` |
+| the bots there are | Greedy and Steady |
 | the dictionary | `DICTIONARY` in `main.rs`: a few words, and any other is marked illegal |
 
 A test fails on what it did not foresee:

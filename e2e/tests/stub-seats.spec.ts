@@ -1301,7 +1301,7 @@ test('a first invitation is sent once, and answered late opens over nothing', as
   await expect(panel(page)).toHaveCount(0);
   expect(await stub.said()).toEqual(['create']);
 
-  // What was typed while the answer was awaited is still in the game's line.
+  // What was typed while the answer was awaited is still in the game's row.
   await listed(page, 'Bob').click();
   await expect(typedIn(page, 'named')).toHaveValue('Carol');
 });
@@ -2104,6 +2104,53 @@ test('a change of terms that is refused or lost shows what the game has', async 
   await expect(alert(page)).toHaveCount(0);
   await idle(page);
   expect(await stub.said()).toEqual(Array(3).fill('edition_changed'));
+});
+
+test('a change of terms sent after the game started elsewhere says so', async ({ page, stub }) => {
+  await stub.put(joined());
+  await page.routeWebSocket(/.*/, () => {});
+  await stub.signIn(page, 'alice');
+  await terms(page).edition.selectOption('german');
+  // It is started in another tab, which this page is not told of.
+  await stub.put(playing(joined()));
+  const detail = 'The terms are fixed now.';
+  await stub.answer({
+    on: 'edition_changed',
+    refuse: { status: 400, reason: 'GAME_NOT_WAITING', detail },
+  });
+  await change(page).click();
+  await expect(page.locator('body')).toContainText(detail);
+  await expect(button(page, 'Abort Game')).toBeEnabled();
+  await expect(change(page)).toHaveCount(0);
+});
+
+test('a call-off whose answer is lost with the connection closes once that is back', async ({
+  page,
+  stub,
+}) => {
+  const sockets: { close(): Promise<void> }[] = [];
+  await page.routeWebSocket(/.*/, (socket) => {
+    sockets.push(socket);
+  });
+  const game = joined();
+  await stub.put(game);
+  await stub.signIn(page, 'alice');
+  await button(page, 'Remove Game').click();
+  await loseMessage(page, true);
+  const list = /\/games(\?.*)?$/;
+  await page.route(list, (route) => route.abort());
+  await stub.answer({
+    on: 'call_off',
+    then: { ...game, status: 'aborted', version: 2 },
+    unlist: true,
+  });
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove Game' }).click();
+  await idle(page);
+  await expect(page.locator('.player-table')).toHaveCount(1);
+  await page.unroute(list);
+  await Promise.all(sockets.map((socket) => socket.close()));
+  await expect(page.locator('.player-table')).toHaveCount(0);
+  await expect(page.locator('.game-row')).toHaveCount(0);
 });
 
 for (const state of ['by_name', 'claimed'] as const) {

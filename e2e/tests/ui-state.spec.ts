@@ -68,7 +68,7 @@ test('Remove clears the board and rack and leaves nothing selected', async ({ pa
   await startBotGame(page);
   await expect(page.locator(RACK_TILE)).not.toHaveCount(0);
 
-  // Remove is only offered on a terminal game, so abort first. Both controls
+  // A game in play is removed once it is over, so abort first. Both controls
   // live in the selected row's detail panel.
   await page.getByRole('button', { name: 'Abort Game' }).first().click();
   await page.locator('.modal-card').getByRole('button', { name: 'Abort Game' }).click();
@@ -152,7 +152,7 @@ test('Remove after composing a move leaves nothing behind', async ({ page }) => 
   await stageOneTile(page);
 
   // The compound path, and the one that reaches Remove with the composer
-  // holding something: Remove is only offered on a terminal game, so a
+  // holding something: a game in play is removed once it is over, so a
   // staged tile can only get there by surviving the step that ended it.
   await page.getByRole('button', { name: 'Abort Game' }).first().click();
   await page.locator('.modal-card').getByRole('button', { name: 'Abort Game' }).click();
