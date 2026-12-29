@@ -7490,7 +7490,7 @@ async fn creator_can_abort_a_waiting_game() {
 }
 
 /// 71-functional's *Aborting also cancels every invitation still pending*: the
-/// creator's abort, and an administrator's (GAME-11), leave no pending
+/// creator's call-off, and an administrator's (GAME-11), leave no pending
 /// invitation of the game (an open seat's, a named player's and an email's),
 /// and another game's stay as they were. An answer to one of them afterwards is
 /// refused and leaves it as it was.
@@ -7541,7 +7541,7 @@ async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
     assert_eq!(
         pending(by_creator.id.clone()).await,
         0,
-        "the creator's abort"
+        "the creator's call-off"
     );
     assert_eq!(pending(by_admin.id.clone()).await, 0, "the administrator's");
     assert_eq!(pending(untouched.id.clone()).await, 3, "another game's");

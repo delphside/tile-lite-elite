@@ -2126,6 +2126,30 @@ test('a change of terms sent after the game started elsewhere says so', async ({
   await expect(change(page)).toHaveCount(0);
 });
 
+test('a removed game opened by its link stays open when the connection is back', async ({
+  page,
+  stub,
+}) => {
+  const sockets: { close(how: { code: number }): Promise<void> }[] = [];
+  await page.routeWebSocket(/.*/, (socket) => {
+    sockets.push(socket);
+  });
+  await stub.put({ ...playing(accepted('bob')), status: 'aborted' });
+  await stub.link(LINK);
+  await stub.signIn(page, 'bob');
+  await stub.answer({ on: 'hide', unlist: true });
+  await button(page, 'Remove Game').click();
+  await expect(page.locator('.game-row')).toHaveCount(0);
+  await stub.followLink(page, 'link');
+  await expect(outcome(page)).toHaveCount(1);
+  await idle(page);
+  const read = page.waitForResponse((response) => /\/games\/[^/]+$/.test(response.url()));
+  await Promise.all(sockets.map((socket) => socket.close({ code: 1001 }).catch(() => {})));
+  await (await read).finished();
+  await idle(page);
+  await expect(outcome(page)).toHaveCount(1);
+});
+
 test('a call-off whose answer is lost with the connection closes once that is back', async ({
   page,
   stub,

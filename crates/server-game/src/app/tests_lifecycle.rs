@@ -1718,7 +1718,7 @@ async fn an_abort_of_a_finished_or_an_aborted_game_is_refused_and_leaves_the_rat
 /// Box 66: no state or event sent to a client names the account that acted,
 /// beyond the seat it acted on; the log row's `actor_id` does. (A chat names its
 /// author, 71-05b's `ChatPosted { seat, player }`, and a rename its player; both
-/// are by design and are left out.) The creator's abort and an administrator's
+/// are by design and are left out.) The creator's call-off and an administrator's
 /// abort are the same event, told apart in the log.
 #[tokio::test]
 async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
@@ -1819,7 +1819,7 @@ async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
     );
     assert_eq!(actor_of("passed").as_deref(), Some(bob.player_id.as_str()));
 
-    // A creator's abort and an administrator's say the same thing.
+    // A creator's call-off and an administrator's abort say the same thing.
     let by_creator = alices_open_game(&state, a).await;
     let by_admin = alices_open_game(&state, a).await;
     let mut seen = Vec::new();
@@ -1916,7 +1916,7 @@ async fn only_a_chats_author_and_a_renamed_player_are_named_by_an_event_and_nobo
         api::GameStatus::Finished
     );
 
-    // An abort by the creator, one by the administrator, and one by the
+    // A call-off by the creator, an abort by the administrator, and one by the
     // administrator of a game in play.
     let by_creator = alices_open_game(&state, a).await;
     accepted(send_call_off(app(), a, &by_creator).await).await;

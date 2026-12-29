@@ -500,6 +500,11 @@ impl Client {
         spawn_forever(async move {
             self.for_this_session(self.load_bots()).await;
         });
+        let was_listed = self
+            .selected
+            .peek()
+            .clone()
+            .filter(|game| self.is_listed(game));
         // Part of the list may be missing, which stops no game being opened.
         let listed = self.load_games().await;
         let open = self.selected.peek().clone();
@@ -508,7 +513,10 @@ impl Client {
             (Some(game), _) => {
                 self.info_message.set(None);
                 let read = self.load_game(&game).await;
-                if listed.is_ok() && self.is_removed(&game) {
+                // Removed by a message whose answer was lost with the connection.
+                // One that was not listed was opened by its link, and stays.
+                let is_unlisted = was_listed.as_ref() == Some(&game) && !self.is_listed(&game);
+                if listed.is_ok() && is_unlisted && self.is_over(&game) {
                     self.turn_to(None);
                 }
                 read.and(listed)
@@ -531,16 +539,19 @@ impl Client {
         }
     }
 
-    /// Is an open game over, and off the player's list as just read? It was
-    /// removed by a message whose answer was lost with the connection.
-    fn is_removed(&self, game: &GameId) -> bool {
-        let is_over = self.cache.peek().as_ref().is_some_and(|view| {
-            view.game_id == *game
-                && matches!(view.status, GameStatus::Finished | GameStatus::Aborted)
-        });
-        is_over
-            && !self.has_left(game)
-            && !self.games.peek().games.iter().any(|row| row.id == *game)
+    /// Whether the game is the open one and is over.
+    fn is_over(&self, game: &GameId) -> bool {
+        !self.has_left(game)
+            && self
+                .cache
+                .peek()
+                .as_ref()
+                .is_some_and(|view| view.game_id == *game && view.status.is_over())
+    }
+
+    /// Whether the game is in the player's list as last read.
+    fn is_listed(&self, game: &GameId) -> bool {
+        self.games.peek().games.iter().any(|row| row.id == *game)
     }
 
     /// Reads which bots there are to play with. The ones known stay where they
@@ -980,7 +991,7 @@ impl Client {
         self.run(async move {
             let problem = self.submit(&game, GameMessage::CallOff).await.err();
             let listed = self.load_games().await;
-            let is_listed = self.games.peek().games.iter().any(|row| row.id == game);
+            let is_listed = self.is_listed(&game);
             let is_gone = problem.is_none() || (listed.is_ok() && !is_listed);
             if self.has_left(&game) {
                 return Ok(());
