@@ -516,6 +516,8 @@ impl Client {
                     && !self.is_listed(&game) =>
             {
                 self.turn_to(None);
+                self.info_message.set(None);
+                self.error_message.set(None);
                 Ok(())
             }
             (Some(game), _) => {
@@ -580,6 +582,7 @@ impl Client {
         self.session.set(None);
         self.games.set(GameList::default());
         self.selected.set(None);
+        self.removing.set(None);
         self.new_games.set(NewGames::default());
         self.add_rows.set(HashMap::new());
         self.terms.set(TermsDraft::default());

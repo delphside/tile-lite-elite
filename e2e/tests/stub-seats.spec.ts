@@ -2182,6 +2182,7 @@ for (const first of ['the reconnect', 'the list']) {
     await Promise.all(sockets.map((socket) => socket.close({ code: 1001 })));
     await expect(page.locator('.game-row')).toHaveCount(0);
     await expect(outcome(page)).toHaveCount(0);
+    await expect(page.locator('.error-banner, .status-banner')).toHaveCount(0);
   });
 }
 
