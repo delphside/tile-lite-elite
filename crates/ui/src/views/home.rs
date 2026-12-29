@@ -10,7 +10,7 @@ use crate::client::Client;
 use crate::components::board_view::BoardView;
 use crate::components::rack_view::{OtherRack, RackView, leave_to_button};
 use crate::edition_label::edition_label;
-use crate::seats::{describe, seats_of, short_names};
+use crate::seats::{SeatRow, aborted_label, describe, seats_of, short_names};
 use crate::state::{CompositionKey, Screen, winners};
 use crate::time_format::format_time_remaining;
 
@@ -84,13 +84,14 @@ fn StatusStrip(client: Client, screen: Option<Screen>) -> Element {
         return rsx! { div { class: "status-strip", {working} } };
     };
     let view = &screen.view;
-    let names = short_names(&seats_of(view));
+    let seats = seats_of(view);
+    let names = short_names(&seats);
     let status = screen.status();
     let on_turn = name_of(&names, screen.drawn.seat_on_turn);
     rsx! {
         div { class: "status-strip",
             span { class: "meta-chip", "{edition_label(view.variant.name())}" }
-            span { class: "meta-chip", "{status_text(status)}" }
+            span { class: "meta-chip", "{status_text(status, &seats)}" }
             if status == GameStatus::Active {
                 span { class: "meta-chip", "Turn: {on_turn}" }
                 if !screen.drawn.behind {
@@ -598,20 +599,19 @@ fn turn_message(screen: &Screen, names: &[String]) -> String {
     }
 }
 
-fn status_text(status: GameStatus) -> &'static str {
+fn status_text(status: GameStatus, seats: &[SeatRow]) -> &'static str {
     match status {
         GameStatus::Waiting => "Waiting",
         GameStatus::Active => "Playing",
         GameStatus::Finished => "Finished",
-        GameStatus::Aborted => "Aborted",
+        GameStatus::Aborted => aborted_label(seats),
     }
 }
 
-/// How the game ended. An aborted game has no result, only that it was called
-/// off.
+/// How the game ended. An aborted game has no result, only how it ended.
 fn result(view: &GameView, names: &[String]) -> String {
     if view.status == GameStatus::Aborted {
-        return "Game aborted.".to_string();
+        return format!("Game {}.", aborted_label(&seats_of(view)).to_lowercase());
     }
     let won: Vec<String> = winners(view)
         .into_iter()
@@ -764,6 +764,10 @@ mod tests {
         }
         game.status = GameStatus::Aborted;
         assert_eq!(result(&game, &names), "Game aborted.");
+        for seat in &mut game.seats {
+            seat.state = game_wire::SeatState::Claimed;
+        }
+        assert_eq!(result(&game, &names), "Game called off.");
     }
 
     #[test]

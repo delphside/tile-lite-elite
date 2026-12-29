@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use api::game::{
-    AcceptedDto, GameRelationship, GameStateDto, GameSummaryDto, InvitationAcceptedDto,
-    InvitationPreviewDto, OpenSeatDto, PlayerRefDto, SeatStateDto, ServerMessageDto,
+    AcceptedDto, ChatContentDto, GameRelationship, GameStateDto, GameSummaryDto,
+    InvitationAcceptedDto, InvitationPreviewDto, OpenSeatDto, PlayerRefDto, SeatStateDto,
+    ServerMessageDto,
 };
 use axum::extract::ws::{CloseFrame, Message as Frame, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State as Shared};
@@ -398,7 +399,10 @@ fn summary(state: GameStateDto, relationship: GameRelationship, player: &str) ->
         last_message_received_at: state
             .messages
             .iter()
-            .filter(|message| message.player_id != player)
+            .filter(|message| match &message.content {
+                ChatContentDto::Posted { player_id, .. } => player_id != player,
+                _ => state.creator_player_id != player,
+            })
             .map(|message| message.created_at)
             .max(),
     }
@@ -905,6 +909,21 @@ const SERVERS_OWN: [&str; 7] = [
     "/players/",
 ];
 
+/// The bots there are, one more than the client offers by itself.
+async fn engines() -> Json<Vec<api::EngineProfileDto>> {
+    let bot = |id: &str, name: &str| api::EngineProfileDto {
+        id: id.to_string(),
+        name: name.to_string(),
+        version: "1".to_string(),
+        author: None,
+        description: None,
+        supports_timed_play: false,
+        supports_analysis: false,
+        supports_ranking: false,
+    };
+    Json(vec![bot("greedy-v1", "Greedy"), bot("steady-v2", "Steady")])
+}
+
 /// The client's own files, from wherever they are served.
 async fn web(Shared(stub): Shared<Stub>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     if SERVERS_OWN.iter().any(|own| uri.path().starts_with(own)) {
@@ -936,6 +955,7 @@ fn router(stub: Stub) -> Router {
         .route("/auth/register", post(register))
         .route("/auth/logout", post(|| async { StatusCode::NO_CONTENT }))
         .route("/dictionaries/{name}", get(dictionary))
+        .route("/engines", get(engines))
         .route("/games", get(games).post(create))
         .route("/games/{id}", get(game))
         .route("/games/{id}/messages", post(message))

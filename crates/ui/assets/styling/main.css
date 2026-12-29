@@ -229,7 +229,8 @@ button:disabled {
 .rack-panel,
 .games-panel {
     background: var(--panel);
-    backdrop-filter: blur(8px);
+    /* No filter or transform here: either would hold a question asked from
+       inside the panel to the panel, off the screen on a phone. */
     border: 1px solid rgba(111, 75, 44, 0.12);
     border-radius: 24px;
     box-shadow: var(--shadow);
@@ -522,6 +523,13 @@ button:disabled {
     background: rgba(199, 104, 72, 0.18);
     flex-direction: row-reverse;
     text-align: right;
+}
+
+/* What the game says of itself, a change of its terms: nobody's bubble. */
+.chat-message-game {
+    align-self: center;
+    background: none;
+    font-style: italic;
 }
 
 .chat-message-sender {
@@ -1248,7 +1256,7 @@ button:disabled {
     /* Lifts the whole field, dropdown included, above whatever the page draws
        after it. `z-index` on the dropdown alone was not enough: it only orders
        against siblings inside its own stacking context, and the suggestion list
-       ended up painted *behind* the "+ Invite by name" buttons that follow it
+       ended up painted *behind* the rows that follow it
        in the document — present, unclipped, correctly sized, and invisible.
        Positioning this wrapper gives the list a stacking context that starts
        above that later content. */
@@ -1304,7 +1312,41 @@ button:disabled {
     gap: 8px;
 }
 
+.add-seats {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+}
+
+/* One line for each way to add a seat, its button at the end, however narrow
+   the page: the field gives way. */
+.add-seat {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px 8px;
+}
+
+.add-seat > .seat-draft-name-input,
+.add-seat > .name-autocomplete {
+    min-width: 0;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.add-seat .toggle-button,
+.game-builder-term .toggle-button {
+    padding: 6px 12px;
+    font-size: 0.78rem;
+}
+
+.add-seat-label {
+    padding: 6px 10px;
+    font-size: 0.85rem;
+}
+
 .add-seat-problem {
+    grid-column: 1 / -1;
     flex-basis: 100%;
     margin: 0;
     font-size: 0.85rem;
@@ -1316,14 +1358,15 @@ button:disabled {
     font-size: 0.85rem;
 }
 
-.game-builder-time-limit {
+.game-builder-term {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     font-size: 0.85rem;
 }
 
-.game-builder-time-limit .seat-draft-name-input {
+.game-builder-term .seat-draft-name-input {
     max-width: 90px;
 }
 
@@ -1733,7 +1776,8 @@ button:disabled {
     max-width: 380px;
     border-radius: 24px;
     padding: 32px;
-    background: var(--panel);
+    /* Opaque, as what it covers is text. */
+    background: rgb(255, 251, 243);
     box-shadow: var(--shadow);
 }
 

@@ -13,6 +13,7 @@ mod new_games;
 mod seats;
 mod seen_clock;
 mod state;
+mod terms;
 mod time_format;
 mod views;
 

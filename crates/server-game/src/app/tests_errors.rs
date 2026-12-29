@@ -731,10 +731,10 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     let ok = send_msg(&app, Some(bob), gid, M::SeatWithdrawn { seat: 1 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let refused = send_msg(&app, Some(bob), gid, M::Abort).await;
+    let refused = send_msg(&app, Some(bob), gid, M::CallOff).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = send_msg(&app, Some(alice), gid, M::Abort).await;
+    let ok = send_msg(&app, Some(alice), gid, M::CallOff).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
     // Force-resign, on an active game.

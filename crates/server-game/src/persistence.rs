@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use crate::display_name::fold_display_name;
 use crate::game_state::{
-    ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, now_unix_seconds,
+    ChatContent, ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, now_unix_seconds,
 };
 use game_wire::SeatId;
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
@@ -527,7 +527,15 @@ pub async fn save_game_logged(
         .execute(&mut *tx)
         .await?;
 
+    // The players' messages alone: an entry the game added itself is in the
+    // snapshot, which is what a game is read from.
     for record in &session.messages {
+        let ChatContent::Posted {
+            player_id, body, ..
+        } = &record.content
+        else {
+            continue;
+        };
         sqlx::query(
             "insert into game_messages (
                 id, game_id, player_id, body, created_at
@@ -535,8 +543,8 @@ pub async fn save_game_logged(
         )
         .bind(&record.id)
         .bind(&session.id)
-        .bind(&record.player_id)
-        .bind(&record.body)
+        .bind(player_id)
+        .bind(body)
         .bind(record.created_at)
         .execute(&mut *tx)
         .await?;

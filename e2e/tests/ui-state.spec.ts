@@ -1,5 +1,5 @@
 import { test, expect, Page } from '@playwright/test';
-import { register, uniqueName } from './helpers';
+import { addSeat, register, uniqueName } from './helpers';
 
 /// What the client shows must follow from what is *selected*, not from
 /// whatever a previous game happened to leave behind (#71).
@@ -22,8 +22,9 @@ const SELECTED_ROW = '.game-row-active';
 /// rows carry no stable text of their own, so position in the list is the
 /// only handle, and creating a second game reorders it.
 async function startBotGame(page: Page) {
-  await page.getByRole('button', { name: 'Play Greedy Bot' }).click();
-  await page.getByRole('button', { name: 'Start', exact: true }).click();
+  await page.getByRole('button', { name: 'New Game' }).click();
+  await addSeat(page, 'bot');
+  await page.getByRole('button', { name: 'Start Game', exact: true }).click();
   await expect(page.locator('.rack-panel')).toBeVisible();
   // The panel appears before the tiles do: Start returns, the pane renders,
   // and the dealt rack arrives with the state that follows. Waiting on a
@@ -69,10 +70,10 @@ test('Remove clears the board and rack and leaves nothing selected', async ({ pa
 
   // Remove is only offered on a terminal game, so abort first. Both controls
   // live in the selected row's detail panel.
-  await page.getByRole('button', { name: 'Abort game' }).first().click();
-  await page.locator('.modal-card').getByRole('button', { name: 'Abort game' }).click();
+  await page.getByRole('button', { name: 'Abort Game' }).first().click();
+  await page.locator('.modal-card').getByRole('button', { name: 'Abort Game' }).click();
 
-  const remove = page.getByRole('button', { name: 'Remove', exact: true });
+  const remove = page.getByRole('button', { name: 'Remove Game', exact: true });
   await expect(remove).toBeVisible();
   await remove.click();
 
@@ -135,9 +136,9 @@ test('aborting a game clears the move being composed', async ({ page }) => {
   await startBotGame(page);
   await stageOneTile(page);
 
-  await page.getByRole('button', { name: 'Abort game' }).first().click();
-  await page.locator('.modal-card').getByRole('button', { name: 'Abort game' }).click();
-  await expect(page.getByRole('button', { name: 'Remove', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Abort Game' }).first().click();
+  await page.locator('.modal-card').getByRole('button', { name: 'Abort Game' }).click();
+  await expect(page.getByRole('button', { name: 'Remove Game', exact: true })).toBeVisible();
 
   // A game that is over cannot have a move pending against it (#157): a word
   // stands only while its game is in play.
@@ -153,9 +154,9 @@ test('Remove after composing a move leaves nothing behind', async ({ page }) => 
   // The compound path, and the one that reaches Remove with the composer
   // holding something: Remove is only offered on a terminal game, so a
   // staged tile can only get there by surviving the step that ended it.
-  await page.getByRole('button', { name: 'Abort game' }).first().click();
-  await page.locator('.modal-card').getByRole('button', { name: 'Abort game' }).click();
-  await page.getByRole('button', { name: 'Remove', exact: true }).click();
+  await page.getByRole('button', { name: 'Abort Game' }).first().click();
+  await page.locator('.modal-card').getByRole('button', { name: 'Abort Game' }).click();
+  await page.getByRole('button', { name: 'Remove Game', exact: true }).click();
 
   await expectNothingSelected(page);
 });

@@ -521,7 +521,11 @@ pub fn RootApp() -> Element {
                     let last_received = current_game
                         .messages
                         .iter()
-                        .filter(|m| viewer.as_ref() != Some(&m.player))
+                        .filter(|m| {
+                            viewer.as_ref().is_some_and(|viewer| {
+                                m.is_received_by(viewer, &current_game.creator)
+                            })
+                        })
                         .map(|m| m.created_at)
                         .max();
                     // **Any** game, not just the open one. The games you are
@@ -2473,8 +2477,8 @@ mod tests {
         };
         for is_development in [false, true] {
             assert_eq!(
-                line(Some(&health(Some("WP B-2"))), is_development),
-                format!("WP B-2 · {client} · {server}")
+                line(Some(&health(Some("#71 WP B-3"))), is_development),
+                format!("#71 WP B-3 · {client} · {server}")
             );
             // Before `/health` has answered.
             assert_eq!(line(None, is_development), client);

@@ -47,7 +47,12 @@ export type Game = {
   move_time_limit_seconds?: number;
   seats: Seat[];
   moves?: Move[];
-  messages?: { player: string; body: string }[];
+  /// What players said, and the game's own entries for a change of terms.
+  messages?: (
+    | { player: string; body: string }
+    | { edition: string }
+    | { move_time_limit_seconds: number }
+  )[];
 };
 
 type Answer = {

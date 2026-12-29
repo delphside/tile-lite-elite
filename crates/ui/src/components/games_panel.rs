@@ -8,48 +8,38 @@ use crate::client::Client;
 use crate::components::new_game_panel::NewGamePanel;
 use crate::components::open_game::OpenGame;
 use crate::edition_label::edition_label;
-use crate::new_game::{AddedSeat, LocalSeat, NewGame, Stage};
+use crate::new_game::{DEFAULT_ENGINE_ID, LocalSeat, NewGame, Stage};
 use crate::new_games::NewGameId;
-use crate::seats::{GameList, GameRow, OpenSeatRow, only_invitation, seats_of, start_waits_for};
+use crate::seats::{
+    GameList, GameRow, OpenSeatRow, SeatRow, aborted_label, only_invitation, seats_of,
+    start_waits_for,
+};
 use crate::time_format::format_relative_time;
 
 /// The buttons that open a new game's panel. Which one was pressed sets only
 /// what the panel starts with (71-07, *Setting up a game*).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NewGameButton {
-    Friend,
-    Stranger,
-    Bot,
+    NewGame,
     BotShowdown,
-    Custom,
 }
 
 impl NewGameButton {
-    const ALL: [Self; 5] = [
-        Self::Friend,
-        Self::Stranger,
-        Self::Bot,
-        Self::BotShowdown,
-        Self::Custom,
-    ];
+    const ALL: [Self; 2] = [Self::NewGame, Self::BotShowdown];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Friend => "Play Friend",
-            Self::Stranger => "Play Stranger",
-            Self::Bot => "Play Greedy Bot",
+            Self::NewGame => "New Game",
             Self::BotShowdown => "Bot Showdown!",
-            Self::Custom => "New Custom Game...",
         }
     }
 
-    /// The seats it starts with, and what its line is set to add.
-    fn starts_with(self) -> (&'static [LocalSeat], AddedSeat) {
+    /// The seats it starts with, any bot being this one.
+    fn starts_with(self, engine: &str) -> Vec<LocalSeat> {
+        let bot = || LocalSeat::Bot(engine.to_string());
         match self {
-            Self::Friend | Self::Custom => (&[LocalSeat::Own], AddedSeat::Named),
-            Self::Stranger => (&[LocalSeat::Own], AddedSeat::Open),
-            Self::Bot => (&[LocalSeat::Own, LocalSeat::Bot], AddedSeat::Named),
-            Self::BotShowdown => (&[LocalSeat::Bot, LocalSeat::Bot], AddedSeat::Named),
+            Self::NewGame => vec![LocalSeat::Own],
+            Self::BotShowdown => vec![bot(), bot()],
         }
     }
 }
@@ -71,7 +61,7 @@ pub fn GamesPanel(
     let new_games = client.new_games_listed();
     let set_up = new_game.as_ref().and_then(|(_, game)| match &game.stage {
         Stage::Created(game) => Some(game.clone()),
-        Stage::Local | Stage::Sending { .. } => None,
+        Stage::Local | Stage::Sending(_) => None,
     });
 
     let GameList { games, open_seats } = (client.games)();
@@ -122,15 +112,12 @@ pub fn GamesPanel(
                     for button in NewGameButton::ALL {
                         button {
                             key: "{button.label()}",
-                            class: if button == NewGameButton::Custom {
-                                "toggle-button toggle-button-muted"
-                            } else {
-                                "toggle-button"
-                            },
+                            class: "toggle-button",
                             disabled: is_loading,
                             onclick: move |_| {
-                                let (seats, adding) = button.starts_with();
-                                client.set_up(NewGame::new(seats, adding));
+                                let bots = client.bots.peek().clone();
+                                let first = bots.first().map_or(DEFAULT_ENGINE_ID, |(engine, _)| engine);
+                                client.set_up(NewGame::new(&button.starts_with(first)));
                             },
                             "{button.label()}"
                         }
@@ -188,7 +175,7 @@ fn GameEntry(client: Client, game: GameRow, has_unread: bool) -> Element {
     } else {
         has_unread
     };
-    let ready = start_waits_for(&seats).is_none();
+    let (slug, label) = status_words(status, &seats);
     // A spent seat is nobody's, so it is not one of the sides.
     let sides: Vec<&str> = seats
         .iter()
@@ -208,8 +195,8 @@ fn GameEntry(client: Client, game: GameRow, has_unread: bool) -> Element {
                 class: if is_selected { "game-row game-row-active" } else { "game-row" },
                 onclick: move |_| client.select(to_select.clone()),
                 div { class: "game-row-top",
-                    span { class: "game-status-badge game-status-{status_slug(status, ready)}",
-                        "{status_label(status, ready)}"
+                    span { class: "game-status-badge game-status-{slug}",
+                        "{label}"
                     }
                     if has_unread {
                         // Same two colours as the rack indicator: gold when
@@ -259,7 +246,7 @@ fn GameEntry(client: Client, game: GameRow, has_unread: bool) -> Element {
                             let game = game.id.clone();
                             move |_| client.decline(game.clone(), seat)
                         },
-                        "Reject"
+                        "Decline"
                     }
                 }
             }
@@ -271,7 +258,7 @@ fn GameEntry(client: Client, game: GameRow, has_unread: bool) -> Element {
 #[component]
 fn NewGameEntry(client: Client, id: NewGameId, game: NewGame) -> Element {
     let seats = client.session.read().as_ref().map_or_else(Vec::new, |own| {
-        game.rows(&PlayerId(own.player_id.clone()), &own.display_name)
+        game.seat_rows(&PlayerId(own.player_id.clone()), &own.display_name)
     });
     let sides: Vec<&str> = seats.iter().map(|seat| seat.name.as_str()).collect();
     rsx! {
@@ -351,23 +338,14 @@ fn has_unread_chat(game: &GameRow, chat_watermarks: &HashMap<String, i64>) -> bo
     })
 }
 
-fn status_label(status: GameStatus, ready_to_start: bool) -> &'static str {
+/// The end of the class name for a game's status, and its words.
+fn status_words(status: GameStatus, seats: &[SeatRow]) -> (&'static str, &'static str) {
     match status {
-        GameStatus::Waiting if ready_to_start => "Ready to start",
-        GameStatus::Waiting => "Waiting",
-        GameStatus::Active => "Playing",
-        GameStatus::Finished => "Finished",
-        GameStatus::Aborted => "Aborted",
-    }
-}
-
-fn status_slug(status: GameStatus, ready_to_start: bool) -> &'static str {
-    match status {
-        GameStatus::Waiting if ready_to_start => "ready",
-        GameStatus::Waiting => "waiting",
-        GameStatus::Active => "active",
-        GameStatus::Finished => "finished",
-        GameStatus::Aborted => "aborted",
+        GameStatus::Waiting if start_waits_for(seats).is_none() => ("ready", "Ready to start"),
+        GameStatus::Waiting => ("waiting", "Waiting"),
+        GameStatus::Active => ("active", "Playing"),
+        GameStatus::Finished => ("finished", "Finished"),
+        GameStatus::Aborted => ("aborted", aborted_label(seats)),
     }
 }
 
@@ -375,24 +353,21 @@ fn status_slug(status: GameStatus, ready_to_start: bool) -> &'static str {
 mod tests {
     use super::*;
 
-    /// U12: the table of 71-07's *Setting up a game*.
+    /// U12: the two buttons of 71-07's *Setting up a game*.
     #[test]
-    fn each_new_game_button_sets_its_seats_and_its_add_line() {
-        use LocalSeat::{Bot, Own};
-        for (label, seats, adding) in [
-            ("Play Friend", &[Own][..], AddedSeat::Named),
-            ("Play Stranger", &[Own], AddedSeat::Open),
-            ("Play Greedy Bot", &[Own, Bot], AddedSeat::Named),
-            ("Bot Showdown!", &[Bot, Bot], AddedSeat::Named),
-            ("New Custom Game...", &[Own], AddedSeat::Named),
-        ] {
-            let button = NewGameButton::ALL
-                .into_iter()
-                .find(|button| button.label() == label)
-                .unwrap_or_else(|| panic!("there is a {label} button"));
-            assert_eq!(button.starts_with(), (seats, adding), "{label}");
-        }
-        assert_eq!(NewGameButton::ALL.len(), 5);
+    fn each_new_game_button_sets_its_seats() {
+        let bot = || LocalSeat::Bot("steady-v2".to_string());
+        let starts: Vec<_> = NewGameButton::ALL
+            .into_iter()
+            .map(|button| (button.label(), button.starts_with("steady-v2")))
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                ("New Game", vec![LocalSeat::Own]),
+                ("Bot Showdown!", vec![bot(), bot()]),
+            ]
+        );
     }
 
     fn summary_with_last_message_at(last_message_at: Option<i64>) -> GameRow {

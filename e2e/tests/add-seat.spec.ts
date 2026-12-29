@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { logIn, register, uniqueName } from './helpers';
+import { addRow, addSeat, inviteByName, logIn, register, uniqueName } from './helpers';
 
-/// The add-seat form on a game that exists but has not started: a real
+/// A row that adds a seat to a game that exists but has not started: a real
 /// `<form>`, so a seat is added by submitting it. dioxus 0.7 suppresses a
 /// form's native submit only where the handler asks (`prevent_default`), and
 /// without that call the browser reloads the page and drops the request's
@@ -14,7 +14,7 @@ import { logIn, register, uniqueName } from './helpers';
 /// to an account of its own. An open seat would be simpler, but a game with one
 /// is offered to every other player, including the other tests running beside
 /// this one.
-test('the add-seat form adds a seat without reloading the page', async ({ browser }, testInfo) => {
+test('a row that adds a seat does so without reloading the page', async ({ browser }, testInfo) => {
   test.skip(testInfo.project.name !== 'chromium', 'builds its own contexts');
 
   const guestContext = await browser.newContext();
@@ -29,19 +29,12 @@ test('the add-seat form adds a seat without reloading the page', async ({ browse
 
   // A waiting game with one seat: the host, who has none, has invited the guest,
   // who has not accepted.
-  await host.getByRole('button', { name: 'Play Friend' }).click();
-  await host.locator('.game-builder').getByRole('button', { name: 'Remove' }).click();
-  const field = host.locator('.name-autocomplete input').first();
-  await field.click();
-  await field.type(guestName, { delay: 20 });
-  const suggestion = host.locator('.name-autocomplete-item', { hasText: guestName });
-  await expect(suggestion).toBeVisible();
-  await suggestion.click();
-  await host.getByRole('button', { name: '+ Add seat' }).click();
-  await expect(host.getByRole('button', { name: 'Abort game' })).toBeVisible();
+  await host.getByRole('button', { name: 'New Game' }).click();
+  await host.locator('.game-builder .player-table').getByRole('button', { name: 'Remove' }).click();
+  await inviteByName(host, guestName);
+  await expect(host.getByRole('button', { name: 'Remove Game' })).toBeVisible();
 
-  const form = host.locator('form.game-builder-add-row');
-  await expect(form).toBeVisible();
+  await expect(addRow(host, 'bot')).toBeVisible();
   const seats = host.locator('.games-panel-detail .player-table tbody tr');
   const before = await seats.count();
   expect(before).toBe(1);
@@ -51,8 +44,7 @@ test('the add-seat form adds a seat without reloading the page', async ({ browse
     (window as unknown as { __sameDocument: boolean }).__sameDocument = true;
   });
 
-  await form.locator('select').selectOption('engine');
-  await form.getByRole('button', { name: '+ Add seat' }).click();
+  await addSeat(host, 'bot');
 
   await expect(seats).toHaveCount(before + 1);
   const sameDocument = await host.evaluate(

@@ -1,5 +1,5 @@
 import { expect, Page } from '@playwright/test';
-import { authTab, logOut } from './helpers';
+import { addButton, addRow, addSeat, authTab, logOut, typedIn } from './helpers';
 import { BUSY, Game, PLAYED, STUB_URL, Seat, Stub, test } from './stub';
 
 /// Seats, invitations and the games list against a scripted server (#71 WP B),
@@ -27,8 +27,6 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
   await stub.put(start);
   await stub.signIn(page, 'alice');
   await expect(row(page, 'Alice')).toBeVisible();
-  const kind = page.locator('.games-panel-detail select');
-  const add = button(page, '+ Add seat');
 
   const named: Game = {
     ...start,
@@ -36,12 +34,11 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
     seats: [own, { id: 2, state: 'by_name', player: 'bob' }],
   };
   await stub.answer({ on: 'seat_added', then: named });
-  await kind.selectOption('named');
-  await page.getByPlaceholder('Player to invite').pressSequentially('Bob');
+  await typedIn(page, 'named').pressSequentially('Bob');
   await page.locator('.name-autocomplete-item', { hasText: 'Bob' }).click();
-  await add.click();
+  await addButton(page, 'named').click();
   await expect(row(page, 'Bob')).toContainText('Invited');
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
 
   const address = 'friend@example.test';
   const emailed: Game = {
@@ -50,9 +47,7 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
     seats: [...named.seats, { id: 3, state: 'by_email', player: 'carol', address }],
   };
   await stub.answer({ on: 'seat_added', then: emailed });
-  await kind.selectOption('email');
-  await page.getByPlaceholder('Email to invite').fill(address);
-  await add.click();
+  await addSeat(page, 'email', address);
   // The creator is told where it went, never whose account that is.
   await expect(row(page, address)).toContainText('Invited');
   await expect(row(page, 'Carol')).toHaveCount(0);
@@ -65,7 +60,7 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
   };
   await stub.put(declined);
   await expect(row(page, 'Bob')).toContainText('Declined');
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
 
   const opened: Game = {
     ...declined,
@@ -73,8 +68,7 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
     seats: [...declined.seats, { id: 4, state: 'open' }],
   };
   await stub.answer({ on: 'seat_added', then: opened });
-  await kind.selectOption('open');
-  await add.click();
+  await addSeat(page, 'open');
   await expect(page.locator('.player-table tbody tr')).toHaveCount(4);
 
   const carolIn: Game = {
@@ -83,14 +77,14 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
     seats: [...opened.seats.slice(0, 2), { ...third, state: 'claimed' }, opened.seats[3]],
   };
   await stub.put(carolIn);
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
   const full: Game = {
     ...carolIn,
     version: 7,
     seats: [...carolIn.seats.slice(0, 3), { id: 4, state: 'claimed', player: 'dan' }],
   };
   await stub.put(full);
-  await expect(button(page, 'Start')).toBeEnabled();
+  await expect(button(page, 'Start Game')).toBeEnabled();
 
   await stub.answer({
     on: 'start',
@@ -105,7 +99,7 @@ test('a creator fills and replaces seats one by one, then starts', async ({ page
       ],
     },
   });
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect(page.locator('.rack-tile')).toHaveCount(4);
   await expect(page.locator('.player-table tbody tr')).toHaveCount(3);
   await expect(row(page, 'Bob')).toHaveCount(0);
@@ -397,7 +391,7 @@ test('a Start refused late is not shown over another game', async ({ page, stub 
     hold: true,
     refuse: { status: 400, reason: 'MOVE_REFUSED', detail: 'Not today.' },
   });
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect.poll(() => stub.said()).toEqual(['start']);
   await game('Carol').click();
   await expect(row(page, 'Carol')).toBeVisible();
@@ -451,7 +445,7 @@ test('an invitation turned down closes its game without a complaint', async ({ p
       seats: [asked.seats[0], { id: 2, state: 'declined', player: 'bob' }],
     },
   });
-  await page.locator('.player-table').getByRole('button', { name: 'Reject' }).click();
+  await page.locator('.player-table').getByRole('button', { name: 'Decline' }).click();
   await expect(page.locator('.player-table')).toHaveCount(0);
   await expect(page.locator('.status-strip')).not.toContainText('Working');
   await expect(page.locator('.error-banner')).toHaveCount(0);
@@ -471,7 +465,7 @@ test('a player who has left a game may take it off their list', async ({ page, s
   await stub.put(left);
   await stub.signIn(page, 'bob');
   await stub.answer({ on: 'hide', unlist: true });
-  await page.locator('.games-panel-detail').getByRole('button', { name: 'Remove' }).click();
+  await button(page, 'Remove Game').click();
   await expect(page.locator('.game-row')).toHaveCount(0);
 });
 
@@ -854,7 +848,7 @@ test('a game left with too few seats says so and cannot start', async ({ page, s
   );
   await stub.signIn(page, 'alice');
   await expect(row(page, 'Alice')).toBeVisible();
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
   await expect(page.locator('.games-panel-detail')).toContainText('A game needs at least 2 seats');
 });
 
@@ -937,8 +931,7 @@ test('a deleted game is dropped and not reconnected to', async ({ page, stub }) 
 
 const panel = (page: Page) => page.locator('.game-builder');
 const roster = (page: Page) => panel(page).locator('.player-table tbody tr');
-const line = (page: Page) => panel(page).locator('form');
-const problem = (page: Page) => line(page).getByRole('alert');
+const problem = (page: Page) => panel(page).getByRole('alert');
 const edition = (page: Page) => panel(page).getByLabel('Edition');
 const hours = (page: Page) => panel(page).getByLabel('Time per move');
 /// A row in the games list, by a part of its text.
@@ -978,16 +971,6 @@ async function comeBack(page: Page, stub: Stub) {
   return again;
 }
 
-/// Asks for a seat for somebody on the panel's line.
-async function invite(page: Page, kind: 'named' | 'email' | 'open', who?: string) {
-  await line(page).locator('select').selectOption(kind);
-  if (who) await line(page).getByRole('textbox').fill(who);
-  await line(page).getByRole('button').last().click();
-}
-const addKind = async (page: Page, kind: 'engine' | 'own') => {
-  await line(page).locator('select').selectOption(kind);
-  await button(page, '+ Add seat').click();
-};
 /// What the server was asked to create, with each seat as its claim or `bot`,
 /// and whether to start it.
 async function created(stub: Stub) {
@@ -1005,12 +988,17 @@ async function created(stub: Stub) {
 test('inviting the first player creates the game in the same panel', async ({ page, stub }) => {
   await nameBot(stub);
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  // The two buttons that begin a game are the only ones.
+  await expect(page.locator('.games-panel-new-game').getByRole('button')).toHaveText([
+    'New Game',
+    'Bot Showdown!',
+  ]);
+  await expect(page.locator('body')).not.toContainText('Play ');
+  await button(page, 'New Game').click();
   await expect(roster(page)).toHaveCount(1);
   await expect(roster(page)).toContainText('Alice (you)');
-  await expect(panel(page).getByRole('button', { name: 'Invite', exact: true })).toHaveCount(0);
 
-  await addKind(page, 'engine');
+  await addSeat(page, 'bot');
   await expect(roster(page)).toHaveCount(2);
   await roster(page).nth(1).getByTitle('Move up').click();
   await expect(roster(page).nth(0)).toContainText('greedy-v1');
@@ -1022,7 +1010,7 @@ test('inviting the first player creates the game in the same panel', async ({ pa
   const mark = () =>
     panel(page).evaluate((shown) => {
       shown.setAttribute('data-same', '');
-      shown.querySelector('form')!.setAttribute('data-same', '');
+      for (const row of shown.querySelectorAll('form.add-seat')) row.setAttribute('data-same', '');
     });
   await mark();
   // Where the panel is in the list, however far the page has scrolled.
@@ -1036,7 +1024,7 @@ test('inviting the first player creates the game in the same panel', async ({ pa
   const terms = { variant: 'german', move_time_limit_seconds: 24 * 3600 };
   const game = waiting({ ...terms, seats: [BOT, OWN, BOB] });
   await stub.answer({ on: 'create', then: game });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(3);
   await expect(roster(page).nth(0)).toContainText('greedy-v1');
   await expect(roster(page).nth(1)).toContainText(/Alice.*\(you\)/);
@@ -1045,15 +1033,13 @@ test('inviting the first player creates the game in the same panel', async ({ pa
   expect(await created(stub)).toEqual([
     { seats: ['bot', 'creator', 'named Bob'], variant: 'german', hours: 24, start: false },
   ]);
-  await expect(line(page).getByRole('textbox')).toHaveValue('');
+  await expect(typedIn(page, 'named')).toHaveValue('');
 
-  await expect(edition(page)).toHaveCount(0);
-  await expect(hours(page)).toHaveCount(0);
-  await expect(panel(page)).toContainText('Edition: German');
-  await expect(panel(page)).toContainText('Time per move: 24 hours');
+  await expect(edition(page)).toHaveValue('german');
+  await expect(hours(page)).toHaveValue('24');
   await expect(page.locator('.game-row')).toHaveCount(0);
   const isSame = async () => {
-    await expect(page.locator('.game-builder[data-same] form[data-same]')).toHaveCount(1);
+    await expect(page.locator('.game-builder[data-same] form.add-seat[data-same]')).toHaveCount(5);
     expect(await place()).toEqual(before);
   };
   await isSame();
@@ -1062,12 +1048,12 @@ test('inviting the first player creates the game in the same panel', async ({ pa
     [
       'seat_added',
       [BOT, OWN, BOB, { id: 4, state: 'by_email', address: ADDRESS }],
-      () => invite(page, 'email', ADDRESS),
+      () => addSeat(page, 'email', ADDRESS),
     ],
     [
       'seat_added',
       [BOT, OWN, BOB, { id: 4, state: 'by_email', address: ADDRESS }, { id: 5, state: 'open' }],
-      () => invite(page, 'open'),
+      () => addSeat(page, 'open'),
     ],
     [
       'seats_swapped',
@@ -1117,17 +1103,17 @@ test('a game of bots exists only once it is started', async ({ page, stub }) => 
   await expect(page.locator('.rack-tile')).toHaveCount(4);
   await button(page, 'Bot Showdown!').click();
   await expect(roster(page)).toHaveCount(2);
-  await expect(button(page, 'Start')).toBeEnabled();
+  await expect(button(page, 'Start Game')).toBeEnabled();
   await roster(page).nth(0).getByRole('button', { name: 'Remove' }).click();
   await expect(roster(page)).toHaveCount(1);
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
   await expect(panel(page)).toContainText(TOO_FEW);
-  await addKind(page, 'engine');
+  await addSeat(page, 'bot');
   expect(await stub.said()).toEqual([]);
 
   const game = playing(waiting({ seats: [{ ...BOT, id: 1 }, BOT] }));
   await stub.answer({ on: 'create', then: game });
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect(panel(page)).toHaveCount(0);
   await expect(page.locator('.game-row-active')).toContainText('greedy-v1');
   await expect(page.locator('.game-row-active')).toContainText('Playing');
@@ -1139,7 +1125,7 @@ test('a game of bots exists only once it is started', async ({ page, stub }) => 
   // Leaving does not stop what was asked for, nor bring the player back.
   await button(page, 'Bot Showdown!').click();
   await stub.answer({ on: 'create', hold: true, then: { ...game, id: 'c' } });
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect.poll(() => stub.said()).toHaveLength(2);
   await listed(page, 'Dan').click();
   await expect(page.locator('.rack-tile')).toHaveCount(4);
@@ -1157,33 +1143,33 @@ test('a creator with no seat invites one player and then waits for a second', as
   stub,
 }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await roster(page).getByRole('button', { name: 'Remove' }).click();
   await expect(roster(page)).toHaveCount(0);
 
   const game = waiting({ seats: [BOB] });
   await stub.answer({ on: 'create', then: game });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(1);
   expect((await created(stub))[0].seats).toEqual(['named Bob']);
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
 
   const bob: Seat = { ...BOB, state: 'claimed' };
   await stub.put({ ...game, version: 2, seats: [bob] });
   await expect(roster(page)).toContainText('Joined');
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
   await expect(panel(page)).toContainText(TOO_FEW);
 
   const carol: Seat = { id: 4, state: 'by_name', player: 'carol' };
   await stub.answer({ on: 'seat_added', then: { ...game, version: 3, seats: [bob, carol] } });
-  await invite(page, 'named', 'Carol');
+  await addSeat(page, 'named', 'Carol');
   await expect(roster(page)).toHaveCount(2);
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
   const full: Game = { ...game, version: 4, seats: [bob, { ...carol, state: 'claimed' }] };
   await stub.put(full);
-  await expect(button(page, 'Start')).toBeEnabled();
+  await expect(button(page, 'Start Game')).toBeEnabled();
   await stub.answer({ on: 'start', then: playing(full) });
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect(panel(page)).toHaveCount(0);
   await expect(page.locator('.game-row-active')).toContainText('Bob vs Carol');
   await expect(page.locator('.board-panel')).toBeVisible();
@@ -1195,21 +1181,21 @@ test('a first invitation that is refused creates nothing and keeps the name', as
   stub,
 }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'New Custom Game...').click();
+  await button(page, 'New Game').click();
   const detail = "No player named 'Bpb'";
   await stub.answer({ on: 'create', refuse: { status: 404, reason: 'PLAYER_NOT_FOUND', detail } });
-  await invite(page, 'named', 'Bpb');
+  await addSeat(page, 'named', 'Bpb');
   await expect(problem(page)).toHaveText(detail);
-  await expect(line(page).getByRole('textbox')).toHaveValue('Bpb');
+  await expect(typedIn(page, 'named')).toHaveValue('Bpb');
   await expect(roster(page)).toHaveCount(1);
-  await expect(button(page, 'Cancel')).toBeEnabled();
+  await expect(button(page, 'Remove Game')).toBeEnabled();
   await edition(page).selectOption('german');
 
   await stub.answer({
     on: 'create',
     then: waiting({ variant: 'german', seats: [OWN, BOB] }),
   });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(2);
   await expect(problem(page)).toHaveCount(0);
   expect(await created(stub)).toEqual([
@@ -1218,22 +1204,23 @@ test('a first invitation that is refused creates nothing and keeps the name', as
   ]);
 });
 
-test('a new game nobody is invited to goes on cancel, logging out and closing the page', async ({
+test('a new game nobody is invited to goes on Remove Game, logging out and closing the page', async ({
   page,
   stub,
 }) => {
   await stub.put(other());
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
-  await line(page).getByRole('textbox').fill('Bob');
-  await button(page, 'Cancel').click();
+  await button(page, 'New Game').click();
+  await typedIn(page, 'named').fill('Bob');
+  await button(page, 'Remove Game').click();
   await expect(panel(page)).toHaveCount(0);
   await expect(page.locator('.game-row')).toHaveCount(1);
 
-  await button(page, 'Play Greedy Bot').click();
-  await expect(line(page).getByRole('textbox')).toHaveValue('');
+  await button(page, 'New Game').click();
+  await addSeat(page, 'bot');
+  await expect(typedIn(page, 'named')).toHaveValue('');
   await expect(roster(page)).toHaveCount(2);
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await expect(listed(page, NOT_SAVED)).toHaveCount(1);
   await logOut(page);
   await stub.signInHere(page, 'alice');
@@ -1241,14 +1228,19 @@ test('a new game nobody is invited to goes on cancel, logging out and closing th
   await expect(panel(page)).toHaveCount(0);
   expect(await stub.said()).toEqual([]);
 
-  await button(page, 'Play Friend').click();
-  await expect(panel(page).getByRole('button', { name: 'Abort game' })).toHaveCount(0);
+  await button(page, 'New Game').click();
+  const isWaiting = async () => {
+    await expect(panel(page).getByRole('button', { name: /Game$/ })).toHaveText([
+      'Start Game',
+      'Remove Game',
+    ]);
+  };
+  await isWaiting();
   await expect(panel(page).locator('.chat-input')).toHaveCount(0);
   await stub.answer({ on: 'create', then: waiting({ seats: [OWN, BOB] }) });
-  await invite(page, 'named', 'Bob');
-  await expect(panel(page).getByRole('button', { name: 'Abort game' })).toBeVisible();
+  await addSeat(page, 'named', 'Bob');
   await expect(panel(page).locator('.chat-input')).toBeVisible();
-  await expect(button(page, 'Cancel')).toHaveCount(0);
+  await isWaiting();
 
   // The game is an ordinary row once another is opened.
   await listed(page, 'Dan').click();
@@ -1258,8 +1250,9 @@ test('a new game nobody is invited to goes on cancel, logging out and closing th
   await expect(page.locator('.game-row-active')).toContainText('Bob');
   await expect(panel(page)).toHaveCount(0);
 
-  await button(page, 'Play Greedy Bot').click();
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
+  await addSeat(page, 'bot');
+  await button(page, 'New Game').click();
   await expect(page.locator('.game-row')).toHaveCount(3);
   const again = await comeBack(page, stub);
   await expect(again.locator('.game-row')).toHaveCount(2);
@@ -1274,24 +1267,27 @@ test('a first invitation is sent once, and answered late opens over nothing', as
 }) => {
   await stub.put(other());
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Greedy Bot').click();
+  await button(page, 'New Game').click();
+  await addSeat(page, 'bot');
   const game = waiting({ seats: [OWN, BOT, BOB] });
   await stub.answer({ on: 'create', hold: true, then: game });
-  await line(page).getByRole('textbox').fill('Bob');
-  await button(page, '+ Add seat').evaluate((add: HTMLButtonElement) => {
+  await typedIn(page, 'named').fill('Bob');
+  await addButton(page, 'named').evaluate((add: HTMLButtonElement) => {
     add.click();
     add.click();
   });
   // One create, and nothing to the other game, which is still the open one.
   await expect.poll(() => stub.said()).toEqual(['create']);
-  await expect(button(page, '+ Add seat')).toBeDisabled();
-  await line(page).getByRole('textbox').press('Enter');
-  await expect(button(page, 'Cancel')).toBeDisabled();
-  await expect(button(page, 'Start')).toBeDisabled();
+  for (const row of ['named', 'email', 'open', 'bot', 'own'] as const) {
+    await expect(addButton(page, row)).toBeDisabled();
+  }
+  await typedIn(page, 'named').press('Enter');
+  await expect(button(page, 'Remove Game')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
   await expect(edition(page)).toBeDisabled();
   await expect(hours(page)).toBeDisabled();
   for (const act of await roster(page).getByRole('button').all()) await expect(act).toBeDisabled();
-  await line(page).getByRole('textbox').fill('Carol');
+  await typedIn(page, 'named').fill('Carol');
 
   await page.locator('.game-row').click();
   await expect(panel(page)).toHaveCount(0);
@@ -1307,22 +1303,23 @@ test('a first invitation is sent once, and answered late opens over nothing', as
 
   // What was typed while the answer was awaited is still in the game's line.
   await listed(page, 'Bob').click();
-  await expect(page.getByPlaceholder('Player to invite')).toHaveValue('Carol');
+  await expect(typedIn(page, 'named')).toHaveValue('Carol');
 });
 
 test('a declined seat and a withdrawn one are told apart', async ({ page, stub }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Greedy Bot').click();
+  await button(page, 'New Game').click();
+  await addSeat(page, 'bot');
   await expect(roster(page).filter({ hasText: 'Joined' })).toHaveCount(2);
   const carol: Seat = { id: 4, state: 'by_name', player: 'carol' };
   const game = waiting({ seats: [OWN, BOT, BOB] });
   await stub.answer({ on: 'create', then: game });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(3);
   await stub.answer({ on: 'seat_added', then: { ...game, version: 2, seats: [...game.seats, carol] } });
-  await invite(page, 'named', 'Carol');
+  await addSeat(page, 'named', 'Carol');
   await expect(roster(page)).toHaveCount(4);
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
 
   const declined: Seat = { ...BOB, state: 'declined' };
   await stub.put({ ...game, version: 3, seats: [OWN, BOT, declined, carol] });
@@ -1337,25 +1334,25 @@ test('a declined seat and a withdrawn one are told apart', async ({ page, stub }
   await expect(roster(page).nth(2)).toContainText('Declined');
   await expect(roster(page).nth(2)).not.toContainText('Withdrawn');
   await expect(roster(page).filter({ hasText: 'Joined' })).toHaveCount(2);
-  await expect(button(page, 'Start')).toBeEnabled();
+  await expect(button(page, 'Start Game')).toBeEnabled();
 });
 
 test('a game whose only invited player declines stays', async ({ page, stub }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   const bob: Seat = { ...BOB, id: 2 };
   const game = waiting({ seats: [OWN, bob] });
   await stub.answer({ on: 'create', then: game });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(2);
 
   const declined: Seat = { ...bob, state: 'declined' };
   await stub.put({ ...game, version: 2, seats: [OWN, declined] });
   await expect(roster(page).nth(1)).toContainText('Declined');
-  await expect(button(page, 'Start')).toBeDisabled();
+  await expect(button(page, 'Start Game')).toBeDisabled();
   const carol: Seat = { id: 3, state: 'by_name', player: 'carol' };
   await stub.answer({ on: 'seat_added', then: { ...game, version: 3, seats: [OWN, declined, carol] } });
-  await invite(page, 'named', 'Carol');
+  await addSeat(page, 'named', 'Carol');
   await expect(roster(page)).toHaveCount(3);
   await expect(roster(page).nth(2)).toContainText('Invited');
   expect(await stub.said()).toEqual(['create', 'seat_added']);
@@ -1365,18 +1362,18 @@ test('a game whose only invited player declines stays', async ({ page, stub }) =
 
 test("the creator's own name is their own seat", async ({ page, stub }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await roster(page).getByRole('button', { name: 'Remove' }).click();
-  await invite(page, 'named', 'Alice');
+  await addSeat(page, 'named', 'Alice');
   await expect(roster(page)).toHaveCount(1);
   await expect(roster(page)).toContainText('Alice (you)');
-  await expect(line(page).getByRole('textbox')).toHaveValue('');
-  await invite(page, 'named', 'aLiCe');
+  await expect(typedIn(page, 'named')).toHaveValue('');
+  await addSeat(page, 'named', 'aLiCe');
   await expect(roster(page).filter({ hasText: '(you)' })).toHaveCount(2);
   expect(await stub.said()).toEqual([]);
 
   await stub.answer({ on: 'create', then: waiting({ seats: [OWN, { ...OWN, id: 2 }, BOB] }) });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(3);
   expect((await created(stub)).map(({ seats }) => seats)).toEqual([
     ['creator', 'named Alice', 'named Bob'],
@@ -1401,15 +1398,15 @@ test('a first invitation whose answer is lost is not sent again by itself', asyn
   stub,
 }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await stub.answer({ on: 'create', then: waiting({ seats: [OWN, BOB] }) });
   await loseAnswer(page);
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(problem(page)).toContainText('The invitation may have been sent');
   // The server answers again, and the list with it.
   await expect(listed(page, 'Bob')).toBeVisible();
   await expect(panel(page)).toBeVisible();
-  await expect(line(page).getByRole('textbox')).toHaveValue('Bob');
+  await expect(typedIn(page, 'named')).toHaveValue('Bob');
   await expect(problem(page)).toContainText('The invitation may have been sent');
   await expect(roster(page)).toHaveCount(1);
 
@@ -1419,7 +1416,7 @@ test('a first invitation whose answer is lost is not sent again by itself', asyn
   await expect(listed(page, NOT_SAVED)).toHaveCount(0);
   await listed(page, MAY_BE_SAVED).click();
   await expect(problem(page)).toContainText('The invitation may have been sent');
-  await button(page, 'Cancel').click();
+  await panel(page).getByRole('button', { name: 'Remove Game' }).click();
   await expect(page.locator('.game-row')).toHaveCount(1);
   expect(await stub.said()).toEqual(['create']);
 });
@@ -1430,22 +1427,22 @@ test('a first invitation that went wrong on the server may have been sent', asyn
 }) => {
   await stub.put(other());
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await stub.answer({
     on: 'create',
     refuse: { status: 500, reason: 'INTERNAL', detail: 'Something went wrong.' },
   });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(problem(page)).toContainText('Something went wrong.');
   await expect(problem(page)).toContainText('The invitation may have been sent');
-  await expect(line(page).getByRole('textbox')).toHaveValue('Bob');
+  await expect(typedIn(page, 'named')).toHaveValue('Bob');
   await listed(page, 'Dan').click();
   await expect(listed(page, MAY_BE_SAVED)).toHaveCount(1);
 });
 
 test('a first invitation the server was too busy for can be sent again', async ({ page, stub }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await stub.answer({
     on: 'create',
     refuse: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
@@ -1454,16 +1451,16 @@ test('a first invitation the server was too busy for can be sent again', async (
   page.on('request', (sent) => {
     if (sent.method() === 'GET' && /\/games$/.test(sent.url())) lists += 1;
   });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(problem(page)).toContainText('busy');
   await expect(problem(page)).toContainText('Try again');
   // Sooner than the list is read by itself.
   await expect.poll(() => lists, { timeout: 2_000 }).toBeGreaterThan(0);
   await expect(page.locator('.game-row')).toHaveCount(0);
-  await expect(line(page).getByRole('textbox')).toHaveValue('Bob');
+  await expect(typedIn(page, 'named')).toHaveValue('Bob');
 
   await stub.answer({ on: 'create', then: waiting({ seats: [OWN, BOB] }) });
-  await button(page, '+ Add seat').click();
+  await addButton(page, 'named').click();
   await expect(roster(page)).toHaveCount(2);
   await expect(problem(page)).toHaveCount(0);
   expect(await stub.said()).toEqual(['create', 'create']);
@@ -1476,11 +1473,11 @@ test('a start that fails saves nothing and can be pressed again', async ({ page,
   const startBusy = async () => {
     await button(page, 'Bot Showdown!').click();
     await stub.answer({ on: 'create', refuse });
-    await button(page, 'Start').click();
+    await button(page, 'Start Game').click();
     await expect(problem(page)).toContainText('busy');
     await expect(problem(page)).toContainText('Try again');
     await expect(roster(page)).toHaveCount(2);
-    await expect(button(page, 'Start')).toBeEnabled();
+    await expect(button(page, 'Start Game')).toBeEnabled();
     await expect(page.locator('.game-row')).toHaveCount(0);
   };
   await startBusy();
@@ -1493,7 +1490,7 @@ test('a start that fails saves nothing and can be pressed again', async ({ page,
   await startBusy();
   const game = playing(waiting({ seats: [{ ...BOT, id: 1 }, BOT] }));
   await stub.answer({ on: 'create', then: game });
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect(panel(page)).toHaveCount(0);
   await expect(page.locator('.game-row-active')).toContainText('Playing');
   expect(await stub.said()).toEqual(['create', 'create', 'create']);
@@ -1507,7 +1504,7 @@ test('a start whose answer is lost is not sent again by itself', async ({ page, 
   const game = playing(waiting({ seats: [{ ...BOT, id: 1 }, BOT] }));
   await stub.answer({ on: 'create', then: game });
   await loseAnswer(page);
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect(problem(page)).toContainText('The game may have been started');
   await expect(listed(page, 'Playing')).toBeVisible();
   await expect(panel(page)).toBeVisible();
@@ -1521,15 +1518,15 @@ test('a start whose answer is lost is not sent again by itself', async ({ page, 
 
 test('an open seat or an email can be the first to create the game', async ({ page, stub }) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Stranger').click();
+  await button(page, 'New Game').click();
   await stub.answer({ on: 'create', then: waiting({ seats: [OWN, { id: 2, state: 'open' }] }) });
-  await button(page, '+ Add seat').click();
+  await addSeat(page, 'open');
   await expect(roster(page).nth(1)).toContainText('Open seat');
 
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   const emailed: Seat = { id: 2, state: 'by_email', address: ADDRESS };
   await stub.answer({ on: 'create', then: waiting({ id: 'c', seats: [OWN, emailed] }) });
-  await invite(page, 'email', ADDRESS);
+  await addSeat(page, 'email', ADDRESS);
   await expect(roster(page).nth(1)).toContainText(ADDRESS);
   expect((await created(stub)).map(({ seats }) => seats)).toEqual([
     ['creator', 'open'],
@@ -1540,8 +1537,8 @@ test('an open seat or an email can be the first to create the game', async ({ pa
 test("a bot's name typed as a person's adds its seat and sends nothing", async ({ page, stub }) => {
   await nameBot(stub);
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
-  const typed = line(page).getByRole('textbox');
+  await button(page, 'New Game').click();
+  const typed = typedIn(page, 'named');
   await typed.fill('Greedy-v1 (bot)');
   // By the key: on a phone the names offered lie over the button.
   await typed.press('Enter');
@@ -1551,11 +1548,11 @@ test("a bot's name typed as a person's adds its seat and sends nothing", async (
   await expect(roster(page).nth(1)).toContainText('Joined');
   await expect(roster(page).nth(1).getByTitle('Bot')).toBeVisible();
   await expect(typed).toHaveValue('');
-  await expect(button(page, 'Cancel')).toBeVisible();
+  await expect(button(page, 'Remove Game')).toBeVisible();
   expect(await stub.said()).toEqual([]);
 
   await stub.answer({ on: 'create', then: playing(waiting({ seats: [OWN, BOT] })) });
-  await button(page, 'Start').click();
+  await button(page, 'Start Game').click();
   await expect(page.locator('.game-row-active')).toBeVisible();
   expect(await stub.said()).toEqual(['create']);
   expect((await created(stub)).map(({ seats, start }) => [...seats, start])).toEqual([
@@ -1568,27 +1565,26 @@ async function setUpTwo(page: Page) {
   await button(page, 'Bot Showdown!').click();
   await edition(page).selectOption('german');
   await hours(page).fill('24');
-  await line(page).getByRole('textbox').fill('Carol');
-  await button(page, 'Play Friend').click();
+  await typedIn(page, 'named').fill('Carol');
+  await button(page, 'New Game').click();
   await hours(page).fill('48');
-  await line(page).locator('select').selectOption('email');
-  await line(page).getByRole('textbox').fill(ADDRESS);
+  await typedIn(page, 'email').fill(ADDRESS);
 }
 async function isFirst(page: Page) {
   await expect(roster(page)).toHaveCount(2);
   await expect(roster(page).filter({ hasText: 'greedy-v1' })).toHaveCount(2);
   await expect(edition(page)).toHaveValue('german');
   await expect(hours(page)).toHaveValue('24');
-  await expect(line(page).locator('select')).toHaveValue('named');
-  await expect(line(page).getByRole('textbox')).toHaveValue('Carol');
+  await expect(typedIn(page, 'named')).toHaveValue('Carol');
+  await expect(typedIn(page, 'email')).toHaveValue('');
 }
 async function isSecond(page: Page) {
   await expect(roster(page)).toHaveCount(1);
   await expect(roster(page)).toContainText('Alice (you)');
   await expect(edition(page)).toHaveValue('official');
   await expect(hours(page)).toHaveValue('48');
-  await expect(line(page).locator('select')).toHaveValue('email');
-  await expect(line(page).getByRole('textbox')).toHaveValue(ADDRESS);
+  await expect(typedIn(page, 'named')).toHaveValue('');
+  await expect(typedIn(page, 'email')).toHaveValue(ADDRESS);
 }
 
 test('new games stay in the list while their player is logged in', async ({ page, stub }) => {
@@ -1628,8 +1624,8 @@ test('new games stay in the list while their player is logged in', async ({ page
   const carol: Seat = { id: 3, state: 'by_name', player: 'carol' };
   const seats = [{ ...BOT, id: 1 }, BOT, carol];
   await stub.answer({ on: 'create', then: waiting({ variant: 'german', seats }) });
-  await line(page).getByRole('textbox').press('Enter');
-  await expect(button(page, 'Cancel')).toHaveCount(0);
+  await typedIn(page, 'named').press('Enter');
+  await expect(roster(page)).toHaveCount(3);
   await expect(listed(page, NOT_SAVED)).toHaveCount(1);
   await own.click();
   await isSecond(page);
@@ -1640,21 +1636,21 @@ test('new games stay in the list while their player is logged in', async ({ page
 test('a refused first invitation is still there to come back to', async ({ page, stub }) => {
   await stub.put(other());
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   const detail = "No player named 'Bpb'";
   await stub.answer({
     on: 'create',
     hold: true,
     refuse: { status: 404, reason: 'PLAYER_NOT_FOUND', detail },
   });
-  await invite(page, 'named', 'Bpb');
+  await addSeat(page, 'named', 'Bpb');
   await expect.poll(() => stub.said()).toEqual(['create']);
   await listed(page, 'Dan').click();
   await stub.release('create');
   await expect(button(page, 'Refresh')).toBeEnabled();
   await listed(page, NOT_SAVED).click();
   await expect(problem(page)).toHaveText(detail);
-  await expect(line(page).getByRole('textbox')).toHaveValue('Bpb');
+  await expect(typedIn(page, 'named')).toHaveValue('Bpb');
   await expect(roster(page)).toHaveCount(1);
 });
 
@@ -1664,9 +1660,9 @@ test('a later invitation refused while another game is open says so on return', 
 }) => {
   await stub.put(other());
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await stub.answer({ on: 'create', then: waiting({ seats: [OWN, BOB] }) });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(2);
   const detail = "No player named 'Crl'";
   await stub.answer({
@@ -1674,14 +1670,14 @@ test('a later invitation refused while another game is open says so on return', 
     hold: true,
     refuse: { status: 404, reason: 'PLAYER_NOT_FOUND', detail },
   });
-  await invite(page, 'named', 'Crl');
+  await addSeat(page, 'named', 'Crl');
   await expect.poll(() => stub.said()).toEqual(['create', 'seat_added']);
   await listed(page, 'Dan').click();
   await expect(page.locator('.rack-tile')).toHaveCount(4);
   await listed(page, 'Bob').click();
   await stub.release('seat_added');
   await expect(page.locator('.add-seat-problem')).toHaveText(detail);
-  await expect(page.getByPlaceholder('Player to invite')).toHaveValue('Crl');
+  await expect(typedIn(page, 'named')).toHaveValue('Crl');
 });
 
 /// Alice's invitation to Carol, awaiting its answer in a game with Bob that has
@@ -1689,17 +1685,17 @@ test('a later invitation refused while another game is open says so on return', 
 const STARTED = 'The game has started';
 const inviteAndStartElsewhere = async (page: Page, stub: Stub) => {
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   const game = waiting({ seats: [OWN, BOB] });
   await stub.answer({ on: 'create', then: game });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page)).toHaveCount(2);
   await stub.answer({
     on: 'seat_added',
     hold: true,
     refuse: { status: 400, reason: 'GAME_NOT_WAITING', detail: STARTED },
   });
-  await invite(page, 'named', 'Carol');
+  await addSeat(page, 'named', 'Carol');
   await expect.poll(() => stub.said()).toEqual(['create', 'seat_added']);
   await stub.put(playing(game));
   await expect(page.locator('.rack-tile')).toHaveCount(3);
@@ -1800,9 +1796,9 @@ test('new games come back after a reload, for the same player only', async ({ pa
 test('a new game reloaded before its answer may have been saved', async ({ page, stub }) => {
   await stub.put(other());
   await stub.signIn(page, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await stub.answer({ on: 'create', hold: true, then: waiting({ seats: [OWN, BOB] }) });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect.poll(() => stub.said()).toEqual(['create']);
   // A reload may give up the request first, which is an answer lost like any
   // other. Kept as it is now, the game comes back still awaiting its answer.
@@ -1812,8 +1808,8 @@ test('a new game reloaded before its answer may have been saved', async ({ page,
   await page.addInitScript(([key, held]) => sessionStorage.setItem(key, held), [KEPT, kept!]);
   await page.reload();
   await expect(problem(page)).toContainText('The invitation may have been sent');
-  await expect(line(page).getByRole('textbox')).toHaveValue('Bob');
-  await expect(button(page, 'Cancel')).toBeEnabled();
+  await expect(typedIn(page, 'named')).toHaveValue('Bob');
+  await expect(button(page, 'Remove Game')).toBeEnabled();
   await listed(page, 'Dan').click();
   await expect(listed(page, MAY_BE_SAVED)).toHaveCount(1);
   await expect(listed(page, NOT_SAVED)).toHaveCount(0);
@@ -1830,7 +1826,7 @@ test('a player on two browsers has different new games and the same saved ones',
   const elsewhere = await browser.newContext();
   const second = await elsewhere.newPage();
   await stub.signIn(second, 'alice');
-  await button(page, 'Play Friend').click();
+  await button(page, 'New Game').click();
   await button(second, 'Bot Showdown!').click();
   const refresh = async (shown: Page) => {
     await button(shown, 'Refresh').click();
@@ -1844,7 +1840,7 @@ test('a player on two browsers has different new games and the same saved ones',
   await expect(roster(second)).toHaveCount(2);
 
   await stub.answer({ on: 'create', then: waiting({ seats: [OWN, BOB] }) });
-  await invite(page, 'named', 'Bob');
+  await addSeat(page, 'named', 'Bob');
   await expect(roster(page).nth(1)).toContainText('Bob');
   // In the panel of the one it was set up in, and nowhere else there.
   await expect(page.locator('.game-row')).toHaveCount(0);
@@ -1867,4 +1863,438 @@ test('a player on two browsers has different new games and the same saved ones',
   await expect(page.locator('.game-row')).toHaveCount(1);
   expect(await stub.said()).toEqual(['create']);
   await elsewhere.close();
+});
+
+// ----- changing the terms, and calling a game off (71-07) -----------------------
+
+/// Alice's game with Bob, who has joined.
+const joined = (over: Partial<Game> = {}): Game =>
+  waiting({ seats: [OWN, { ...BOB, state: 'claimed' }], ...over });
+const change = (page: Page) => button(page, 'Change');
+const terms = (page: Page) => ({
+  edition: page.locator('.games-panel-detail').getByLabel('Edition'),
+  hours: page.locator('.games-panel-detail').getByLabel('Time per move'),
+});
+const chat = (page: Page) => page.locator('.chat-message-body');
+const alert = (page: Page) => page.locator('.games-panel-detail').getByRole('alert');
+const idle = (page: Page) => expect(button(page, 'Refresh')).toBeEnabled();
+const DAY = 24 * 3600;
+
+/// Has the next message about a game lose its answer, after the server has
+/// taken it or before it reaches the server.
+async function loseMessage(page: Page, is_taken: boolean) {
+  await page.route(
+    /\/messages$/,
+    async (route) => {
+      if (is_taken) {
+        const { pathname } = new URL(route.request().url());
+        const taken = await route.fetch({ url: `${STUB_URL}${pathname}` });
+        expect(taken.status()).toBe(200);
+      }
+      await route.abort();
+    },
+    { times: 1 },
+  );
+}
+
+test('a creator changes the terms of a saved game by asking for it', async ({ page, stub }) => {
+  const game = joined({ move_time_limit_seconds: 3 * DAY });
+  await stub.put(game);
+  await stub.put({ ...other(), version: 1 });
+  await stub.signIn(page, 'alice');
+  await listed(page, 'Bob').click();
+  const { edition, hours } = terms(page);
+  await expect(edition).toHaveValue('official');
+  await expect(hours).toHaveValue('72');
+
+  const steps = [
+    {
+      control: edition,
+      from: 'official',
+      to: 'german',
+      reason: 'the edition',
+      message: { kind: 'edition_changed', variant: 'german' },
+      then: { ...game, version: 2, variant: 'german', messages: [{ edition: 'german' }] },
+      said: 'Edition changed to German',
+    },
+    {
+      control: hours,
+      from: '72',
+      to: '48',
+      reason: 'the time per move',
+      message: { kind: 'move_time_limit_changed', move_time_limit_seconds: 2 * DAY },
+      then: {
+        ...game,
+        version: 3,
+        variant: 'german',
+        move_time_limit_seconds: 2 * DAY,
+        messages: [{ edition: 'german' }, { move_time_limit_seconds: 2 * DAY }],
+      },
+      said: 'Time limit changed to 2 days',
+    },
+  ];
+  for (const [i, { control, from, to, reason, message, then, said }] of steps.entries()) {
+    const set = (value: string) =>
+      control === edition ? control.selectOption(value) : control.fill(value);
+    await expect(change(page)).toHaveCount(0);
+    await expect(button(page, 'Start Game')).toBeEnabled();
+    await set(to);
+    await expect(change(page)).toHaveCount(1);
+    await expect(button(page, 'Start Game')).toBeDisabled();
+    await expect(page.locator('.games-panel-detail')).toContainText(
+      `Change ${reason}, or put it back, before you start`,
+    );
+    await set(from);
+    await expect(change(page)).toHaveCount(0);
+    await expect(button(page, 'Start Game')).toBeEnabled();
+    expect(await stub.said()).toHaveLength(i);
+
+    await set(to);
+    await stub.answer({ on: message.kind, then });
+    await change(page).click();
+    await expect(change(page)).toHaveCount(0);
+    await expect(control).toHaveValue(to);
+    await expect(chat(page).first()).toHaveText(said);
+    await expect(row(page, 'Bob')).toContainText('Joined');
+    await expect(button(page, 'Start Game')).toBeEnabled();
+    expect((await stub.log()).messages.map(({ message }) => message)[i]).toEqual(message);
+  }
+  // The game says it, and nobody else.
+  await expect(page.locator('.chat-message-sender')).toHaveCount(0);
+  await expect(page.locator('.chat-message-unread')).toHaveCount(0);
+
+  await hours.fill('1');
+  await expect(change(page)).toHaveCount(1);
+  await listed(page, 'Dan').click();
+  await expect(page.locator('.rack-tile')).toHaveCount(4);
+  await expect(page.locator('.game-row-unread-mail')).toHaveCount(0);
+  await listed(page, 'Bob').click();
+  await expect(hours).toHaveValue('48');
+  await expect(change(page)).toHaveCount(0);
+  expect(await stub.said()).toHaveLength(2);
+});
+
+for (const state of ['claimed', 'by_name'] as const) {
+  const who = state === 'claimed' ? 'a joined player' : 'an invitee';
+
+  test(`${who} sees the terms and each change, and changes none`, async ({ page, stub }) => {
+    const game = waiting({
+      seats: [OWN, { ...BOB, state }],
+      move_time_limit_seconds: 5 * 3600,
+    });
+    const elsewhere: Game = {
+      ...other(),
+      creator: 'dan',
+      seats: [
+        { id: 1, state: 'playing', player: 'dan', rack: 'EEEE' },
+        { id: 2, state: 'playing', player: 'bob', rack: 'CATS' },
+      ],
+    };
+    await stub.put(game);
+    await stub.put(elsewhere);
+    await stub.signIn(page, 'bob');
+    await listed(page, 'Alice').click();
+    const detail = page.locator('.games-panel-detail');
+    await expect(detail).toContainText('Edition: English (International)');
+    await expect(detail).toContainText('Time per move: 5 hours');
+    for (const control of Object.values(terms(page))) await expect(control).toHaveCount(0);
+    for (const name of ['Change', 'Start Game', 'Remove Game', 'Abort Game']) {
+      await expect(button(page, name)).toHaveCount(0);
+    }
+    await expect(page.locator('.add-seat')).toHaveCount(0);
+
+    const german: Game = {
+      ...game,
+      version: 2,
+      variant: 'german',
+      messages: [{ edition: 'german' }],
+    };
+    await stub.put(german);
+    await expect(detail).toContainText('Edition: German');
+    await expect(chat(page)).toHaveText(['Edition changed to German']);
+    await expect(page.locator('.chat-message-unread')).toHaveCount(1);
+
+    await listed(page, 'Dan').click();
+    await expect(page.locator('.rack-tile')).toHaveCount(4);
+    const limited: Game = {
+      ...german,
+      version: 3,
+      move_time_limit_seconds: DAY,
+      messages: [{ edition: 'german' }, { move_time_limit_seconds: DAY }],
+    };
+    await stub.put(limited);
+    await button(page, 'Refresh').click();
+    await expect(listed(page, 'Alice').locator('.game-row-unread-mail')).toHaveCount(1);
+    await listed(page, 'Alice').click();
+    await expect(detail).toContainText('Time per move: 1 day');
+    await expect(chat(page).first()).toHaveText('Time limit changed to 1 day');
+    if (state === 'by_name') return;
+
+    await stub.answer({
+      on: 'seat_withdrawn',
+      then: { ...limited, version: 4, seats: [OWN, { id: 3, state: 'withdrawn' }] },
+    });
+    await button(page, 'Withdraw').click();
+    await button(page, 'Confirm').click();
+    await expect(listed(page, 'Alice')).toHaveCount(0);
+    expect(await stub.said()).toEqual(['seat_withdrawn']);
+  });
+}
+
+test('a change of terms that is refused or lost shows what the game has', async ({
+  page,
+  stub,
+}) => {
+  await stub.put(joined());
+  await stub.signIn(page, 'alice');
+  const { edition } = terms(page);
+  await expect(edition).toHaveValue('official');
+  const ask = async () => {
+    await edition.selectOption('german');
+    await change(page).click();
+  };
+  const detail = 'That edition is not offered.';
+  await stub.answer({
+    on: 'edition_changed',
+    refuse: { status: 400, reason: 'UNKNOWN_VARIANT', detail },
+  });
+  await ask();
+  await expect(alert(page)).toHaveText(detail);
+  await expect(edition).toHaveValue('official');
+  await expect(change(page)).toHaveCount(0);
+
+  // What the game has, though this page was never sent it.
+  await page.routeWebSocket(/.*/, () => {});
+  await page.reload();
+  await expect(edition).toHaveValue('official');
+  let version = 1;
+  const reads = async (act: () => Promise<void>) => {
+    version += 1;
+    const messages = [{ player: 'bob', body: `Bob ${version}` }];
+    await stub.put({ ...joined(), version, messages });
+    await act();
+    await expect(chat(page)).toHaveText([`Bob ${version}`]);
+  };
+  await reads(async () => {
+    await stub.answer({
+      on: 'edition_changed',
+      refuse: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
+    });
+    await ask();
+    await expect(alert(page)).toContainText('busy');
+  });
+  await expect(edition).toHaveValue('official');
+
+  await reads(async () => {
+    await loseMessage(page, false);
+    await ask();
+    await expect(alert(page)).toBeVisible();
+  });
+  await expect(edition).toHaveValue('official');
+  await expect(change(page)).toHaveCount(0);
+  await idle(page);
+
+  await loseMessage(page, true);
+  const german = joined({ variant: 'german', version: 9, messages: [{ edition: 'german' }] });
+  await stub.answer({ on: 'edition_changed', then: german });
+  await ask();
+  await expect(chat(page)).toHaveText(['Edition changed to German']);
+  await expect(edition).toHaveValue('german');
+  await expect(change(page)).toHaveCount(0);
+  await expect(alert(page)).toHaveCount(0);
+  await idle(page);
+  expect(await stub.said()).toEqual(Array(3).fill('edition_changed'));
+});
+
+for (const state of ['by_name', 'claimed'] as const) {
+  const who = state === 'claimed' ? 'a player who joined' : 'nobody yet joined';
+
+  test(`a creator calls off a saved game with ${who}, once asked`, async ({ page, stub }) => {
+    const game = waiting({ seats: [OWN, { ...BOB, state }] });
+    await stub.put(game);
+    await stub.signIn(page, 'alice');
+    await button(page, 'Remove Game').click();
+    const question = page.getByRole('dialog');
+    await expect(question).toContainText('called off for everyone invited');
+    await expect(question).toContainText("can't be undone");
+    // Over the whole page, and so on the screen however far that is scrolled.
+    const covered = await page
+      .locator('.modal-backdrop')
+      .evaluate((shown) => shown.getBoundingClientRect().toJSON());
+    const { width, height } = page.viewportSize()!;
+    expect([covered.top, covered.left]).toEqual([0, 0]);
+    expect([covered.width, covered.height]).toEqual([width, height]);
+    await question.getByRole('button', { name: 'Cancel' }).click();
+    await expect(question).toHaveCount(0);
+    expect(await stub.said()).toEqual([]);
+
+    const callOff = async () => {
+      await button(page, 'Remove Game').click();
+      await question.getByRole('button', { name: 'Remove Game' }).click();
+    };
+    await stub.answer({
+      on: 'call_off',
+      refuse: { status: 503, reason: 'SERVICE_BUSY', detail: 'Busy.' },
+    });
+    await callOff();
+    await expect(page.locator('body')).toContainText('The server is busy');
+    await expect(row(page, 'Bob')).toBeVisible();
+    await expect(page.locator('.game-row')).toHaveCount(1);
+
+    const seats: Seat[] = [OWN, state === 'claimed' ? { ...BOB, state } : { id: 3, state: 'withdrawn' }];
+    await stub.answer({
+      on: 'call_off',
+      then: { ...game, status: 'aborted', version: 2, seats },
+      unlist: true,
+    });
+    await callOff();
+    await expect(page.locator('.game-row')).toHaveCount(0);
+    await expect(page.locator('.player-table')).toHaveCount(0);
+    await expect(page.locator('.error-banner')).toHaveCount(0);
+    expect(await stub.said()).toEqual(['call_off', 'call_off']);
+  });
+
+  test(`a call-off whose answer is lost is looked up, with ${who}`, async ({ page, stub }) => {
+    const game = waiting({ seats: [OWN, { ...BOB, state }] });
+    await stub.put(game);
+    await stub.signIn(page, 'alice');
+    const callOff = async () => {
+      await button(page, 'Remove Game').click();
+      await page.getByRole('dialog').getByRole('button', { name: 'Remove Game' }).click();
+    };
+    await loseMessage(page, false);
+    await callOff();
+    await idle(page);
+    await expect(page.locator('.game-row')).toHaveCount(1);
+    await expect(button(page, 'Remove Game')).toBeEnabled();
+    expect(await stub.said()).toEqual([]);
+
+    await loseMessage(page, true);
+    await stub.answer({
+      on: 'call_off',
+      then: { ...game, status: 'aborted', version: 2 },
+      unlist: true,
+    });
+    await callOff();
+    await expect(page.locator('.game-row')).toHaveCount(0);
+    await expect(page.locator('.player-table')).toHaveCount(0);
+    expect(await stub.said()).toEqual(['call_off']);
+  });
+}
+
+test('a call-off refused because the game has started shows it in play', async ({ page, stub }) => {
+  await stub.put(joined());
+  await page.routeWebSocket(/.*/, () => {});
+  await stub.signIn(page, 'alice');
+  await button(page, 'Remove Game').click();
+  // It is started in another tab, which this page is not told of.
+  await stub.put(playing(joined()));
+  const detail = 'This game has already started.';
+  await stub.answer({ on: 'call_off', refuse: { status: 400, reason: 'GAME_NOT_WAITING', detail } });
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove Game' }).click();
+  await expect(page.locator('body')).toContainText(detail);
+  await expect(page.locator('.rack-tile')).toHaveCount(3);
+  await expect(button(page, 'Abort Game')).toBeEnabled();
+  await expect(button(page, 'Remove Game')).toHaveCount(0);
+  await expect(page.locator('.game-row-active')).toContainText('Playing');
+});
+
+for (const player of ['alice', 'bob']) {
+  test(`a game that never started is called off and one played is aborted, to ${player}`, async ({
+    page,
+    stub,
+  }) => {
+    const ended = (of: Game, version: number): Game => ({ ...of, status: 'aborted', version });
+    const played = playing(joined());
+    const left = played.seats.map((seat) => ({ ...seat, state: 'departed' as const }));
+    await stub.put(joined());
+    await stub.signIn(page, player);
+    const badge = page.locator('.game-row .game-status-badge');
+    for (const [game, label, result] of [
+      [ended(joined(), 2), 'Called off', 'Game called off.'],
+      [ended(played, 3), 'Aborted', 'Game aborted.'],
+      [ended({ ...played, seats: left }, 4), 'Aborted', 'Game aborted.'],
+      [ended(joined(), 5), 'Called off', 'Game called off.'],
+    ] as const) {
+      await stub.put(game);
+      await expect(page.locator('body')).toContainText(result);
+      await button(page, 'Refresh').click();
+      await expect(badge).toHaveText(label);
+      await expect(page.getByRole('button', { name: /^(Start Game|Abort Game|Accept|Withdraw)$/ })).toHaveCount(
+        0,
+      );
+      await expect(page.locator('.add-seat')).toHaveCount(0);
+    }
+    await stub.answer({ on: 'hide', unlist: true });
+    await button(page, 'Remove Game').click();
+    await expect(page.locator('.game-row')).toHaveCount(0);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    expect(await stub.said()).toEqual(['hide']);
+  });
+}
+
+test('each row that adds a seat keeps its own text and refusal', async ({ page, stub }) => {
+  await stub.signIn(page, 'alice');
+  await button(page, 'New Game').click();
+  const [name, address] = [typedIn(page, 'named'), typedIn(page, 'email')];
+  await address.fill(ADDRESS);
+  const game = waiting({ seats: [OWN, BOB] });
+  await stub.answer({ on: 'create', then: game });
+  await addSeat(page, 'named', 'Bob');
+  await expect(roster(page)).toHaveCount(2);
+  await expect(name).toHaveValue('');
+  await expect(address).toHaveValue(ADDRESS);
+
+  const detail = "No player named 'Crl'";
+  await stub.answer({ on: 'seat_added', refuse: { status: 404, reason: 'PLAYER_NOT_FOUND', detail } });
+  await addSeat(page, 'named', 'Crl');
+  await expect(addRow(page, 'named').getByRole('alert')).toHaveText(detail);
+  await expect(problem(page)).toHaveCount(1);
+  await expect(address).toHaveValue(ADDRESS);
+
+  const seats: Seat[] = [...game.seats];
+  let version = 1;
+  const adds = async (seat: Seat, act: () => Promise<void>) => {
+    seats.push(seat);
+    version += 1;
+    await stub.answer({ on: 'seat_added', then: { ...game, version, seats: [...seats] } });
+    await act();
+    await expect(roster(page)).toHaveCount(seats.length);
+    await idle(page);
+  };
+  await adds({ id: 4, state: 'by_email', address: ADDRESS }, () => address.press('Enter'));
+  await expect(address).toHaveValue('');
+  await expect(name).toHaveValue('Crl');
+  await expect(problem(page)).toHaveText([detail]);
+
+  await adds({ id: 5, state: 'open' }, () => addSeat(page, 'open'));
+  await addRow(page, 'bot').getByRole('combobox').selectOption({ label: 'Steady (bot)' });
+  await adds({ id: 6, state: 'claimed', player: 'greedy' }, () => addSeat(page, 'bot'));
+  await adds({ ...OWN, id: 7 }, () => addSeat(page, 'own'));
+  const sent = (await stub.log()).messages.slice(1).map(({ message }) => message?.seat);
+  expect(sent).toEqual([
+    { kind: 'by_name', display_name: 'Crl' },
+    { kind: 'by_email', email: ADDRESS },
+    { kind: 'open' },
+    { kind: 'bot', player_id: 'steady-v2' },
+    { kind: 'own' },
+  ]);
+
+  // Each on one line, with nothing beyond the page's edge.
+  for (const kind of ['email', 'open', 'bot', 'own', 'named'] as const) {
+    const line = (await addRow(page, kind).boundingBox())!;
+    const press = (await addButton(page, kind).boundingBox())!;
+    const [control] = await addRow(page, kind)
+      .locator('input, select, .add-seat-label')
+      .evaluateAll((all) => all.map((one) => one.getBoundingClientRect().toJSON()));
+    const middle = (box: { y: number; height: number }) => box.y + box.height / 2;
+    expect(Math.abs(middle(control) - middle(press)), kind).toBeLessThan(4);
+    expect(control.x + control.width, kind).toBeLessThanOrEqual(press.x);
+    expect(press.x + press.width, kind).toBeLessThanOrEqual(line.x + line.width + 1);
+  }
+  const wide = await page.evaluate(() => {
+    const { scrollWidth, clientWidth } = document.documentElement;
+    return scrollWidth - clientWidth;
+  });
+  expect(wide).toBeLessThanOrEqual(0);
 });

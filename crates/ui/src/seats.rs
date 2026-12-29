@@ -13,9 +13,12 @@ use api::game::{
 };
 use api::settings::MINIMUM_SEATS;
 use game_wire::{
-    GameId, GameMessage, GameStatus, GameView, Invitation, MoveKind, MoveRecord, PlayerId, SeatId,
-    SeatRack, SeatState, SeatView,
+    ChatContent, GameId, GameMessage, GameStatus, GameView, Invitation, MoveKind, MoveRecord,
+    PlayerId, SeatId, SeatRack, SeatState, SeatView,
 };
+
+use crate::edition_label::edition_label;
+use crate::time_format::time_limit_label;
 
 const OPEN_SEAT_NAME: &str = "Open seat";
 const EMAIL_SEAT_NAME: &str = "Invited by email";
@@ -355,6 +358,105 @@ pub fn hide_messages(view: &GameView, viewer: &PlayerId) -> Vec<GameMessage> {
         .collect()
 }
 
+/// Whether all the player has in the game is an invitation still to answer.
+pub fn is_only_invited(view: &GameView, viewer: Option<&PlayerId>) -> bool {
+    let seats = seats_of(view);
+    viewer != Some(&view.creator)
+        && seats.iter().any(|seat| seat.invites(viewer))
+        && !seats.iter().any(|seat| seat.is_held_by(viewer))
+}
+
+/// What may be done to a whole game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameButton {
+    Start,
+    /// *Remove Game* before the start.
+    CallOff,
+    Abort,
+    /// *Remove Game* once the player is done with it.
+    Hide,
+}
+
+/// The buttons a player is shown for a game (71-07, *Setting up a game*).
+pub fn game_buttons(view: &GameView, viewer: &PlayerId) -> Vec<GameButton> {
+    match view.status {
+        GameStatus::Waiting if view.creator == *viewer => {
+            vec![GameButton::Start, GameButton::CallOff]
+        }
+        GameStatus::Active if view.creator == *viewer => vec![GameButton::Abort],
+        _ if hide_messages(view, viewer).is_empty() => Vec::new(),
+        _ => vec![GameButton::Hide],
+    }
+}
+
+/// What a player may do about one seat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeatOffers {
+    pub accept: bool,
+    pub decline: bool,
+    /// The creator takes the seat out, their own included.
+    pub remove: bool,
+    pub withdraw: bool,
+    pub force_resign: bool,
+}
+
+pub fn seat_offers(
+    seat: &SeatRow,
+    status: GameStatus,
+    viewer: Option<&PlayerId>,
+    is_creator: bool,
+) -> SeatOffers {
+    let is_theirs = seat.is_held_by(viewer);
+    match status {
+        GameStatus::Waiting => {
+            let is_invited = seat.invites(viewer);
+            // The creator adds a seat of their own rather than taking an open one.
+            let is_open = viewer.is_some() && !is_creator && seat.standing == Standing::Open;
+            SeatOffers {
+                accept: is_invited || is_open,
+                decline: is_invited,
+                remove: is_creator && !seat.is_spent(),
+                withdraw: is_theirs && !is_creator,
+                force_resign: false,
+            }
+        }
+        GameStatus::Active => SeatOffers {
+            force_resign: is_creator && !is_theirs && seat.standing == Standing::Playing,
+            ..SeatOffers::default()
+        },
+        GameStatus::Finished | GameStatus::Aborted => SeatOffers::default(),
+    }
+}
+
+/// How a game that was ended without a result is named, which the status alone
+/// does not say: the start drops every seat that is not then played, so one with
+/// none that was played never started (GAME-1).
+pub fn aborted_label(seats: &[SeatRow]) -> &'static str {
+    let was_played =
+        |seat: &SeatRow| matches!(seat.standing, Standing::Playing | Standing::Departed);
+    if seats.iter().any(was_played) {
+        "Aborted"
+    } else {
+        "Called off"
+    }
+}
+
+/// An entry of the chat from the game itself, or `None` for one that is not.
+pub fn said_by_the_game(content: &ChatContent) -> Option<String> {
+    match content {
+        ChatContent::EditionChanged { variant } => {
+            Some(format!("Edition changed to {}", edition_label(variant)))
+        }
+        ChatContent::MoveTimeLimitChanged {
+            move_time_limit_seconds,
+        } => Some(format!(
+            "Time limit changed to {}",
+            time_limit_label(*move_time_limit_seconds)
+        )),
+        ChatContent::Posted { .. } | ChatContent::Unknown => None,
+    }
+}
+
 // ----- the list -------------------------------------------------------------
 
 /// One game in the player's list.
@@ -664,6 +766,160 @@ mod tests {
             [],
             "a creator stays to the end"
         );
+    }
+
+    /// 71-07's table of buttons, for everybody who may be shown a game.
+    #[test]
+    fn the_buttons_say_what_may_be_done_to_the_game_now() {
+        use GameButton::{Abort, CallOff, Hide, Start};
+        let left = |number, who| {
+            let state = SeatState::Departed {
+                score: 0,
+                how: Departure::Resigned,
+            };
+            seat(number, Some(who), state)
+        };
+        // Bob is invited, Alice and the bot have joined, and Dan made the game
+        // and holds no seat.
+        let mut waiting = waiting();
+        waiting.creator = player("dan");
+        let mut in_play = view("g", 1);
+        in_play.creator = player("dan");
+        in_play.seats.push(left(2, "carol"));
+        let ended = |status, of: &GameView| GameView {
+            status,
+            ..of.clone()
+        };
+        let none: &[GameButton] = &[];
+        for (game, who, expected) in [
+            (&waiting, "dan", &[Start, CallOff][..]),
+            (&waiting, ALICE, none),
+            (&waiting, "bob", none),
+            (&in_play, "dan", &[Abort]),
+            (&in_play, ALICE, none),
+            (&in_play, "carol", &[Hide]),
+            (&ended(GameStatus::Finished, &in_play), "dan", &[Hide]),
+            (&ended(GameStatus::Finished, &in_play), ALICE, &[Hide]),
+            (&ended(GameStatus::Finished, &in_play), "carol", &[Hide]),
+            (&ended(GameStatus::Aborted, &in_play), "dan", &[Hide]),
+            (&ended(GameStatus::Aborted, &in_play), ALICE, &[Hide]),
+            (&ended(GameStatus::Aborted, &waiting), "dan", &[Hide]),
+            (&ended(GameStatus::Aborted, &waiting), ALICE, &[Hide]),
+        ] {
+            assert_eq!(
+                game_buttons(game, &player(who)),
+                expected,
+                "{who} of a game {:?}",
+                game.status
+            );
+        }
+        // The creator's are the same with a seat, and with one that has left.
+        for seats in [
+            vec![playing(0, "dan", SeatRack::Hidden(7))],
+            vec![left(0, "dan")],
+        ] {
+            in_play.seats = seats;
+            assert_eq!(game_buttons(&in_play, &player("dan")), [Abort]);
+        }
+        waiting.creator = player(ALICE);
+        assert_eq!(game_buttons(&waiting, &player(ALICE)), [Start, CallOff]);
+    }
+
+    #[test]
+    fn a_seat_is_offered_only_what_the_player_may_do_about_it() {
+        let game = waiting();
+        let rows = seats_of(&game);
+        let offered = |status, who: &str, is_creator, of: fn(SeatOffers) -> bool| -> Vec<u8> {
+            let who = player(who);
+            rows.iter()
+                .filter(|row| of(seat_offers(row, status, Some(&who), is_creator)))
+                .map(|row| row.number)
+                .collect()
+        };
+        let none = [0u8; 0];
+        let waiting = GameStatus::Waiting;
+        // Bob is asked by name, and may take the open seat as anybody may.
+        assert_eq!(offered(waiting, "bob", false, |o| o.accept), [2, 5]);
+        assert_eq!(offered(waiting, "bob", false, |o| o.decline), [2]);
+        assert_eq!(offered(waiting, "bob", false, |o| o.withdraw), none);
+        assert_eq!(offered(waiting, ALICE, false, |o| o.withdraw), [0]);
+        assert_eq!(offered(waiting, ALICE, false, |o| o.remove), none);
+        // The creator removes any seat not already spent, their own too.
+        assert_eq!(offered(waiting, ALICE, true, |o| o.accept), none);
+        assert_eq!(offered(waiting, ALICE, true, |o| o.withdraw), none);
+        assert_eq!(
+            offered(waiting, ALICE, true, |o| o.remove),
+            [0, 1, 2, 3, 4, 5]
+        );
+        // Called off, nothing is left to answer.
+        for who in ["bob", ALICE] {
+            for is_creator in [false, true] {
+                let any = |o| o != SeatOffers::default();
+                assert_eq!(offered(GameStatus::Aborted, who, is_creator, any), none);
+            }
+        }
+        for row in seats_of(&view("g", 1)) {
+            let of = |is_creator| {
+                seat_offers(&row, GameStatus::Active, Some(&player(ALICE)), is_creator).force_resign
+            };
+            assert_eq!((of(true), of(false)), (row.number == 1, false));
+        }
+    }
+
+    #[test]
+    fn a_game_that_never_started_was_called_off_and_one_played_was_aborted() {
+        let mut played = view("g", 1);
+        assert_eq!(aborted_label(&seats_of(&played)), "Aborted");
+        for seat in &mut played.seats {
+            seat.state = SeatState::Departed {
+                score: 3,
+                how: Departure::TimedOut,
+            };
+        }
+        assert_eq!(aborted_label(&seats_of(&played)), "Aborted");
+        assert_eq!(aborted_label(&seats_of(&waiting())), "Called off");
+        assert_eq!(aborted_label(&[]), "Called off");
+    }
+
+    #[test]
+    fn a_change_of_terms_is_said_in_words_and_nothing_else_is_the_games_own() {
+        let edition = ChatContent::EditionChanged {
+            variant: "north_american".to_string(),
+        };
+        let limit = ChatContent::MoveTimeLimitChanged {
+            move_time_limit_seconds: 2 * 24 * 3600,
+        };
+        assert_eq!(
+            said_by_the_game(&edition),
+            Some(format!(
+                "Edition changed to {}",
+                edition_label("north_american")
+            ))
+        );
+        assert_eq!(
+            said_by_the_game(&limit).as_deref(),
+            Some("Time limit changed to 2 days")
+        );
+        let posted = ChatContent::Posted {
+            player: player(ALICE),
+            body: "hi".to_string(),
+        };
+        for entry in [posted, ChatContent::Unknown] {
+            assert_eq!(said_by_the_game(&entry), None);
+        }
+    }
+
+    #[test]
+    fn a_player_only_invited_holds_no_seat_and_did_not_make_the_game() {
+        let mut game = waiting();
+        assert!(is_only_invited(&game, Some(&player("bob"))));
+        assert!(!is_only_invited(&game, Some(&player(ALICE))));
+        assert!(!is_only_invited(&game, None));
+        game.creator = player("bob");
+        assert!(!is_only_invited(&game, Some(&player("bob"))));
+        game.creator = player("dan");
+        game.seats.push(seat(9, Some("bob"), SeatState::Claimed));
+        assert!(!is_only_invited(&game, Some(&player("bob"))));
     }
 
     /// GAME-15's *member*, for each way there is of being one.

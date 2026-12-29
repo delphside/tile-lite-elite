@@ -1,6 +1,6 @@
 //! A new game from its button to its start (71-07, *Setting up a game*): the
 //! seats and terms held in the page until the first invitation or the start
-//! creates it, and the line that adds a seat.
+//! creates it, and the rows that add a seat.
 
 use api::settings::{
     DEFAULT_MOVE_TIME_LIMIT_SECONDS, MAX_MOVE_TIME_LIMIT_SECONDS, MIN_MOVE_TIME_LIMIT_SECONDS,
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::seats::{SeatRow, Standing, bot_name};
 
-/// The engine whose bot every bot seat asks for.
+/// The engine whose bot is offered where the server's list of them has not come.
 pub(crate) const DEFAULT_ENGINE_ID: &str = "greedy-v1";
 
 const DEFAULT_EDITION: &str = "official";
@@ -32,6 +32,13 @@ pub fn hours_allowed() -> (u32, u32) {
     )
 }
 
+/// The hours typed, or `None` where they are not a limit the server would take.
+pub fn hours_typed(typed: &str) -> Option<u32> {
+    let (least, most) = hours_allowed();
+    let hours = typed.trim().parse().ok()?;
+    (least..=most).contains(&hours).then_some(hours)
+}
+
 /// Why nobody can say whether a new game was created.
 pub(crate) const ANSWER_LOST: &str = "The server's answer was lost.";
 
@@ -42,7 +49,7 @@ pub enum Stage {
     Local,
     /// The server has been asked to create it, and to start it too or to invite
     /// somebody, and has not answered.
-    Sending { is_starting: bool },
+    Sending(Asked),
     /// It exists, and its state is the server's.
     #[serde(skip)]
     Created(GameId),
@@ -52,7 +59,8 @@ pub enum Stage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LocalSeat {
     Own,
-    Bot,
+    /// A bot by its engine.
+    Bot(String),
     /// A bot by its account's name, as typed. Only the server knows whether
     /// there is such a bot, and says so when the game is created.
     BotNamed(String),
@@ -68,20 +76,20 @@ pub struct NewGame {
     /// The text in the box rather than a parsed number, so that what is shown
     /// is always what will be sent.
     pub hours: String,
-    /// The line that adds a seat to it.
-    pub line: AddLine,
+    /// The rows that add a seat to it.
+    pub rows: AddRows,
     /// An answer about it was lost, so the server may have saved it.
     pub may_be_saved: bool,
 }
 
 impl NewGame {
-    pub fn new(seats: &[LocalSeat], adding: AddedSeat) -> Self {
+    pub fn new(seats: &[LocalSeat]) -> Self {
         let mut game = Self {
             stage: Stage::Local,
             seats: Vec::new(),
             edition: DEFAULT_EDITION.to_string(),
             hours: hours_from_seconds(DEFAULT_MOVE_TIME_LIMIT_SECONDS).to_string(),
-            line: AddLine::of(adding),
+            rows: AddRows::default(),
             may_be_saved: false,
         };
         for seat in seats {
@@ -101,17 +109,15 @@ impl NewGame {
 
     /// Its creation was asked for and nobody can say whether it was done, so it
     /// may exist. It is not asked for again until the player does.
-    pub fn may_have_been_created(&mut self, why: &str, was_starting: bool) {
-        let done = if was_starting {
-            "The game may have been started"
-        } else {
-            "The invitation may have been sent"
+    pub fn may_have_been_created(&mut self, why: &str, asked: Asked) {
+        let done = match asked {
+            Asked::Start => "The game may have been started",
+            Asked::Seat(_) => "The invitation may have been sent",
         };
         self.stage = Stage::Local;
         self.may_be_saved = true;
-        self.line.problem = Some(format!(
-            "{why} {done}: look for the game in your list before you try again."
-        ));
+        let problem = format!("{why} {done}: look for the game in your list before you try again.");
+        self.rows.set_problem(asked, Some(problem));
     }
 
     pub fn swap(&mut self, a: SeatId, b: SeatId) {
@@ -123,7 +129,7 @@ impl NewGame {
 
     /// The seats as the roster shows them, which is as it will show them once
     /// the game exists.
-    pub fn rows(&self, creator: &PlayerId, creator_name: &str) -> Vec<SeatRow> {
+    pub fn seat_rows(&self, creator: &PlayerId, creator_name: &str) -> Vec<SeatRow> {
         self.seats
             .iter()
             .zip(0..)
@@ -141,8 +147,8 @@ impl NewGame {
                 };
                 match seat {
                     LocalSeat::Own => row,
-                    LocalSeat::Bot => SeatRow {
-                        name: DEFAULT_ENGINE_ID.to_string(),
+                    LocalSeat::Bot(engine) => SeatRow {
+                        name: engine.clone(),
                         is_bot: true,
                         player: None,
                         ..row
@@ -161,12 +167,7 @@ impl NewGame {
     /// The time for a move, or `None` where the box holds none the server
     /// would take.
     pub fn hours(&self) -> Option<u32> {
-        let (least, most) = hours_allowed();
-        self.hours
-            .trim()
-            .parse()
-            .ok()
-            .filter(|hours| (least..=most).contains(hours))
+        hours_typed(&self.hours)
     }
 
     /// What creates the game: its seats in the order shown, then the one being
@@ -191,7 +192,7 @@ impl NewGame {
             .seats
             .iter()
             .map(|(_, seat)| match seat {
-                LocalSeat::Bot => bot(DEFAULT_ENGINE_ID),
+                LocalSeat::Bot(engine) => bot(engine),
                 LocalSeat::BotNamed(name) => named(name),
                 LocalSeat::Own if std::mem::replace(&mut has_claimed, true) => named(creator_name),
                 LocalSeat::Own => own(SeatClaim::Creator),
@@ -246,7 +247,7 @@ fn bot(engine: &str) -> CreateSeatRequest {
 pub fn local_seat(seat: &NewSeat, creator_name: &str) -> Option<LocalSeat> {
     match seat {
         NewSeat::Own => Some(LocalSeat::Own),
-        NewSeat::Bot { .. } => Some(LocalSeat::Bot),
+        NewSeat::Bot { player } => Some(LocalSeat::Bot(player.0.clone())),
         NewSeat::ByName { display_name }
             if display_name.to_lowercase() == creator_name.to_lowercase() =>
         {
@@ -259,87 +260,103 @@ pub fn local_seat(seat: &NewSeat, creator_name: &str) -> Option<LocalSeat> {
     }
 }
 
-// ----- the line that adds a seat ----------------------------------------------
+// ----- the rows that add a seat -----------------------------------------------
 
-/// The kinds of seat a creator can add to a game that has not started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The ways to add a seat to a game that has not started, each a row of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AddedSeat {
-    #[default]
     Named,
-    Open,
     Email,
+    Open,
     Bot,
     Own,
 }
 
 impl AddedSeat {
-    pub const ALL: [(Self, &'static str, &'static str); 5] = [
-        (Self::Named, "named", "Invite by name"),
-        (Self::Open, "open", "Open seat (any player may claim)"),
-        (Self::Email, "email", "Invite by email"),
-        (Self::Bot, "engine", "Bot (Greedy)"),
-        (Self::Own, "own", "A seat for yourself"),
-    ];
-
-    pub fn value(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(kind, ..)| *kind == self)
-            .map_or("", |(_, value, _)| value)
-    }
-
-    pub fn of(value: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|(_, known, _)| *known == value)
-            .map(|(kind, ..)| *kind)
-    }
+    /// In the order shown.
+    pub const ALL: [Self; 5] = [Self::Named, Self::Email, Self::Open, Self::Bot, Self::Own];
 
     /// The seat to ask the server for, or `None` while a name or an address is
-    /// still wanted.
+    /// still wanted. A bot is given by its engine, as the server lists it.
     pub fn new_seat(self, typed: &str) -> Option<NewSeat> {
         let typed = typed.trim().to_string();
         match self {
-            Self::Named => (!typed.is_empty()).then_some(NewSeat::ByName {
+            Self::Open => return Some(NewSeat::Open),
+            Self::Own => return Some(NewSeat::Own),
+            _ if typed.is_empty() => return None,
+            Self::Named => NewSeat::ByName {
                 display_name: typed,
-            }),
-            Self::Email => (!typed.is_empty()).then_some(NewSeat::ByEmail { email: typed }),
-            Self::Open => Some(NewSeat::Open),
-            Self::Own => Some(NewSeat::Own),
-            Self::Bot => Some(NewSeat::Bot {
-                player: PlayerId(DEFAULT_ENGINE_ID.to_string()),
-            }),
+            },
+            Self::Email => NewSeat::ByEmail { email: typed },
+            Self::Bot => NewSeat::Bot {
+                player: PlayerId(typed),
+            },
         }
+        .into()
     }
 }
 
-/// What the line that adds a seat holds.
+/// What a creator may be refused while setting a game up, each answered where
+/// it was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Asked {
+    Seat(AddedSeat),
+    Start,
+}
+
+/// What the rows that add a seat hold, and what each was last refused for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct AddLine {
-    pub kind: AddedSeat,
-    pub typed: String,
-    /// Why the last seat asked for was not added, or a new game not started.
-    pub problem: Option<String>,
+pub struct AddRows {
+    name: String,
+    email: String,
+    /// The engine chosen, or empty for the first the server lists.
+    bot: String,
+    problem: Vec<(Asked, String)>,
 }
 
-impl AddLine {
-    pub fn of(kind: AddedSeat) -> Self {
-        Self {
-            kind,
-            ..Self::default()
+impl AddRows {
+    fn control(&mut self, row: AddedSeat) -> Option<&mut String> {
+        match row {
+            AddedSeat::Named => Some(&mut self.name),
+            AddedSeat::Email => Some(&mut self.email),
+            AddedSeat::Bot => Some(&mut self.bot),
+            AddedSeat::Open | AddedSeat::Own => None,
         }
     }
 
-    pub fn seat(&self) -> Option<NewSeat> {
-        self.kind.new_seat(&self.typed)
+    /// What was typed or chosen in a row.
+    pub fn typed(&self, row: AddedSeat) -> &str {
+        match row {
+            AddedSeat::Named => &self.name,
+            AddedSeat::Email => &self.email,
+            AddedSeat::Bot => &self.bot,
+            AddedSeat::Open | AddedSeat::Own => "",
+        }
+    }
+
+    pub fn set_typed(&mut self, row: AddedSeat, typed: String) {
+        self.set_problem(Asked::Seat(row), None);
+        if let Some(control) = self.control(row) {
+            *control = typed;
+        }
+    }
+
+    pub fn problem(&self, asked: Asked) -> Option<&str> {
+        let mut problems = self.problem.iter();
+        problems.find_map(|(of, problem)| (*of == asked).then_some(problem.as_str()))
+    }
+
+    pub fn set_problem(&mut self, asked: Asked, problem: Option<String>) {
+        self.problem.retain(|(of, _)| *of != asked);
+        self.problem.extend(problem.map(|problem| (asked, problem)));
     }
 
     /// The seat asked for with this text was added. Anything typed since is
     /// for the next one.
-    pub fn added(&mut self, typed: &str) {
-        self.problem = None;
-        if self.typed == typed {
-            self.typed.clear();
+    pub fn added(&mut self, row: AddedSeat, typed: &str) {
+        self.set_problem(Asked::Seat(row), None);
+        if let Some(control) = self.control(row).filter(|control| *control == typed) {
+            control.clear();
         }
     }
 }
@@ -354,8 +371,12 @@ mod tests {
         }
     }
 
+    fn greedy() -> LocalSeat {
+        LocalSeat::Bot(DEFAULT_ENGINE_ID.to_string())
+    }
+
     fn order(game: &NewGame) -> Vec<(u8, bool)> {
-        game.rows(&PlayerId("alice".to_string()), "Alice")
+        game.seat_rows(&PlayerId("alice".to_string()), "Alice")
             .iter()
             .map(|row| (row.number, row.is_bot))
             .collect()
@@ -363,7 +384,7 @@ mod tests {
 
     #[test]
     fn seats_are_added_moved_and_removed_in_the_page() {
-        let mut game = NewGame::new(&[LocalSeat::Own, LocalSeat::Bot], AddedSeat::Named);
+        let mut game = NewGame::new(&[LocalSeat::Own, greedy()]);
         let ids = |game: &NewGame| {
             game.seats
                 .iter()
@@ -382,7 +403,7 @@ mod tests {
             "nothing to swap with"
         );
         game.remove(own);
-        game.add(LocalSeat::Bot);
+        game.add(greedy());
         assert_eq!(order(&game), [(0, true), (1, true)]);
         assert_ne!(ids(&game)[0], ids(&game)[1]);
     }
@@ -390,12 +411,12 @@ mod tests {
     #[test]
     fn the_request_has_the_seats_in_order_then_the_one_invited() {
         let seats = [
-            LocalSeat::Bot,
+            LocalSeat::Bot("steady-v2".to_string()),
             LocalSeat::Own,
             LocalSeat::Own,
             LocalSeat::BotNamed("Rex (bot)".to_string()),
         ];
-        let mut game = NewGame::new(&seats, AddedSeat::Named);
+        let mut game = NewGame::new(&seats);
         game.hours = " 5 ".to_string();
         game.edition = "german".to_string();
         let request = game.request("Alice", Some(&by_name("Bob"))).unwrap();
@@ -420,10 +441,7 @@ mod tests {
                 named("Bob")
             ]
         );
-        assert_eq!(
-            request.seats[0].engine_id.as_deref(),
-            Some(DEFAULT_ENGINE_ID)
-        );
+        assert_eq!(request.seats[0].engine_id.as_deref(), Some("steady-v2"));
         assert_eq!(request.variant.as_deref(), Some("german"));
         assert_eq!(request.move_time_limit_seconds, Some(5 * 3600));
         assert!(!request.start);
@@ -432,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_time_limit_the_server_would_refuse_asks_for_nothing() {
-        let mut game = NewGame::new(&[LocalSeat::Bot, LocalSeat::Bot], AddedSeat::Named);
+        let mut game = NewGame::new(&[greedy(), greedy()]);
         assert!(game.request("Alice", None).is_some());
         let (least, most) = hours_allowed();
         for (hours, is_allowed) in [
@@ -466,7 +484,7 @@ mod tests {
                 NewSeat::Bot {
                     player: PlayerId(DEFAULT_ENGINE_ID.to_string()),
                 },
-                Some(LocalSeat::Bot),
+                Some(greedy()),
             ),
             (
                 NewSeat::ByEmail {
@@ -481,15 +499,9 @@ mod tests {
 
     #[test]
     fn a_seat_is_asked_for_once_it_says_who_it_is_for() {
-        for (kind, typed, expected) in [
+        for (row, typed, expected) in [
             (AddedSeat::Named, "  ", None),
-            (
-                AddedSeat::Named,
-                " Bob ",
-                Some(NewSeat::ByName {
-                    display_name: "Bob".to_string(),
-                }),
-            ),
+            (AddedSeat::Named, " Bob ", Some(by_name("Bob"))),
             (AddedSeat::Email, "", None),
             (
                 AddedSeat::Email,
@@ -500,32 +512,39 @@ mod tests {
             ),
             (AddedSeat::Open, "", Some(NewSeat::Open)),
             (AddedSeat::Own, "", Some(NewSeat::Own)),
+            (AddedSeat::Bot, "", None),
             (
                 AddedSeat::Bot,
-                "",
+                "steady-v2",
                 Some(NewSeat::Bot {
-                    player: PlayerId(DEFAULT_ENGINE_ID.to_string()),
+                    player: PlayerId("steady-v2".to_string()),
                 }),
             ),
         ] {
-            assert_eq!(kind.new_seat(typed), expected, "{kind:?} {typed:?}");
-        }
-        for (kind, value, _) in AddedSeat::ALL {
-            assert_eq!(AddedSeat::of(value), Some(kind));
-            assert_eq!(kind.value(), value);
+            assert_eq!(row.new_seat(typed), expected, "{row:?} {typed:?}");
         }
     }
 
     #[test]
-    fn a_seat_added_takes_its_own_text_and_leaves_what_was_typed_since() {
-        let mut line = AddLine {
-            typed: "Bob".to_string(),
-            problem: Some("No.".to_string()),
-            ..AddLine::default()
-        };
-        line.added("Bo");
-        assert_eq!((line.typed.as_str(), &line.problem), ("Bob", &None));
-        line.added("Bob");
-        assert_eq!(line.typed, "");
+    fn a_seat_added_clears_its_own_row_and_leaves_what_was_typed_since() {
+        let mut rows = AddRows::default();
+        rows.set_typed(AddedSeat::Named, "Bob".to_string());
+        rows.set_typed(AddedSeat::Email, "a@example.test".to_string());
+        let named = Asked::Seat(AddedSeat::Named);
+        rows.set_problem(named, Some("No.".to_string()));
+        rows.set_problem(Asked::Start, Some("Not yet.".to_string()));
+        rows.added(AddedSeat::Named, "Bo");
+        assert_eq!(rows.typed(AddedSeat::Named), "Bob");
+        assert_eq!(rows.problem(named), None);
+        rows.added(AddedSeat::Named, "Bob");
+        assert_eq!(rows.typed(AddedSeat::Named), "");
+        assert_eq!(rows.typed(AddedSeat::Email), "a@example.test");
+        assert_eq!(rows.problem(Asked::Start), Some("Not yet."));
+        // Typing again answers the refusal of that row alone.
+        rows.set_problem(named, Some("No.".to_string()));
+        rows.set_typed(AddedSeat::Email, String::new());
+        assert_eq!(rows.problem(named), Some("No."));
+        rows.set_typed(AddedSeat::Named, "B".to_string());
+        assert_eq!(rows.problem(named), None);
     }
 }

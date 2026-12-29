@@ -66,12 +66,12 @@ const unnamed = ({ test_version, ...health }: Record<string, unknown>) => ({
 
 test.describe('R5: the top bar says whose version it is', () => {
   test('a version under test is named, with the server\'s versions beside the client\'s', async ({ page }) => {
-    await stubHealth(page, (health) => ({ ...unnamed(health), test_version: 'WP B-2' }));
+    await stubHealth(page, (health) => ({ ...unnamed(health), test_version: '#71 WP B-3' }));
     await page.goto('/');
 
     const line = page.locator('.topbar-version');
     await expect(line).toHaveText(
-      /^WP B-2 · client app \S+ · api \d+\.\d+ · server app 9\.9\.9\+stubbed · api \d+\.\d+$/,
+      /^#71 WP B-3 · client app \S+ · api \d+\.\d+ · server app 9\.9\.9\+stubbed · api \d+\.\d+$/,
     );
     // All of it can be read, on a phone too.
     const { overflow, right, page: width } = await line.evaluate((shown) => {

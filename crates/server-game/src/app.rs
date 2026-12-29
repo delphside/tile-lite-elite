@@ -98,6 +98,8 @@ mod tests_retirement;
 mod tests_routes;
 #[cfg(test)]
 mod tests_send;
+#[cfg(test)]
+mod tests_terms;
 mod throttle;
 
 use self::admin::*;

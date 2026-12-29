@@ -186,8 +186,10 @@ async fn game_with(
             // entry names him.
             if role == Role::ChatAuthor {
                 ok(send_start(app.clone(), creator, &id).await).await;
+                ok(send_abort(app.clone(), creator, &id).await).await;
+            } else {
+                ok(send_call_off(app.clone(), creator, &id).await).await;
             }
-            ok(send_abort(app.clone(), creator, &id).await).await;
             if role == Role::ChatAuthor {
                 // What the comment above says, held: the game names Zed in the
                 // chat and in no seat, so a fan-out that finds it is finding
@@ -211,7 +213,7 @@ async fn game_with(
                 assert!(
                     game.messages
                         .iter()
-                        .any(|m| Some(&m.player_id) == zed.as_ref()),
+                        .any(|m| m.posted().map(|(player, ..)| player) == zed.as_deref()),
                     "the chat names Zed"
                 );
             }

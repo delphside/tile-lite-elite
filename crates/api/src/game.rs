@@ -48,7 +48,18 @@ pub enum GameMessageDto {
     ForceResign {
         seat: u8,
     },
+    /// Ends a game in play.
     Abort,
+    /// Ends a game that has not started and takes it off its creator's list.
+    CallOff,
+    /// Before the start: another edition, by its registry name.
+    EditionChanged {
+        variant: String,
+    },
+    /// Before the start: another time per move.
+    MoveTimeLimitChanged {
+        move_time_limit_seconds: u64,
+    },
     SeatAdded {
         seat: NewSeatDto,
     },
@@ -171,7 +182,7 @@ pub enum InvitationPreviewDto {
     /// The seat has another addressee, is held by another account, or is
     /// spent.
     Spent { inviter: String },
-    /// The game was aborted, and the visitor holds no seat by this link.
+    /// The game was called off or aborted, and the visitor holds no seat by this link.
     Aborted { inviter: String },
     /// The game has started, and the visitor holds no seat by this link.
     Started { inviter: String },
@@ -343,13 +354,35 @@ pub enum MoveTypeDto {
     RackAdjustment,
 }
 
-/// A chat message. Its author's name is in `players`.
+/// One entry of a game's chat, in `GameStateDto.messages`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessageDto {
     pub id: String,
-    pub player_id: String,
-    pub body: String,
     pub created_at: i64,
+    #[serde(flatten)]
+    pub content: ChatContentDto,
+}
+
+/// What an entry says. One from the game itself names no player and carries the
+/// new value, which the client puts into words (GAME-12, GAME-19).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatContentDto {
+    /// A player's message.
+    Posted {
+        player_id: String,
+        body: String,
+    },
+    EditionChanged {
+        variant: String,
+    },
+    MoveTimeLimitChanged {
+        move_time_limit_seconds: u64,
+    },
+    /// An entry a newer server sends, which this build does not know and does
+    /// not show. The server never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 // ----- the list ---------------------------------------------------------------
@@ -464,7 +497,14 @@ pub enum GameEventDto {
         seat: u8,
     },
     Started,
+    /// Aborted in play, or called off or force-ended before the start.
     Aborted,
+    EditionChanged {
+        variant: String,
+    },
+    MoveTimeLimitChanged {
+        move_time_limit_seconds: u64,
+    },
     UserDetailsUpdated {
         player: String,
     },
@@ -623,6 +663,7 @@ mod tests {
         match m {
             M::Place { .. } | M::Pass { .. } | M::Exchange { .. } | M::Resign { .. } => {}
             M::ForceResign { .. } | M::Abort | M::SeatAdded { .. } => {}
+            M::CallOff | M::EditionChanged { .. } | M::MoveTimeLimitChanged { .. } => {}
             M::InvitationAccepted { .. } | M::InvitationDeclined { .. } => {}
             M::SeatWithdrawn { .. } | M::KeepRequested | M::Start => {}
             M::SeatsSwapped { .. } | M::ChatPosted { .. } | M::Hide { .. } => {}
@@ -634,6 +675,7 @@ mod tests {
             E::SeatWithdrawn { .. } | E::SeatAdded { .. } => {}
             E::SeatsSwapped { .. } | E::KeepRequested | E::SeatHidden { .. } => {}
             E::ReminderSent { .. } | E::Started | E::Aborted => {}
+            E::EditionChanged { .. } | E::MoveTimeLimitChanged { .. } => {}
             E::UserDetailsUpdated { .. } | E::ChatPosted { .. } | E::Unknown => {}
         }
         match s {
@@ -683,6 +725,19 @@ mod tests {
                 (M::Resign { seat: 0 }, "resign"),
                 (M::ForceResign { seat: 0 }, "force_resign"),
                 (M::Abort, "abort"),
+                (M::CallOff, "call_off"),
+                (
+                    M::EditionChanged {
+                        variant: "german".into(),
+                    },
+                    "edition_changed",
+                ),
+                (
+                    M::MoveTimeLimitChanged {
+                        move_time_limit_seconds: 7200,
+                    },
+                    "move_time_limit_changed",
+                ),
                 (
                     M::SeatAdded {
                         seat: NewSeatDto::Open,
@@ -698,7 +753,7 @@ mod tests {
                 (M::ChatPosted { body: "hi".into() }, "chat_posted"),
                 (M::Hide { seat: None }, "hide"),
             ],
-            15,
+            18,
         );
         pin(
             &[
@@ -849,9 +904,46 @@ mod tests {
                     },
                     "chat_posted",
                 ),
+                (
+                    E::EditionChanged {
+                        variant: "german".into(),
+                    },
+                    "edition_changed",
+                ),
+                (
+                    E::MoveTimeLimitChanged {
+                        move_time_limit_seconds: 7200,
+                    },
+                    "move_time_limit_changed",
+                ),
                 (E::Unknown, "unknown"),
             ],
-            20,
+            22,
+        );
+        pin(
+            &[
+                (
+                    ChatContentDto::Posted {
+                        player_id: "p".into(),
+                        body: "hi".into(),
+                    },
+                    "posted",
+                ),
+                (
+                    ChatContentDto::EditionChanged {
+                        variant: "german".into(),
+                    },
+                    "edition_changed",
+                ),
+                (
+                    ChatContentDto::MoveTimeLimitChanged {
+                        move_time_limit_seconds: 7200,
+                    },
+                    "move_time_limit_changed",
+                ),
+                (ChatContentDto::Unknown, "unknown"),
+            ],
+            4,
         );
         pin(
             &[
@@ -935,6 +1027,23 @@ mod tests {
         assert_eq!(unknown, InfoReason::Unknown);
     }
 
+    /// A client built before a kind of entry existed reads the rest of the chat.
+    #[test]
+    fn a_chat_entry_of_an_unknown_kind_is_read_as_unknown() {
+        let read: ChatMessageDto = serde_json::from_str(
+            r#"{"id":"m","created_at":5,"kind":"something_newer","extra":{"x":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            ChatMessageDto {
+                id: "m".into(),
+                created_at: 5,
+                content: ChatContentDto::Unknown,
+            }
+        );
+    }
+
     fn empty_game() -> GameStateDto {
         GameStateDto {
             id: "g".into(),
@@ -1011,9 +1120,11 @@ mod tests {
             }],
             messages: vec![ChatMessageDto {
                 id: "m".into(),
-                player_id: "p".into(),
-                body: "hi".into(),
                 created_at: 1_800_000_000,
+                content: ChatContentDto::Posted {
+                    player_id: "p".into(),
+                    body: "hi".into(),
+                },
             }],
             players: vec![PlayerRefDto {
                 id: "p".into(),

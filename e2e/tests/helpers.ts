@@ -116,10 +116,54 @@ export async function expectSignedOut(page: Page) {
   await expect(page.locator('.auth-panel')).toBeVisible();
 }
 
+// ----- setting up a game --------------------------------------------------------
+
+/// The rows that add a seat, by the words a player who cannot see them hears.
+const ROWS = {
+  named: 'Invite a player',
+  email: 'Invite by email',
+  open: 'Let anyone join',
+  bot: 'Add a bot',
+  own: 'Add yourself',
+};
+export type Row = keyof typeof ROWS;
+
+/// The row that adds one kind of seat to the game being set up. A new game is
+/// above one that exists, where both are on the page.
+export const addRow = (page: Page, row: Row) =>
+  page.getByRole('form', { name: ROWS[row], exact: true }).first();
+export const typedIn = (page: Page, row: 'named' | 'email') => addRow(page, row).getByRole('textbox');
+export const addButton = (page: Page, row: Row) => addRow(page, row).locator('[type=submit]');
+
+/// Adds a seat for somebody, by its row's own button.
+export async function addSeat(page: Page, row: Row, who?: string) {
+  if (who) await typedIn(page, row as 'named').fill(who);
+  await addButton(page, row).click();
+}
+
+/// Invites an account to the game being set up, by a name chosen from those
+/// offered.
+///
+/// The whole name, and the suggestion matched by exact text rather than
+/// `.first()`. Every generated guest shares the prefix `e2e-guest-`, so a
+/// truncated query plus "take the first" invites whichever old account the
+/// dropdown happened to list first — invisible on dev, where e2e-clean wipes
+/// test users between runs, and reliably wrong on preview, where they
+/// accumulate (#128). The symptom is an invitation the guest never receives.
+export async function inviteByName(page: Page, name: string) {
+  const field = typedIn(page, 'named');
+  await field.click();
+  await field.pressSequentially(name, { delay: 20 });
+  const suggestion = page.locator('.name-autocomplete-item', { hasText: name });
+  await expect(suggestion).toBeVisible();
+  await suggestion.click();
+  await addButton(page, 'named').click();
+}
+
 /// Click a control that only appears once this player's games list has caught
 /// up with the other player, refreshing on each attempt rather than waiting out
 /// a single timeout.
-async function refreshUntilClickable(page: Page, name: 'Accept' | 'Start') {
+async function refreshUntilClickable(page: Page, name: 'Accept' | 'Start Game') {
   await expect(async () => {
     await page.getByRole('button', { name: 'Refresh' }).click();
     await expect(page.getByRole('button', { name, exact: true })).toBeVisible({ timeout: 2_000 });
@@ -144,20 +188,8 @@ export async function startTwoPlayerGame(browser: Browser) {
   await register(guest, guestName);
   await register(host, uniqueName('host'));
 
-  await host.getByRole('button', { name: 'Play Friend' }).click();
-  const field = host.locator('.name-autocomplete input').first();
-  await field.click();
-  // The whole name, and the suggestion matched by exact text rather than
-  // `.first()`. Every generated guest shares the prefix `e2e-guest-`, so a
-  // truncated query plus "take the first" invites whichever old account the
-  // dropdown happened to list first — invisible on dev, where e2e-clean wipes
-  // test users between runs, and reliably wrong on preview, where they
-  // accumulate (#128). The symptom is an invitation the guest never receives.
-  await field.type(guestName, { delay: 20 });
-  const suggestion = host.locator('.name-autocomplete-item', { hasText: guestName });
-  await expect(suggestion).toBeVisible();
-  await suggestion.click();
-  await host.getByRole('button', { name: '+ Add seat' }).click();
+  await host.getByRole('button', { name: 'New Game' }).click();
+  await inviteByName(host, guestName);
 
   // Each step waits on the *other* player's list catching up, which happens on
   // a ten-second poll. A plain click hopes the poll lands inside its own
@@ -165,7 +197,7 @@ export async function startTwoPlayerGame(browser: Browser) {
   // workers, which is exactly how this failed in CI and not locally. Refreshing
   // on every attempt makes the handshake driven rather than hoped for.
   await refreshUntilClickable(guest, 'Accept');
-  await refreshUntilClickable(host, 'Start');
+  await refreshUntilClickable(host, 'Start Game');
   await expect(host.locator('.rack-panel')).toBeVisible();
 
   // The guest has to have the game open to reach its chat composer.

@@ -317,9 +317,13 @@ async fn an_administrators_abort_names_the_administrator_and_the_creators_does_n
     submit(&state, &forced, system(SystemMessage::AdminAbort))
         .await
         .expect("a waiting game is aborted");
-    submit(&state, &aborted_by_creator, from(ALICE, GameMessage::Abort))
-        .await
-        .expect("the creator aborts");
+    submit(
+        &state,
+        &aborted_by_creator,
+        from(ALICE, GameMessage::CallOff),
+    )
+    .await
+    .expect("the creator calls it off");
 
     let forced = log(&state, &forced).await;
     assert_eq!(kinds(&forced), ["created", "aborted"]);

@@ -1041,8 +1041,8 @@ async fn persisted_games_reload_into_new_app_state() {
 async fn health_names_the_version_under_test_only_where_one_was_given() {
     let state = create_test_state(&test_database_url()).await;
     for (given, named) in [
-        (Some("WP B-2"), Some("WP B-2")),
-        (Some("  WP B-2 "), Some("WP B-2")),
+        (Some("#71 WP B-3"), Some("#71 WP B-3")),
+        (Some("  #71 WP B-3 "), Some("#71 WP B-3")),
         (None, None),
         (Some(""), None),
         (Some("   "), None),
@@ -3194,7 +3194,6 @@ async fn seated_participant_can_chat_and_it_persists() {
     assert_eq!(response.status(), StatusCode::OK);
     let dto = accepted(response).await.game;
     assert_eq!(dto.messages.len(), 1);
-    assert_eq!(dto.messages[0].player_id, started.alice.player_id);
     assert!(
         dto.players
             .iter()
@@ -3202,7 +3201,11 @@ async fn seated_participant_can_chat_and_it_persists() {
         "the author's name is in the game's players"
     );
     // Trimmed, per `post_chat_message`'s own contract.
-    assert_eq!(dto.messages[0].body, "good luck!");
+    let posted = api::game::ChatContentDto::Posted {
+        player_id: started.alice.player_id.clone(),
+        body: "good luck!".to_string(),
+    };
+    assert_eq!(dto.messages[0].content, posted);
 
     // Shows up for the other participant too, via a plain fetch.
     let fetched: GameStateDto = read_json(
@@ -3216,7 +3219,7 @@ async fn seated_participant_can_chat_and_it_persists() {
     )
     .await;
     assert_eq!(fetched.messages.len(), 1);
-    assert_eq!(fetched.messages[0].body, "good luck!");
+    assert_eq!(fetched.messages[0].content, posted);
 }
 
 #[tokio::test]
@@ -7480,7 +7483,7 @@ async fn creator_can_abort_a_waiting_game() {
     let waiting = create_two_human_game_waiting(app.clone()).await;
     assert_eq!(waiting.game.status, api::GameStatus::Waiting);
 
-    let response = send_abort(app, &waiting.alice.session_token, &waiting.game.id).await;
+    let response = send_call_off(app, &waiting.alice.session_token, &waiting.game.id).await;
     assert_eq!(response.status(), StatusCode::OK);
     let aborted = accepted(response).await.game;
     assert_eq!(aborted.status, api::GameStatus::Aborted);
@@ -7523,7 +7526,7 @@ async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
         );
     }
 
-    let aborted = send_abort(app.clone(), &alice.session_token, &by_creator.id).await;
+    let aborted = send_call_off(app.clone(), &alice.session_token, &by_creator.id).await;
     assert_eq!(aborted.status(), StatusCode::OK);
     let ended = send_admin::<()>(
         app.clone(),
@@ -8508,7 +8511,7 @@ async fn an_answer_to_an_invitation_moves_the_games_version_once() {
     );
 }
 
-/// 71-04, *An invitation to an aborted game says the game was aborted*.
+/// 71-04, *An invitation to a game called off says so*.
 #[tokio::test]
 async fn accepting_or_declining_an_invitation_to_an_aborted_game_says_it_was_aborted() {
     let state = create_test_state(&test_database_url()).await;
@@ -8516,7 +8519,7 @@ async fn accepting_or_declining_an_invitation_to_an_aborted_game_says_it_was_abo
     let alice = register_player(app.clone(), "Alice").await;
     let bob = register_player(app.clone(), "Bob").await;
     let (created, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
-    let aborted = send_abort(app.clone(), &alice.session_token, &created.id).await;
+    let aborted = send_call_off(app.clone(), &alice.session_token, &created.id).await;
     assert_eq!(aborted.status(), StatusCode::OK);
 
     for path in ["accept", "decline"] {

@@ -28,12 +28,13 @@
 use std::collections::HashMap;
 
 use game_wire::{
-    ChatMessage, FinalBonus, GameId, GameStatus, GameView, MoveKind, MoveRecord, PlayerId,
-    PlayerRef, SeatRack, SeatState as ViewSeatState, SeatView, Variant,
+    ChatContent as ViewChatContent, ChatMessage, FinalBonus, GameId, GameStatus, GameView,
+    MoveKind, MoveRecord, PlayerId, PlayerRef, SeatRack, SeatState as ViewSeatState, SeatView,
+    Variant,
 };
 use rules_shared::Position;
 
-use super::{GameSession, SeatState, ViewerAccess, resolve_viewer_access};
+use super::{ChatContent, GameSession, SeatState, ViewerAccess, resolve_viewer_access};
 
 /// Who a view is built for: an account. A bot's seat is held by the bot's
 /// account, so a bot is shown what any account holding that seat is.
@@ -103,7 +104,9 @@ impl GameSession {
             }
         }
         for message in &self.messages {
-            add(&PlayerId(message.player_id.clone()));
+            if let ChatContent::Posted { player_id, .. } = &message.content {
+                add(&PlayerId(player_id.clone()));
+            }
         }
         mentioned
     }
@@ -180,9 +183,25 @@ impl GameSession {
                 .iter()
                 .map(|record| ChatMessage {
                     id: record.id.clone(),
-                    player: PlayerId(record.player_id.clone()),
-                    body: record.body.clone(),
                     created_at: record.created_at,
+                    content: match &record.content {
+                        ChatContent::Posted {
+                            player_id, body, ..
+                        } => ViewChatContent::Posted {
+                            player: PlayerId(player_id.clone()),
+                            body: body.clone(),
+                        },
+                        ChatContent::EditionChanged { variant } => {
+                            ViewChatContent::EditionChanged {
+                                variant: variant.clone(),
+                            }
+                        }
+                        ChatContent::MoveTimeLimitChanged {
+                            move_time_limit_seconds,
+                        } => ViewChatContent::MoveTimeLimitChanged {
+                            move_time_limit_seconds: *move_time_limit_seconds,
+                        },
+                    },
                 })
                 .collect()
         } else {
@@ -219,7 +238,9 @@ impl GameSession {
             }
         }
         for message in &messages {
-            show(&message.player);
+            if let ViewChatContent::Posted { player, .. } = &message.content {
+                show(player);
+            }
         }
         let players = shown
             .iter()

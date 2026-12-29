@@ -6,8 +6,8 @@
 //! `game_wire`'s own conversions, so the contract is the real one.
 
 use game_wire::{
-    ChatMessage, Departure, FinalBonus, GameId, GameStatus, GameView, Invitation, MoveKind,
-    MoveRecord, PlayerId, PlayerRef, SeatId, SeatRack, SeatState, SeatView, Variant,
+    ChatContent, ChatMessage, Departure, FinalBonus, GameId, GameStatus, GameView, Invitation,
+    MoveKind, MoveRecord, PlayerId, PlayerRef, SeatId, SeatRack, SeatState, SeatView, Variant,
 };
 use rules_shared::{BoardCell, BoardState, FilledCell, Letter, Position, Rack, VariantRules};
 use serde::Deserialize;
@@ -139,11 +139,13 @@ pub struct Move {
     pub score: i32,
 }
 
+/// A player's message, or an entry from the game itself.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Message {
-    pub player: String,
-    pub body: String,
+#[serde(untagged, deny_unknown_fields)]
+pub enum Message {
+    Posted { player: String, body: String },
+    EditionChanged { edition: String },
+    MoveTimeLimitChanged { move_time_limit_seconds: u64 },
 }
 
 /// The name an account shows, where a script has given it none: `alice` is
@@ -194,7 +196,10 @@ impl Game {
             .iter()
             .filter(|seat| seat.address.is_none() || seat.player.as_deref() == Some(viewer))
             .filter_map(|seat| seat.player.as_ref())
-            .chain(self.messages.iter().map(|message| &message.player))
+            .chain(self.messages.iter().filter_map(|message| match message {
+                Message::Posted { player, .. } => Some(player),
+                _ => None,
+            }))
             .chain([&self.creator])
             .collect();
         mentioned.sort();
@@ -230,9 +235,21 @@ impl Game {
                 .enumerate()
                 .map(|(index, message)| ChatMessage {
                     id: format!("{world}.{}.{index}", self.id),
-                    player: PlayerId(message.player.clone()),
-                    body: message.body.clone(),
                     created_at: now(),
+                    content: match message.clone() {
+                        Message::Posted { player, body } => ChatContent::Posted {
+                            player: PlayerId(player),
+                            body,
+                        },
+                        Message::EditionChanged { edition } => {
+                            ChatContent::EditionChanged { variant: edition }
+                        }
+                        Message::MoveTimeLimitChanged {
+                            move_time_limit_seconds,
+                        } => ChatContent::MoveTimeLimitChanged {
+                            move_time_limit_seconds,
+                        },
+                    },
                 })
                 .collect(),
             players: mentioned

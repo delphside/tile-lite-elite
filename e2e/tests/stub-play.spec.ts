@@ -594,8 +594,7 @@ test('Enter presses the button it is on rather than playing the word', async ({ 
 test('the next account finds nothing of the last one, nor waits for it', async ({ page, stub }) => {
   await stub.put(game());
   await stub.signIn(page, 'alice');
-  await page.getByRole('button', { name: 'Play Friend' }).click();
-  await page.locator('.game-builder form select').selectOption('email');
+  await page.getByRole('button', { name: 'New Game' }).click();
   await page.getByPlaceholder('Email to invite').fill('friend@example.test');
   await page.locator('.chat-input').fill('half a message');
   await stage(page, 7, 7, 'DO');
@@ -609,10 +608,9 @@ test('the next account finds nothing of the last one, nor waits for it', async (
   await expect(page.locator('.game-builder')).toHaveCount(0);
   await expect(page.locator('.chat-input')).toHaveValue('');
   // Alice's play is still unanswered.
-  const friend = page.getByRole('button', { name: 'Play Friend' });
-  await expect(friend).toBeEnabled({ timeout: 2000 });
-  await friend.click();
-  await page.locator('.game-builder form select').selectOption('email');
+  const newGame = page.getByRole('button', { name: 'New Game' });
+  await expect(newGame).toBeEnabled({ timeout: 2000 });
+  await newGame.click();
   await expect(page.getByPlaceholder('Email to invite')).toHaveValue('');
 });
 

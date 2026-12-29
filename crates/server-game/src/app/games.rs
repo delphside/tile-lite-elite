@@ -1,4 +1,5 @@
 use super::*;
+use crate::game_state::{allowed_move_time_limit, offered_edition};
 use api::game::{GameRelationship, GameStateDto, GameSummaryDto, SeatDto};
 
 /// **The caller's games** (`GET /games`): the games where a seat names them
@@ -60,18 +61,19 @@ pub(crate) async fn list_games(
             tracing::error!(game_id = %game.id, "a game's variant is unknown to this build");
             continue;
         };
+        // The newest entry this caller did not make: their own never counts as
+        // unread. `view_as` leaves out the chat of a caller who may not chat here
+        // (GAME-12), so there is none to find.
+        let last_message_received_at = view
+            .messages
+            .iter()
+            .filter(|message| message.is_received_by(&caller, &view.creator))
+            .map(|message| message.created_at)
+            .max();
         let dto = game_wire::game_to_dto(&view);
         summaries.push(GameSummaryDto {
             last_activity_at: last_activity.get(&dto.id).copied().unwrap_or(0),
-            // The newest message this caller did not send. Their own never
-            // counts as unread. `view_as` leaves out the chat of a caller who
-            // may not chat here (GAME-12), so there is none to find.
-            last_message_received_at: dto
-                .messages
-                .iter()
-                .filter(|message| message.player_id != caller_player_id)
-                .map(|message| message.created_at)
-                .max(),
+            last_message_received_at,
             id: dto.id,
             status: dto.status,
             variant: dto.variant,
@@ -274,12 +276,7 @@ pub(crate) async fn create_game(
     }
 
     let variant_name = request.variant.as_deref().unwrap_or("official");
-    let rules = rules_shared::VariantRules::by_name(variant_name).ok_or_else(|| {
-        ApiProblem::new(
-            Reason::UnknownVariant,
-            format!("Unknown game variant '{variant_name}'"),
-        )
-    })?;
+    let rules = offered_edition(variant_name).map_err(Refusal::from)?;
     let seats = request
         .seats
         .into_iter()
@@ -354,35 +351,9 @@ pub(crate) async fn create_game(
     // constant, so every game created through the UI (which never sends a
     // seed) dealt the exact same racks in the exact same order, every game.
     let seed = request.seed.unwrap_or_else(rand::random);
-    // Rejected rather than clamped: a caller asking for ten seconds has
-    // misunderstood the feature, and silently substituting an hour hides that
-    // from them. Not reachable through the UI, which offers a fixed set of
-    // choices — this guards what the API accepts from any other client.
     let move_time_limit_seconds = match request.move_time_limit_seconds {
         None => api::settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS,
-        Some(requested)
-            if (api::settings::MIN_MOVE_TIME_LIMIT_SECONDS
-                ..=api::settings::MAX_MOVE_TIME_LIMIT_SECONDS)
-                .contains(&requested) =>
-        {
-            requested
-        }
-        Some(requested) => {
-            let (limit, field_value) = if requested < api::settings::MIN_MOVE_TIME_LIMIT_SECONDS {
-                (api::settings::MIN_MOVE_TIME_LIMIT_SECONDS, requested)
-            } else {
-                (api::settings::MAX_MOVE_TIME_LIMIT_SECONDS, requested)
-            };
-            return Err(ApiProblem::new(
-                Reason::MoveTimeLimitOutOfRange,
-                format!(
-                    "move_time_limit_seconds must be between {} and {} seconds (got {requested})",
-                    api::settings::MIN_MOVE_TIME_LIMIT_SECONDS,
-                    api::settings::MAX_MOVE_TIME_LIMIT_SECONDS,
-                ),
-            )
-            .with_violation("move_time_limit_seconds", field_value, limit));
-        }
+        Some(requested) => allowed_move_time_limit(requested).map_err(Refusal::from)?,
     };
     let game = GameSession::new(
         Uuid::new_v4().to_string(),

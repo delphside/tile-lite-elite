@@ -135,8 +135,8 @@ pub fn taken_back(kept: &str, player: &str) -> Option<NewGames> {
         return None;
     }
     for (_, game) in &mut kept.games.games {
-        if let Stage::Sending { is_starting } = game.stage {
-            game.may_have_been_created(ANSWER_LOST, is_starting);
+        if let Stage::Sending(asked) = game.stage {
+            game.may_have_been_created(ANSWER_LOST, asked);
         }
     }
     Some(kept.games)
@@ -145,10 +145,10 @@ pub fn taken_back(kept: &str, player: &str) -> Option<NewGames> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::new_game::{AddedSeat, LocalSeat};
+    use crate::new_game::{AddedSeat, Asked, LocalSeat};
 
     fn begun(games: &mut NewGames, hours: &str) -> NewGameId {
-        let mut game = NewGame::new(&[LocalSeat::Own], AddedSeat::Named);
+        let mut game = NewGame::new(&[LocalSeat::Own]);
         game.hours = hours.to_string();
         games.begin(game);
         games.in_panel().expect("it is in the panel").0
@@ -210,9 +210,9 @@ mod tests {
         assert_eq!(to_keep("alice", &games), None);
         let first = begun(&mut games, "1");
         begun(&mut games, "2");
-        let line = &mut games.get_mut(first).expect("it is there").line;
-        line.typed = "Bob".to_string();
-        line.problem = Some("No.".to_string());
+        let rows = &mut games.get_mut(first).expect("it is there").rows;
+        rows.set_typed(AddedSeat::Named, "Bob".to_string());
+        rows.set_problem(Asked::Seat(AddedSeat::Named), Some("No.".to_string()));
         games.choose(first);
         let kept = to_keep("alice", &games).expect("there is something to keep");
         assert_eq!(taken_back(&kept, "alice"), Some(games));
@@ -224,16 +224,16 @@ mod tests {
 
     #[test]
     fn one_kept_while_its_answer_was_awaited_comes_back_with_the_answer_lost() {
-        for is_starting in [true, false] {
+        for asked in [Asked::Start, Asked::Seat(AddedSeat::Email)] {
             let mut games = NewGames::default();
             let id = begun(&mut games, "1");
-            games.get_mut(id).expect("it is there").stage = Stage::Sending { is_starting };
+            games.get_mut(id).expect("it is there").stage = Stage::Sending(asked);
             let kept = to_keep("alice", &games).expect("it is kept");
             let back = taken_back(&kept, "alice").expect("it is read");
             let game = back.get(id).expect("it is there");
             assert_eq!(game.stage, Stage::Local);
             assert!(game.may_be_saved);
-            assert!(game.line.problem.is_some());
+            assert!(game.rows.problem(asked).is_some());
         }
     }
 }

@@ -162,7 +162,9 @@ fn the_creator_without_a_seat_and_an_outsider_see_no_rack_and_only_the_creator_t
     // A seat holder reads the chat.
     let alice = game.view_for(Some(&id(ALICE)), &lookup()).unwrap();
     assert_eq!(alice.messages.len(), 1);
-    assert_eq!(alice.messages[0].body, "good luck");
+    assert!(
+        matches!(&alice.messages[0].content, game_wire::ChatContent::Posted { body, .. } if body == "good luck")
+    );
     assert_eq!(alice.creator, id(CAROL));
 }
 

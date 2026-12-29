@@ -11,7 +11,7 @@
 //! `/invite`, `/accept`, `/reject`, `/remove`) are driven only by the tests that
 //! pin them, in `tests_old_routes.rs`.
 
-use super::tests::{read_json, send_empty_auth, send_json_auth};
+use super::tests::{loopback_peer, read_json, send_admin, send_empty_auth, send_json_auth};
 use super::*;
 use api::game::{AcceptedDto, GameMessageDto as M, NewSeatDto};
 use api::{MoveCandidateDto, TileDto};
@@ -113,6 +113,24 @@ pub(super) async fn send_force_resign(app: Router, token: &str, game_id: &str, s
 
 pub(super) async fn send_abort(app: Router, token: &str, game_id: &str) -> Answer {
     send_message(app, Some(token), game_id, M::Abort).await
+}
+
+pub(super) async fn send_call_off(app: Router, token: &str, game_id: &str) -> Answer {
+    send_message(app, Some(token), game_id, M::CallOff).await
+}
+
+/// The administrator's abort, which takes a game not started as well as one in
+/// play, and leaves it on its creator's list (GAME-11).
+pub(super) async fn force_end(app: Router, game_id: &str) {
+    let response = send_admin::<()>(
+        app,
+        Method::POST,
+        &format!("/admin/games/{game_id}/force-end"),
+        loopback_peer(),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 pub(super) async fn send_add_seat(

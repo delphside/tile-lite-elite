@@ -144,6 +144,21 @@ fn move_record() -> impl Strategy<Value = MoveRecord> {
         )
 }
 
+fn chat_content() -> impl Strategy<Value = ChatContent> {
+    prop_oneof![
+        (player(), ".{0,40}").prop_map(|(player, body)| ChatContent::Posted { player, body }),
+        proptest::sample::select(editions()).prop_map(|edition| ChatContent::EditionChanged {
+            variant: edition.to_string(),
+        }),
+        any::<u64>().prop_map(
+            |move_time_limit_seconds| ChatContent::MoveTimeLimitChanged {
+                move_time_limit_seconds,
+            }
+        ),
+        Just(ChatContent::Unknown),
+    ]
+}
+
 fn view() -> impl Strategy<Value = GameView> {
     proptest::sample::select(editions()).prop_flat_map(|edition| {
         let variant = Variant::new(edition).expect("a registry edition");
@@ -171,10 +186,7 @@ fn view() -> impl Strategy<Value = GameView> {
                 proptest::collection::vec(seat(), 0..6),
                 board(&rules),
                 proptest::collection::vec(move_record(), 0..10),
-                proptest::collection::vec(
-                    ("[a-z0-9]{1,8}", player(), ".{0,40}", any::<i64>()),
-                    0..5,
-                ),
+                proptest::collection::vec(("[a-z0-9]{1,8}", chat_content(), any::<i64>()), 0..5),
                 proptest::collection::vec(
                     (player(), ".{1,20}", proptest::option::of(rating())),
                     0..5,
@@ -206,11 +218,10 @@ fn view() -> impl Strategy<Value = GameView> {
                     moves,
                     messages: messages
                         .into_iter()
-                        .map(|(id, player, body, created_at)| ChatMessage {
+                        .map(|(id, content, created_at)| ChatMessage {
                             id,
-                            player,
-                            body,
                             created_at,
+                            content,
                         })
                         .collect(),
                     players: players
@@ -271,6 +282,15 @@ fn message(rules: &VariantRules) -> impl Strategy<Value = GameMessage> + use<> {
         (0u8..4).prop_map(|seat| GameMessage::Resign { seat }),
         (0u8..4).prop_map(|seat| GameMessage::ForceResign { seat }),
         Just(GameMessage::Abort),
+        Just(GameMessage::CallOff),
+        proptest::sample::select(editions()).prop_map(|edition| GameMessage::EditionChanged {
+            variant: edition.to_string(),
+        }),
+        any::<u64>().prop_map(
+            |move_time_limit_seconds| GameMessage::MoveTimeLimitChanged {
+                move_time_limit_seconds,
+            }
+        ),
         new_seat.prop_map(|seat| GameMessage::SeatAdded { seat }),
         seat_id
             .clone()
@@ -323,6 +343,12 @@ fn events() -> Vec<GameEventDto> {
         GameEventDto::ChatPosted {
             seat: Some(4),
             player: "p4".into(),
+        },
+        GameEventDto::EditionChanged {
+            variant: "german".into(),
+        },
+        GameEventDto::MoveTimeLimitChanged {
+            move_time_limit_seconds: 7200,
         },
         GameEventDto::Started,
         GameEventDto::Unknown,

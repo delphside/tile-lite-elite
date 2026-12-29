@@ -1703,7 +1703,7 @@ async fn an_abort_of_a_finished_or_an_aborted_game_is_refused_and_leaves_the_rat
     assert!((kept[0].1 - ratings.iter().find(|row| row.0 == a.player_id).unwrap().2).abs() < 1e-9);
 
     let aborted = alices_open_game(&state, token).await;
-    accepted(send_abort(app(), token, &aborted).await).await;
+    accepted(send_call_off(app(), token, &aborted).await).await;
     refused(
         send_abort(app(), token, &aborted).await,
         400,
@@ -1826,7 +1826,7 @@ async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
     for game in [&by_creator, &by_admin] {
         let mut updates = watch(&state, game, &alice).await;
         if game == &by_creator {
-            accepted(send(&state, a, game, M::Abort).await).await;
+            accepted(send(&state, a, game, M::CallOff).await).await;
         } else {
             let response = send_admin::<()>(
                 app(),
@@ -1919,7 +1919,7 @@ async fn only_a_chats_author_and_a_renamed_player_are_named_by_an_event_and_nobo
     // An abort by the creator, one by the administrator, and one by the
     // administrator of a game in play.
     let by_creator = alices_open_game(&state, a).await;
-    accepted(send_abort(app(), a, &by_creator).await).await;
+    accepted(send_call_off(app(), a, &by_creator).await).await;
     let admin_end = |game: String| {
         let router = app();
         async move {
@@ -2051,7 +2051,7 @@ async fn the_admin_deletes_a_game_not_started_and_a_game_over_and_refuses_one_in
     let a = &alice.session_token;
     let waiting = alices_open_game(&state, a).await;
     let aborted = alices_open_game(&state, a).await;
-    accepted(send_abort(app(), a, &aborted).await).await;
+    accepted(send_call_off(app(), a, &aborted).await).await;
     let (finished, players) = started_game_of(&state, &["X1", "X2"]).await;
     accepted(send_resign(app(), &players[1].session_token, &finished, 1).await).await;
     let (in_play, players) = started_game_of(&state, &["Y1", "Y2"]).await;

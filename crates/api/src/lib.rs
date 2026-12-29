@@ -162,7 +162,7 @@ pub struct HealthDto {
     /// `None` only for a database with nothing applied yet.
     #[serde(default)]
     pub schema_version: Option<i64>,
-    /// What a tester knows this deploy by, such as `WP B-2`, where the deploy
+    /// What a tester knows this deploy by, such as `#71 WP B-3`, where the deploy
     /// was given one. The image is the one later released, so it cannot say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_version: Option<String>,

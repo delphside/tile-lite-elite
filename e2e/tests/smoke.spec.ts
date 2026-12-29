@@ -8,6 +8,7 @@ import {
   uniqueName,
   authTab,
   TEST_PASSWORD,
+  addSeat,
   startTwoPlayerGame,
 } from './helpers';
 
@@ -115,7 +116,7 @@ test('the invite-by-name dropdown is visible, not merely rendered', async ({ pag
   // how this was missed three times while the DOM said everything was fine.
   const me = uniqueName('dd');
   await register(page, me);
-  await page.getByRole('button', { name: 'Play Friend' }).click();
+  await page.getByRole('button', { name: 'New Game' }).click();
 
   const field = page.locator('.name-autocomplete input').first();
   await field.click();
@@ -257,13 +258,13 @@ for (const stayLoggedIn of [false, true]) {
   });
 }
 
-test('Play Greedy Bot starts a game and renders the board', async ({ page }) => {
+test('a new game with a bot starts and renders the board', async ({ page }) => {
   await register(page, uniqueName('bot'));
 
-  // "Play Greedy Bot" opens the game draft (creator + engine seat); the draft's
-  // submit is "Start" once every seat is filled (no invitations needed).
-  await page.getByRole('button', { name: 'Play Greedy Bot' }).click();
-  await page.getByRole('button', { name: 'Start', exact: true }).click();
+  // Nobody is invited, so the game is created and started at once.
+  await page.getByRole('button', { name: 'New Game' }).click();
+  await addSeat(page, 'bot');
+  await page.getByRole('button', { name: 'Start Game', exact: true }).click();
 
   // The in-game view rendered: board grid + the player's rack with tiles.
   // The rack having tiles is the reliable "this is a real, playable game for
@@ -350,8 +351,9 @@ for (const width of [320, 360, 393, 414]) {
     await page.setViewportSize({ width, height: 720 });
     await register(page, uniqueName(`rack${width}`));
 
-    await page.getByRole('button', { name: 'Play Greedy Bot' }).click();
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await page.getByRole('button', { name: 'New Game' }).click();
+    await addSeat(page, 'bot');
+    await page.getByRole('button', { name: 'Start Game', exact: true }).click();
     await expect(page.locator('.rack-panel')).toBeVisible();
     // The panel renders before its tiles do, so measuring on the panel alone
     // reads an empty rack and fails on the count rather than the layout.
@@ -386,8 +388,9 @@ for (const width of [320, 360, 414]) {
     await page.setViewportSize({ width, height: 720 });
     await register(page, uniqueName(`w${width}`));
 
-    await page.getByRole('button', { name: 'Play Greedy Bot' }).click();
-    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await page.getByRole('button', { name: 'New Game' }).click();
+    await addSeat(page, 'bot');
+    await page.getByRole('button', { name: 'Start Game', exact: true }).click();
     await expect(page.locator('.rack-panel')).toBeVisible();
 
     const { overflow, culprits } = await page.evaluate(() => {
