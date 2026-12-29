@@ -1876,6 +1876,8 @@ const terms = (page: Page) => ({
   hours: page.locator('.games-panel-detail').getByLabel('Time per move'),
 });
 const chat = (page: Page) => page.locator('.chat-message-body');
+// Where a game that is open says how it ended.
+const outcome = (page: Page) => page.locator('.game-over-banner');
 const alert = (page: Page) => page.locator('.games-panel-detail').getByRole('alert');
 const idle = (page: Page) => expect(button(page, 'Refresh')).toBeEnabled();
 const DAY = 24 * 3600;
@@ -2128,7 +2130,7 @@ test('a call-off whose answer is lost with the connection closes once that is ba
   page,
   stub,
 }) => {
-  const sockets: { close(): Promise<void> }[] = [];
+  const sockets: { close(how: { code: number }): Promise<void> }[] = [];
   await page.routeWebSocket(/.*/, (socket) => {
     sockets.push(socket);
   });
@@ -2146,11 +2148,11 @@ test('a call-off whose answer is lost with the connection closes once that is ba
   });
   await page.getByRole('dialog').getByRole('button', { name: 'Remove Game' }).click();
   await idle(page);
-  await expect(page.locator('.player-table')).toHaveCount(1);
+  await expect(outcome(page)).toHaveCount(1);
   await page.unroute(list);
-  await Promise.all(sockets.map((socket) => socket.close()));
-  await expect(page.locator('.player-table')).toHaveCount(0);
+  await Promise.all(sockets.map((socket) => socket.close({ code: 1001 })));
   await expect(page.locator('.game-row')).toHaveCount(0);
+  await expect(outcome(page)).toHaveCount(0);
 });
 
 for (const state of ['by_name', 'claimed'] as const) {
@@ -2198,6 +2200,7 @@ for (const state of ['by_name', 'claimed'] as const) {
     await expect(page.locator('.game-row')).toHaveCount(0);
     await expect(page.locator('.player-table')).toHaveCount(0);
     await expect(page.locator('.error-banner')).toHaveCount(0);
+    await expect(outcome(page)).toHaveCount(0);
     expect(await stub.said()).toEqual(['call_off', 'call_off']);
   });
 
@@ -2224,7 +2227,7 @@ for (const state of ['by_name', 'claimed'] as const) {
     });
     await callOff();
     await expect(page.locator('.game-row')).toHaveCount(0);
-    await expect(page.locator('.player-table')).toHaveCount(0);
+    await expect(outcome(page)).toHaveCount(0);
     expect(await stub.said()).toEqual(['call_off']);
   });
 }

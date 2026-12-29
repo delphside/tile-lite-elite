@@ -36,8 +36,7 @@ test('a row that adds a seat does so without reloading the page', async ({ brows
 
   await expect(addRow(host, 'bot')).toBeVisible();
   const seats = host.locator('.games-panel-detail .player-table tbody tr');
-  const before = await seats.count();
-  expect(before).toBe(1);
+  await expect(seats).toHaveCount(1);
 
   // Survives only if the document does: a reload clears it.
   await host.evaluate(() => {
@@ -46,7 +45,7 @@ test('a row that adds a seat does so without reloading the page', async ({ brows
 
   await addSeat(host, 'bot');
 
-  await expect(seats).toHaveCount(before + 1);
+  await expect(seats).toHaveCount(2);
   const sameDocument = await host.evaluate(
     () => (window as unknown as { __sameDocument?: boolean }).__sameDocument === true,
   );
