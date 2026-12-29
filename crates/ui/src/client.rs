@@ -58,6 +58,8 @@ pub struct Client {
     pub games: Signal<GameList>,
     /// The game the player has open.
     selected: Signal<Option<GameId>>,
+    /// The open game, once the player has asked for it to be taken off the list.
+    removing: Signal<Option<GameId>>,
     /// Changed by `change_new_games`, which keeps them for a reload.
     new_games: Signal<NewGames>,
     /// Each game's rows for adding a seat, which outlive the game's being open,
@@ -107,6 +109,7 @@ pub fn use_client(server_url: impl FnOnce() -> String) -> Client {
         session: use_held(|| None),
         games: use_held(GameList::default),
         selected: use_held(|| None),
+        removing: use_held(|| None),
         new_games: use_held(NewGames::default),
         add_rows: use_held(HashMap::new),
         terms: use_held(TermsDraft::default),
@@ -391,6 +394,7 @@ impl Client {
     /// what is opened is the game set up there.
     fn turn_to(mut self, game: Option<GameId>) {
         self.change_new_games(|games| games.opened(game.as_ref()));
+        self.removing.set(None);
         if *self.selected.peek() != game {
             // A game just opened is drawn whole.
             self.playback.set(None);
@@ -500,26 +504,23 @@ impl Client {
         spawn_forever(async move {
             self.for_this_session(self.load_bots()).await;
         });
-        let was_listed = self
-            .selected
-            .peek()
-            .clone()
-            .filter(|game| self.is_listed(game));
         // Part of the list may be missing, which stops no game being opened.
         let listed = self.load_games().await;
         let open = self.selected.peek().clone();
         let latest = self.games.peek().games.first().map(|game| game.id.clone());
         match (open, latest) {
+            // Its removal was done, though the answer was lost with the connection.
+            (Some(game), _)
+                if listed.is_ok()
+                    && self.removing.peek().as_ref() == Some(&game)
+                    && !self.is_listed(&game) =>
+            {
+                self.turn_to(None);
+                Ok(())
+            }
             (Some(game), _) => {
                 self.info_message.set(None);
-                let read = self.load_game(&game).await;
-                // Removed by a message whose answer was lost with the connection.
-                // One that was not listed was opened by its link, and stays.
-                let is_unlisted = was_listed.as_ref() == Some(&game) && !self.is_listed(&game);
-                if listed.is_ok() && is_unlisted && self.is_over(&game) {
-                    self.turn_to(None);
-                }
-                read.and(listed)
+                self.load_game(&game).await.and(listed)
             }
             (None, Some(_)) if self.new_games.peek().in_panel().is_some() => {
                 self.info_message.set(None);
@@ -537,16 +538,6 @@ impl Client {
                 Ok(())
             }
         }
-    }
-
-    /// Whether the game is the open one and is over.
-    fn is_over(&self, game: &GameId) -> bool {
-        !self.has_left(game)
-            && self
-                .cache
-                .peek()
-                .as_ref()
-                .is_some_and(|view| view.game_id == *game && view.status.is_over())
     }
 
     /// Whether the game is in the player's list as last read.
@@ -984,10 +975,11 @@ impl Client {
 
     /// Calls the open game off, before its start, and takes it off the page and
     /// the list. Where the answer does not say that it was, the list does.
-    pub fn call_off(self) {
+    pub fn call_off(mut self) {
         let Some(game) = self.selected.peek().clone() else {
             return;
         };
+        self.removing.set(Some(game.clone()));
         self.run(async move {
             let problem = self.submit(&game, GameMessage::CallOff).await.err();
             let listed = self.load_games().await;
@@ -1128,8 +1120,9 @@ impl Client {
 
     /// Takes a game the player is done with off their list, and closes it if it is
     /// open.
-    pub fn hide(self, view: GameView) {
+    pub fn hide(mut self, view: GameView) {
         let Some(viewer) = self.viewer() else { return };
+        self.removing.set(Some(view.game_id.clone()));
         self.run(async move {
             for message in hide_messages(&view, &viewer) {
                 self.submit(&view.game_id, message).await?;

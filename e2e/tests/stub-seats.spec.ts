@@ -2150,34 +2150,40 @@ test('a removed game opened by its link stays open when the connection is back',
   await expect(outcome(page)).toHaveCount(1);
 });
 
-test('a call-off whose answer is lost with the connection closes once that is back', async ({
-  page,
-  stub,
-}) => {
-  const sockets: { close(how: { code: number }): Promise<void> }[] = [];
-  await page.routeWebSocket(/.*/, (socket) => {
-    sockets.push(socket);
+for (const first of ['the reconnect', 'the list']) {
+  test(`a call-off whose answer is lost with the connection closes after ${first}`, async ({
+    page,
+    stub,
+  }) => {
+    const sockets: { close(how: { code: number }): Promise<void> }[] = [];
+    await page.routeWebSocket(/.*/, (socket) => {
+      sockets.push(socket);
+    });
+    const game = joined();
+    await stub.put(game);
+    await stub.signIn(page, 'alice');
+    await button(page, 'Remove Game').click();
+    await loseMessage(page, true);
+    const list = /\/games(\?.*)?$/;
+    await page.route(list, (route) => route.abort());
+    await stub.answer({
+      on: 'call_off',
+      then: { ...game, status: 'aborted', version: 2 },
+      unlist: true,
+    });
+    await page.getByRole('dialog').getByRole('button', { name: 'Remove Game' }).click();
+    await idle(page);
+    await expect(outcome(page)).toHaveCount(1);
+    await page.unroute(list);
+    // The list is read every ten seconds, reconnected or not.
+    if (first === 'the list') {
+      await expect(page.locator('.game-row')).toHaveCount(0, { timeout: 15_000 });
+    }
+    await Promise.all(sockets.map((socket) => socket.close({ code: 1001 })));
+    await expect(page.locator('.game-row')).toHaveCount(0);
+    await expect(outcome(page)).toHaveCount(0);
   });
-  const game = joined();
-  await stub.put(game);
-  await stub.signIn(page, 'alice');
-  await button(page, 'Remove Game').click();
-  await loseMessage(page, true);
-  const list = /\/games(\?.*)?$/;
-  await page.route(list, (route) => route.abort());
-  await stub.answer({
-    on: 'call_off',
-    then: { ...game, status: 'aborted', version: 2 },
-    unlist: true,
-  });
-  await page.getByRole('dialog').getByRole('button', { name: 'Remove Game' }).click();
-  await idle(page);
-  await expect(outcome(page)).toHaveCount(1);
-  await page.unroute(list);
-  await Promise.all(sockets.map((socket) => socket.close({ code: 1001 })));
-  await expect(page.locator('.game-row')).toHaveCount(0);
-  await expect(outcome(page)).toHaveCount(0);
-});
+}
 
 for (const state of ['by_name', 'claimed'] as const) {
   const who = state === 'claimed' ? 'a player who joined' : 'nobody yet joined';
