@@ -436,10 +436,26 @@ mod tests {
             GameMessage::SeatWithdrawn { seat: spent },
         )
         .unwrap();
+        let declined_named = named(&mut game, "carol");
+        decline(&mut game, "carol", declined_named).unwrap();
+        let declined_link = emailed(&mut game);
+        link_decline(&mut game, declined_link).unwrap();
+        let accepted_link = emailed(&mut game);
+        link_accept(&mut game, "dave", accepted_link).unwrap();
+        let emailed_seat = emailed(&mut game);
         send(&mut game, "alice", GameMessage::Abort).unwrap();
         let before = snapshot(&game);
 
-        for seat in [open_seat, named_seat, spent, SeatId(99)] {
+        for seat in [
+            open_seat,
+            named_seat,
+            emailed_seat,
+            spent,
+            declined_named,
+            declined_link,
+            accepted_link,
+            SeatId(99),
+        ] {
             let accepted = accept(&mut game, "mallory", seat);
             refused(accepted, &game, &before, ApplyError::GameAborted);
             let declined = decline(&mut game, "mallory", seat);

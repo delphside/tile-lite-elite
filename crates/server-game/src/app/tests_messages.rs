@@ -1485,8 +1485,22 @@ async fn a_decline_by_link_takes_no_account_and_names_nobody() {
     let alice = register_player(build_router(state.clone()), "Alice").await;
     let carol = register_player(build_router(state.clone()), "Carol").await;
 
-    // With no token, a valid one and a made-up one: the same answer.
-    for token in [None, Some(carol.session_token.as_str()), Some("made-up")] {
+    let dave = register_player(build_router(state.clone()), "Dave").await;
+    let expired = sqlx::query("update sessions set expires_at = 1 where player_id = ?1")
+        .bind(&dave.player_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+
+    // With no token, a valid one, an expired one and a made-up one: the same
+    // answer.
+    for token in [
+        None,
+        Some(carol.session_token.as_str()),
+        Some(dave.session_token.as_str()),
+        Some("made-up"),
+    ] {
         let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
         let before = version_of(&state, &game_id).await;
         let rows = log_rows(&state, &game_id).await.len();
@@ -1515,6 +1529,7 @@ async fn a_decline_by_link_takes_no_account_and_names_nobody() {
         assert_eq!(kind, "invitation_declined");
         assert_eq!(actor, &None, "{token:?}");
         assert!(!payload.contains(&carol.player_id) && !payload.contains("@"));
+        assert!(!payload.contains(&dave.player_id));
         let row = row_of(&state, &link).await;
         assert_eq!(row.status, "rejected");
         assert_eq!(row.invited_player_id, None);

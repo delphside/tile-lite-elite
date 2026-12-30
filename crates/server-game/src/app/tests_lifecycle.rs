@@ -687,6 +687,33 @@ async fn a_seat_keeps_its_one_invitation_and_a_new_seat_for_the_same_player_has_
     }
     assert_eq!(mails_to(&log, "bob@example.com"), 1, "no second email");
     assert_eq!(mails_to(&log, "carol@example.com"), 1, "no second email");
+    // A new seat for the same address, alongside the seat still invited and then
+    // after a decline: its own ID and its own email each time; the first keeps
+    // its own.
+    let seat_for_carol = || async {
+        let new_seat = NewSeatDto::ByEmail {
+            email: "carol@example.com".to_string(),
+        };
+        let app = build_router(state.clone());
+        let answer = accepted(send_add_seat(app, a, &game_id, new_seat).await).await;
+        answer.game.seats.last().map(|seat| seat.id).unwrap()
+    };
+    let second_email = seat_for_carol().await;
+    let second_link = invitation_of(&state, &game_id, second_email).await;
+    assert_ne!(second_link, first[1].1[0].0, "a new ID");
+    assert_eq!(mails_to(&log, "carol@example.com"), 2, "alongside");
+    let declined = send_decline_by_link(build_router(state.clone()), None, &second_link).await;
+    assert_eq!(declined.status(), StatusCode::NO_CONTENT);
+    let third_email = seat_for_carol().await;
+    let third_link = invitation_of(&state, &game_id, third_email).await;
+    assert!(![&first[1].1[0].0, &second_link].contains(&&third_link));
+    assert_eq!(mails_to(&log, "carol@example.com"), 3, "after a decline");
+    assert_eq!(
+        rows_of(by_email).await,
+        first[1].1,
+        "the first keeps its own"
+    );
+    assert_eq!(rows_of(second_email).await.len(), 1);
     // An answer by link fills its own seat, on the row it was sent under.
     let link = invitation_of(&state, &game_id, by_email).await;
     let answer = accept_link(&state, Some(&dave.session_token), &link).await;
@@ -741,7 +768,7 @@ async fn a_seat_keeps_its_one_invitation_and_a_new_seat_for_the_same_player_has_
     );
     assert_eq!(mails_to(&log, "bob@example.com"), 2, "a second invitation");
 
-    // After a decline, and again for the address.
+    // After a decline, and again for the address, after an accept.
     accepted(send_decline(build_router(state.clone()), b, &game_id, by_name).await).await;
     let third = accepted(
         send_add_seat(
@@ -796,7 +823,7 @@ async fn a_seat_keeps_its_one_invitation_and_a_new_seat_for_the_same_player_has_
         vec![(link.clone(), "accepted".to_string())],
         "the first keeps its own"
     );
-    assert_eq!(mails_to(&log, "carol@example.com"), 2);
+    assert_eq!(mails_to(&log, "carol@example.com"), 4);
 }
 
 async fn ok(what: &str, response: Answer) -> api::game::AcceptedDto {
