@@ -57,13 +57,42 @@ async function hideThenShow(page: Page) {
 /// compatibility notice gets in the way.
 const STUB_SERVER_APP = '9.9.9+stubbed';
 
+/// As `STUB_SERVER_APP`'s server answers when no version is under test, whatever
+/// the one these run against was told.
+const unnamed = ({ test_version, ...health }: Record<string, unknown>) => ({
+  ...health,
+  app_version: STUB_SERVER_APP,
+});
+
 test.describe('R5: the top bar says whose version it is', () => {
+  test('a version under test is named, with the server\'s versions beside the client\'s', async ({ page }) => {
+    await stubHealth(page, (health) => ({ ...unnamed(health), test_version: '#71 WP B-3' }));
+    await page.goto('/');
+
+    const line = page.locator('.topbar-version');
+    await expect(line).toHaveText(
+      /^#71 WP B-3 · client app \S+ · api \d+\.\d+ · server app 9\.9\.9\+stubbed · api \d+\.\d+$/,
+    );
+    // All of it can be read, on a phone too.
+    const { overflow, right, page: width } = await line.evaluate((shown) => {
+      const text = document.createRange();
+      text.selectNodeContents(shown);
+      return {
+        overflow: shown.scrollWidth - shown.clientWidth,
+        right: text.getBoundingClientRect().right,
+        page: document.documentElement.clientWidth,
+      };
+    });
+    expect(overflow).toBeLessThanOrEqual(0);
+    expect(right).toBeLessThanOrEqual(width);
+  });
+
   test('a dev build shows the server\'s version as well as the client\'s', async ({ page, request }) => {
     test.skip(
       (await servedBuildId(request)) !== null,
       'a release bundle shows no server part; its case is below',
     );
-    await stubHealth(page, (health) => ({ ...health, app_version: STUB_SERVER_APP }));
+    await stubHealth(page, unnamed);
     await page.goto('/');
 
     const line = page.locator('.topbar-version');
@@ -77,7 +106,7 @@ test.describe('R5: the top bar says whose version it is', () => {
       'a dev build shows the server too; its case is above',
     );
     // Whatever the server says about itself, a release top bar is the client's.
-    await stubHealth(page, (health) => ({ ...health, app_version: STUB_SERVER_APP }));
+    await stubHealth(page, unnamed);
     await page.goto('/');
 
     const line = page.locator('.topbar-version');

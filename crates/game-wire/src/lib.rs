@@ -30,9 +30,9 @@ pub use convert::{
 pub use link::{Accepted, GameLink, LinkError, SubmitError};
 pub use message::{GameMessage, NewSeat};
 pub use view::{
-    ChatMessage, Departure, FinalBonus, GameId, GameStatus, GameUpdate, GameView, Invitation,
-    MoveKind, MoveRecord, PlayerId, PlayerRef, SeatId, SeatRack, SeatRef, SeatState, SeatView,
-    Variant,
+    ChatContent, ChatMessage, Departure, FinalBonus, GameId, GameStatus, GameUpdate, GameView,
+    Invitation, MoveKind, MoveRecord, PlayerId, PlayerRef, SeatId, SeatRack, SeatRef, SeatState,
+    SeatView, Variant,
 };
 
 #[cfg(feature = "bot")]

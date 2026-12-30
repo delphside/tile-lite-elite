@@ -206,7 +206,7 @@ async fn the_first_change_to_a_game_with_no_log_is_logged_at_the_next_version() 
     );
     // Saved with no log row.
     let held = game.version();
-    save_game_logged(&pool, &game, None).await.expect("saved");
+    save_game_logged(&pool, &game, &[]).await.expect("saved");
 
     let mut loaded = load_game(&pool, "old-game")
         .await
@@ -227,7 +227,7 @@ async fn the_first_change_to_a_game_with_no_log_is_logged_at_the_next_version() 
         payload_json: "{}".to_string(),
         activity: false,
     };
-    save_game_logged(&pool, &loaded, Some(&row))
+    save_game_logged(&pool, &loaded, std::slice::from_ref(&row))
         .await
         .expect("the first change is saved with its row");
 

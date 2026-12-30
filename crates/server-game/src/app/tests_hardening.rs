@@ -264,6 +264,7 @@ async fn an_invitees_email_is_shown_only_to_the_creator() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,

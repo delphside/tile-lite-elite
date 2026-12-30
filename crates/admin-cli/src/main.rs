@@ -152,9 +152,9 @@ enum GamesAction {
     /// rating history. Refused for a game in play (ADM-2): abort it first with
     /// `force-end`, or wait for it to end or time out.
     Delete { game_id: String },
-    /// Abort a stuck or abandoned game, waiting or in play, as its creator
-    /// may: it records no result and changes nobody's rating. Refused for a
-    /// game that has already finished or been aborted.
+    /// Abort a stuck or abandoned game, waiting or in play: it records no
+    /// result, changes nobody's rating and stays on its creator's list. Refused
+    /// for a game that has already finished or been aborted.
     ForceEnd { game_id: String },
 }
 

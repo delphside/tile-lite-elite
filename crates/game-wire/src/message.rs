@@ -31,7 +31,21 @@ pub enum GameMessage {
     ForceResign {
         seat: u8,
     },
+    /// Ends a game in play. The creator's only (GAME-1).
     Abort,
+    /// Ends a game that has not started and takes it off its creator's list,
+    /// in one change. The creator's only.
+    CallOff,
+    /// Another edition for a game that has not started, by its registry name.
+    /// The creator's only.
+    EditionChanged {
+        variant: String,
+    },
+    /// Another time per move for a game that has not started. The creator's
+    /// only.
+    MoveTimeLimitChanged {
+        move_time_limit_seconds: u64,
+    },
     /// An invited seat's invitation is sent with it.
     SeatAdded {
         seat: NewSeat,

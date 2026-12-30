@@ -153,7 +153,7 @@ async fn save_as_it_is(state: &AppState, game_id: &str) {
     let game = state.lock_game(game_id).await.expect("the game exists");
     let mut saved = GameSession::clone(&game);
     saved.set_unsaved(false);
-    persistence::save_game_logged(&state.db, &saved, None)
+    persistence::save_game_logged(&state.db, &saved, &[])
         .await
         .expect("saved");
 }

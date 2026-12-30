@@ -2,9 +2,9 @@
 //!
 //! Each is listed in docs/4.4.1 under *Product settings held in code*.
 
-/// The fewest seats a game may have. Below this the finish rule — one seat or
-/// fewer still playing means the last one standing has won — is true before
-/// anybody has left (GAME-3).
+/// The fewest occupied seats a game may start with (GAME-3). Never below two:
+/// GAME-2 would end a one-seat game on its first turn, with that seat the
+/// winner.
 pub const MINIMUM_SEATS: usize = 2;
 
 /// Default per-move time limit: 72 hours, chosen for async play where

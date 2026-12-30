@@ -107,6 +107,7 @@ impl NewGame {
             language: None,
             board_layout: None,
             move_time_limit_seconds: self.move_time_limit_seconds,
+            start: false,
         }
     }
 }

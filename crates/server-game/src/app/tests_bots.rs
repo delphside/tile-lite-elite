@@ -60,6 +60,7 @@ async fn gwen_with_two_greedy(
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -157,7 +158,7 @@ async fn the_server_starts_a_bot_for_each_game_it_loads_under_way() {
         game.current_seat = 1;
         let mut saved = GameSession::clone(&game);
         saved.set_unsaved(false);
-        persistence::save_game_logged(&first.db, &saved, None)
+        persistence::save_game_logged(&first.db, &saved, &[])
             .await
             .expect("saved");
     }
@@ -397,7 +398,7 @@ async fn no_bot_is_made_at_start_up_for_a_game_already_over() {
         game.status = api::GameStatus::Aborted;
         let mut saved = GameSession::clone(&game);
         saved.set_unsaved(false);
-        persistence::save_game_logged(&first.db, &saved, None)
+        persistence::save_game_logged(&first.db, &saved, &[])
             .await
             .expect("saved");
         assert!(bots::engine_seats_to_run(&game).is_empty());

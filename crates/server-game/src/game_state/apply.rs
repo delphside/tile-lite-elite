@@ -10,7 +10,7 @@ use rules_shared::{MoveError, format_move_error};
 
 use super::{GameSession, MAX_CHAT_MESSAGE_LEN, Refusal};
 use api::game::{GameEventDto, InfoReason};
-use api::settings::MINIMUM_SEATS;
+use api::settings::{MAX_MOVE_TIME_LIMIT_SECONDS, MIN_MOVE_TIME_LIMIT_SECONDS, MINIMUM_SEATS};
 use api::{GameStatus, Reason};
 
 /// The end a change caused: the winner and the end-of-game rack adjustments.
@@ -141,6 +141,12 @@ pub enum GameEvent {
     },
     Started,
     Aborted,
+    EditionChanged {
+        variant: String,
+    },
+    MoveTimeLimitChanged {
+        move_time_limit_seconds: u64,
+    },
     SeatAdded {
         seat: SeatId,
     },
@@ -182,8 +188,8 @@ pub enum GameEvent {
 impl GameEvent {
     /// Whether the change is RET-3's activity, which the save records in
     /// `games.last_activity_at`: a seat added, withdrawn, reordered, accepted
-    /// or declined, or a keep on a waiting game (`KeepRequested` is only made of
-    /// one). Never a chat, a hide, a rename or a reminder; and a move or the
+    /// or declined, a change of the terms, or a keep on a waiting game
+    /// (`KeepRequested` is only made of one). Never a chat, a hide, a rename or a reminder; and a move or the
     /// start belong to the games' own reading of activity, which is the latest
     /// move.
     pub fn is_activity(&self) -> bool {
@@ -195,6 +201,8 @@ impl GameEvent {
                 | Self::InvitationAccepted { .. }
                 | Self::InvitationDeclined { .. }
                 | Self::KeepRequested
+                | Self::EditionChanged { .. }
+                | Self::MoveTimeLimitChanged { .. }
         )
     }
 
@@ -211,6 +219,8 @@ impl GameEvent {
             Self::TimedOut { .. } => "timed_out",
             Self::Started => "started",
             Self::Aborted => "aborted",
+            Self::EditionChanged { .. } => "edition_changed",
+            Self::MoveTimeLimitChanged { .. } => "move_time_limit_changed",
             Self::SeatAdded { .. } => "seat_added",
             Self::SeatWithdrawn { .. } => "seat_withdrawn",
             Self::SeatsSwapped { .. } => "seats_swapped",
@@ -257,6 +267,14 @@ impl GameEvent {
             Self::TimedOut { seat } => Dto::TimedOut { seat: *seat },
             Self::Started => Dto::Started,
             Self::Aborted => Dto::Aborted,
+            Self::EditionChanged { variant } => Dto::EditionChanged {
+                variant: variant.clone(),
+            },
+            Self::MoveTimeLimitChanged {
+                move_time_limit_seconds,
+            } => Dto::MoveTimeLimitChanged {
+                move_time_limit_seconds: *move_time_limit_seconds,
+            },
             Self::SeatAdded { seat } => Dto::SeatAdded { seat: seat.0 },
             Self::SeatWithdrawn { seat } => Dto::SeatWithdrawn { seat: seat.0 },
             Self::SeatsSwapped { a, b } => Dto::SeatsSwapped { a: a.0, b: b.0 },
@@ -337,15 +355,19 @@ pub enum Finish {
     Played,
 }
 
-/// Which change of the roster came after the start. Each keeps the sentence
+/// Which change of a game not started came after the start. Each keeps the sentence
 /// its route has always answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SeatChange {
+pub enum BeforeStart {
     Add,
     Withdraw,
     Reorder,
     /// Accepting or declining an invitation.
     Invitation,
+    /// The edition or the time per move.
+    Terms,
+    /// Calling the game off.
+    CallOff,
 }
 
 /// Why a message was refused. A refused message changes nothing and moves no
@@ -368,8 +390,17 @@ pub enum ApplyError {
     GameNotActiveToResign,
     /// A force-resignation in a game that is not under way.
     GameNotActiveToForceResign,
-    /// An abort of a game already `Finished` or `Aborted`.
+    /// An abort of a game that has not started, which is called off instead.
+    GameNotActiveToAbort,
+    /// An abort or a calling off of a game already `Finished` or `Aborted`.
     GameOver,
+    /// No edition that a new game may be played in has this name.
+    UnknownEdition {
+        variant: String,
+    },
+    MoveTimeLimitOutOfRange {
+        requested: u64,
+    },
     /// A start, a keep, an accept or a decline on an aborted game: the
     /// player is told why. Checked before anything else about an invitation
     /// (71-04, *Who may accept*); only an `Active` or `Finished` game answers a
@@ -382,8 +413,8 @@ pub enum ApplyError {
     /// play, or a link's seat is not an emailed one still `Invited`, or is
     /// addressed to another account (INV-3).
     InvitationNotAvailable,
-    /// A change of the roster after the start.
-    SeatChangeAfterStart(SeatChange),
+    /// A change that only a game not started takes, after the start.
+    AfterStart(BeforeStart),
     /// A start while a seat is still `Invited`: it might yet be filled.
     SeatsNotFilled,
     /// A start with fewer than `MINIMUM_SEATS` seats left once the spent ones
@@ -441,26 +472,54 @@ impl From<ApplyError> for Refusal {
                 Reason::GameNotActive,
                 "The game must be active to force-resign a seat",
             ),
+            ApplyError::GameNotActiveToAbort => {
+                Refusal::new(Reason::GameNotActive, "The game must be active to abort")
+            }
+            ApplyError::UnknownEdition { variant } => {
+                refusal!(Reason::UnknownVariant, "Unknown game variant '{variant}'")
+            }
+            ApplyError::MoveTimeLimitOutOfRange { requested } => {
+                let (least, most) = (MIN_MOVE_TIME_LIMIT_SECONDS, MAX_MOVE_TIME_LIMIT_SECONDS);
+                refusal!(
+                    Reason::MoveTimeLimitOutOfRange,
+                    "move_time_limit_seconds must be between {least} and {most} seconds (got {requested})"
+                )
+                .with_violation(
+                    "move_time_limit_seconds",
+                    requested,
+                    requested.clamp(least, most),
+                )
+            }
             ApplyError::GameOver => {
                 Refusal::new(Reason::GameAlreadyEnded, "The game has already ended")
             }
-            ApplyError::SeatChangeAfterStart(SeatChange::Add) => Refusal::new(
+            ApplyError::AfterStart(BeforeStart::Add) => Refusal::new(
                 Reason::GameNotWaiting,
                 "Seats can only be added before the game starts",
             ),
-            ApplyError::SeatChangeAfterStart(SeatChange::Withdraw) => Refusal::new(
+            ApplyError::AfterStart(BeforeStart::Withdraw) => Refusal::new(
                 Reason::GameNotWaiting,
                 "A seat can only be withdrawn before the game starts",
             ),
-            ApplyError::SeatChangeAfterStart(SeatChange::Reorder) => Refusal::new(
+            ApplyError::AfterStart(BeforeStart::Reorder) => Refusal::new(
                 Reason::GameNotWaiting,
                 "Seats can only be reordered before the game starts",
             ),
-            ApplyError::SeatChangeAfterStart(SeatChange::Invitation) => Refusal::new(
+            ApplyError::AfterStart(BeforeStart::Invitation) => Refusal::new(
                 Reason::GameNotWaiting,
                 "An invitation can only be answered before the game starts",
             ),
-            ApplyError::GameAborted => Refusal::new(Reason::GameAborted, "This game was aborted"),
+            ApplyError::AfterStart(BeforeStart::Terms) => Refusal::new(
+                Reason::GameNotWaiting,
+                "The edition and the time per move can only be changed before the game starts",
+            ),
+            ApplyError::AfterStart(BeforeStart::CallOff) => Refusal::new(
+                Reason::GameNotWaiting,
+                "A game can only be called off before it starts",
+            ),
+            ApplyError::GameAborted => {
+                Refusal::new(Reason::GameAborted, "This game was called off")
+            }
             ApplyError::NotYourInvitation => Refusal::new(
                 Reason::NotYourInvitation,
                 "This invitation was not sent to you",
@@ -572,7 +631,25 @@ impl GameSession {
                 }
                 GameMessage::Resign { seat } => self.resign_seat(seat, now, elapsed_us)?,
                 GameMessage::ForceResign { seat } => self.force_resign_seat(seat, now)?,
-                GameMessage::Abort => self.abort_game(now, "Game aborted by the creator")?,
+                GameMessage::Abort => {
+                    if self.status == GameStatus::Waiting {
+                        return Err(ApplyError::GameNotActiveToAbort);
+                    }
+                    self.abort_game(now, "Game aborted by the creator")?
+                }
+                GameMessage::CallOff => self.call_off(&sender, now)?,
+                GameMessage::EditionChanged { variant } => {
+                    match self.change_edition(variant, now)? {
+                        Some(event) => event,
+                        None => return Ok(Applied::nothing(self.version)),
+                    }
+                }
+                GameMessage::MoveTimeLimitChanged {
+                    move_time_limit_seconds,
+                } => match self.change_move_time_limit(move_time_limit_seconds, now)? {
+                    Some(event) => event,
+                    None => return Ok(Applied::nothing(self.version)),
+                },
                 GameMessage::Start => {
                     match self.status {
                         GameStatus::Waiting => {}
@@ -823,14 +900,14 @@ mod tests {
     #[test]
     fn a_start_for_an_aborted_game_is_refused() {
         let mut game = waiting(2);
-        send(&mut game, GameMessage::Abort).unwrap();
+        send(&mut game, GameMessage::CallOff).unwrap();
         refused(&mut game, GameMessage::Start, ApplyError::GameAborted);
     }
 
     #[test]
     fn a_keep_for_an_aborted_game_is_refused() {
         let mut game = waiting(2);
-        send(&mut game, GameMessage::Abort).unwrap();
+        send(&mut game, GameMessage::CallOff).unwrap();
         refused(
             &mut game,
             GameMessage::KeepRequested,
@@ -1230,8 +1307,8 @@ mod tests {
     }
 
     #[test]
-    fn an_abort_ends_a_waiting_game_with_no_finish_and_a_second_is_refused() {
-        let mut game = waiting(2);
+    fn an_abort_ends_a_game_in_play_with_no_finish_and_a_second_is_refused() {
+        let mut game = started(2);
         let version = game.version();
         let applied = send(&mut game, GameMessage::Abort).unwrap();
         assert_eq!(applied.event, Some(GameEvent::Aborted));
@@ -1265,8 +1342,7 @@ mod tests {
             })
         );
         assert_eq!((game.version(), game.turn()), (version + 1, turn));
-        assert_eq!(game.messages[0].body, "gg");
-        assert_eq!(game.messages[0].display_name, "Seat 1");
+        assert_eq!(game.messages[0].posted(), Some(("bob", "Seat 1", "gg")));
         assert_eq!(game.messages[0].created_at, NOW);
     }
 
@@ -1428,7 +1504,7 @@ mod tests {
             ("finished", finished()),
             ("aborted", {
                 let mut game = waiting(2);
-                send(&mut game, GameMessage::Abort).unwrap();
+                send(&mut game, GameMessage::CallOff).unwrap();
                 game
             }),
         ] {
@@ -1709,7 +1785,30 @@ mod tests {
                 by("alice", GameMessage::ForceResign { seat: 2 }),
                 1,
             ),
-            ("Abort", waiting(2), by("alice", GameMessage::Abort), 1),
+            ("Abort", started(2), by("alice", GameMessage::Abort), 1),
+            ("CallOff", waiting(2), by("alice", GameMessage::CallOff), 1),
+            (
+                "EditionChanged",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::EditionChanged {
+                        variant: "german".into(),
+                    },
+                ),
+                1,
+            ),
+            (
+                "MoveTimeLimitChanged",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::MoveTimeLimitChanged {
+                        move_time_limit_seconds: 7200,
+                    },
+                ),
+                1,
+            ),
             ("Start", waiting(2), by("alice", GameMessage::Start), 1),
             (
                 "ChatPosted",
@@ -1919,6 +2018,9 @@ mod tests {
                     GameMessage::Resign { .. } => "Resign",
                     GameMessage::ForceResign { .. } => "ForceResign",
                     GameMessage::Abort => "Abort",
+                    GameMessage::CallOff => "CallOff",
+                    GameMessage::EditionChanged { .. } => "EditionChanged",
+                    GameMessage::MoveTimeLimitChanged { .. } => "MoveTimeLimitChanged",
                     GameMessage::SeatAdded { .. } => "SeatAdded",
                     GameMessage::InvitationAccepted { .. } => "InvitationAccepted",
                     GameMessage::InvitationDeclined { .. } => "InvitationDeclined",
@@ -1954,8 +2056,8 @@ mod tests {
                 assert_eq!(applied.event, None, "{name}: nothing is logged");
             }
         }
-        // 15 messages a player sends, 7 the server issues, and every one a row.
-        assert_eq!(arms_seen.len(), 15 + 7, "{arms_seen:?}");
+        // 18 messages a player sends, 7 the server issues, and every one a row.
+        assert_eq!(arms_seen.len(), 18 + 7, "{arms_seen:?}");
     }
 
     /// The other half of the table: a refused message of each arm changes
@@ -1964,7 +2066,7 @@ mod tests {
     fn a_refused_message_of_every_arm_changes_nothing() {
         let aborted = {
             let mut game = waiting(2);
-            send(&mut game, GameMessage::Abort).unwrap();
+            send(&mut game, GameMessage::CallOff).unwrap();
             game
         };
         let rack = rack_of(&['A', 'T']);
@@ -2016,6 +2118,36 @@ mod tests {
                 "Abort of a finished game",
                 finished(),
                 by("alice", GameMessage::Abort),
+            ),
+            (
+                "Abort of a game not started",
+                waiting(2),
+                by("alice", GameMessage::Abort),
+            ),
+            (
+                "CallOff after the start",
+                started(2),
+                by("alice", GameMessage::CallOff),
+            ),
+            (
+                "EditionChanged to no edition",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::EditionChanged {
+                        variant: "klingon".into(),
+                    },
+                ),
+            ),
+            (
+                "MoveTimeLimitChanged to ten seconds",
+                waiting(2),
+                by(
+                    "alice",
+                    GameMessage::MoveTimeLimitChanged {
+                        move_time_limit_seconds: 10,
+                    },
+                ),
             ),
             (
                 "Start of an aborted game",
@@ -2209,7 +2341,7 @@ mod tests {
                 by("alice", GameMessage::ForceResign { seat: 2 }),
                 0,
             ),
-            ("an abort", waiting(2), by("alice", GameMessage::Abort), 0),
+            ("an abort", started(2), by("alice", GameMessage::Abort), 0),
             (
                 "an admin abort",
                 started(2),
@@ -2539,8 +2671,8 @@ mod tests {
             .count()
     }
 
-    /// GAME-1: an abort from `Waiting` freezes the `Invited` and `Claimed`
-    /// seats as they stand, and one from `Active` the `Playing` and `Departed`
+    /// GAME-1: calling a game off freezes the `Invited` and `Claimed` seats as
+    /// they stand, and an abort from `Active` the `Playing` and `Departed`
     /// ones; afterwards every play and seat message is refused and a chat is
     /// still accepted; an abort of a `Finished` or an `Aborted` game is refused.
     #[test]
@@ -2614,11 +2746,13 @@ mod tests {
         };
 
         let from_waiting = {
-            // Alice and Bob claimed, Carol invited and not yet answered; the
-            // abort cancels her invitation (GAME-1), so she may not chat.
+            // Alice and Bob claimed, Carol invited and not yet answered; calling
+            // it off cancels her invitation (GAME-1), so she may not chat.
             let mut game = waiting_with_a_third("name");
-            let frozen: Vec<_> = game.seats().to_vec();
-            send_as(&mut game, "alice", GameMessage::Abort);
+            let mut frozen: Vec<_> = game.seats().to_vec();
+            send_as(&mut game, "alice", GameMessage::CallOff);
+            // Calling it off takes it off her own list, her seat's too.
+            frozen[0].hidden_by_player = true;
             (game, frozen, vec!["alice", "bob"])
         };
         let from_active = {
@@ -2713,6 +2847,25 @@ mod tests {
                 ApplyError::GameNotActiveToForceResign,
                 Reason::GameNotActive,
             ),
+            (ApplyError::GameNotActiveToAbort, Reason::GameNotActive),
+            (
+                ApplyError::UnknownEdition {
+                    variant: "klingon".into(),
+                },
+                Reason::UnknownVariant,
+            ),
+            (
+                ApplyError::MoveTimeLimitOutOfRange { requested: 10 },
+                Reason::MoveTimeLimitOutOfRange,
+            ),
+            (
+                ApplyError::AfterStart(BeforeStart::Terms),
+                Reason::GameNotWaiting,
+            ),
+            (
+                ApplyError::AfterStart(BeforeStart::CallOff),
+                Reason::GameNotWaiting,
+            ),
             (ApplyError::GameOver, Reason::GameAlreadyEnded),
             (
                 ApplyError::CreatorSeatProtected,
@@ -2732,15 +2885,15 @@ mod tests {
             (ApplyError::BagTooSmall, Reason::MoveRefused),
             (ApplyError::TilesNotInRack, Reason::MoveRefused),
             (
-                ApplyError::SeatChangeAfterStart(SeatChange::Add),
+                ApplyError::AfterStart(BeforeStart::Add),
                 Reason::GameNotWaiting,
             ),
             (
-                ApplyError::SeatChangeAfterStart(SeatChange::Withdraw),
+                ApplyError::AfterStart(BeforeStart::Withdraw),
                 Reason::GameNotWaiting,
             ),
             (
-                ApplyError::SeatChangeAfterStart(SeatChange::Reorder),
+                ApplyError::AfterStart(BeforeStart::Reorder),
                 Reason::GameNotWaiting,
             ),
             (ApplyError::SeatsNotFilled, Reason::SeatsNotFilled),
@@ -2755,7 +2908,7 @@ mod tests {
                 Reason::InvitationNotAvailable,
             ),
             (
-                ApplyError::SeatChangeAfterStart(SeatChange::Invitation),
+                ApplyError::AfterStart(BeforeStart::Invitation),
                 Reason::GameNotWaiting,
             ),
             (ApplyError::Unknown("x".into()), Reason::Internal),
@@ -2780,7 +2933,10 @@ mod tests {
                 ApplyError::GameAborted => "GameAborted",
                 ApplyError::NotYourInvitation => "NotYourInvitation",
                 ApplyError::InvitationNotAvailable => "InvitationNotAvailable",
-                ApplyError::SeatChangeAfterStart(_) => "SeatChangeAfterStart",
+                ApplyError::AfterStart(_) => "AfterStart",
+                ApplyError::GameNotActiveToAbort => "GameNotActiveToAbort",
+                ApplyError::UnknownEdition { .. } => "UnknownEdition",
+                ApplyError::MoveTimeLimitOutOfRange { .. } => "MoveTimeLimitOutOfRange",
                 ApplyError::SeatsNotFilled => "SeatsNotFilled",
                 ApplyError::TooFewSeats => "TooFewSeats",
                 ApplyError::SeatSpent => "SeatSpent",
@@ -2801,7 +2957,7 @@ mod tests {
         }
         let rows: std::collections::BTreeSet<_> =
             cases.iter().map(|(error, _)| is_a_row(error)).collect();
-        assert_eq!(rows.len(), 27, "every variant has a row: {rows:?}");
+        assert_eq!(rows.len(), 30, "every variant has a row: {rows:?}");
         for (error, reason) in cases {
             assert_eq!(Refusal::from(error.clone()).reason, reason, "{error:?}");
         }

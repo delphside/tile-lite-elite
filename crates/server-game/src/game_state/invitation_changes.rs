@@ -9,20 +9,20 @@
 
 use game_wire::{PlayerId, SeatId};
 
-use super::apply::{ApplyError, GameEvent, Resolved, SeatChange};
+use super::apply::{ApplyError, BeforeStart, GameEvent, Resolved};
 use super::{GameSession, Invitation, Seat, SeatState};
 use api::GameStatus;
 
 impl GameSession {
     /// The checks an answer to an invitation makes before it looks at the
     /// seat: the abort first, so a seat already held, declined or withdrawn
-    /// still says the game was aborted (71-04), then the start.
+    /// still says the game was called off (71-04), then the start.
     fn check_invitations_open(&self) -> Result<(), ApplyError> {
         match self.status {
             GameStatus::Waiting => Ok(()),
             GameStatus::Aborted => Err(ApplyError::GameAborted),
             GameStatus::Active | GameStatus::Finished => {
-                Err(ApplyError::SeatChangeAfterStart(SeatChange::Invitation))
+                Err(ApplyError::AfterStart(BeforeStart::Invitation))
             }
         }
     }
@@ -422,7 +422,7 @@ mod tests {
         );
     }
 
-    /// 71-04, *An invitation to an aborted game says the game was aborted*:
+    /// 71-04, *An invitation to a game called off says so*:
     /// the abort is checked first, whatever else is true of the seat.
     #[test]
     fn an_aborted_game_says_so_before_anything_else_about_the_invitation() {
@@ -443,7 +443,7 @@ mod tests {
         let accepted_link = emailed(&mut game);
         link_accept(&mut game, "dave", accepted_link).unwrap();
         let emailed_seat = emailed(&mut game);
-        send(&mut game, "alice", GameMessage::Abort).unwrap();
+        send(&mut game, "alice", GameMessage::CallOff).unwrap();
         let before = snapshot(&game);
 
         for seat in [
@@ -474,7 +474,7 @@ mod tests {
         accept(&mut game, "bob", id).unwrap();
         send(&mut game, "alice", GameMessage::Start).unwrap();
         let before = snapshot(&game);
-        let why = ApplyError::SeatChangeAfterStart(SeatChange::Invitation);
+        let why = ApplyError::AfterStart(BeforeStart::Invitation);
 
         let accepted = accept(&mut game, "carol", id);
         refused(accepted, &game, &before, why.clone());
@@ -714,7 +714,7 @@ mod tests {
         let mut game = creators_game();
         let id = open(&mut game);
         accept(&mut game, "bob", id).unwrap();
-        send(&mut game, "alice", GameMessage::Abort).unwrap();
+        send(&mut game, "alice", GameMessage::CallOff).unwrap();
         let before = snapshot(&game);
 
         let refusal = send(&mut game, "alice", GameMessage::KeepRequested).unwrap_err();
@@ -1010,7 +1010,7 @@ mod tests {
             let mut game = creators_game();
             let seat = open(&mut game);
             accept(&mut game, "bob", seat).unwrap();
-            send(&mut game, "alice", GameMessage::Abort).unwrap();
+            send(&mut game, "alice", GameMessage::CallOff).unwrap();
             (game, seat)
         };
         type Make<'a> = &'a dyn Fn() -> (GameSession, SeatId);
@@ -1108,7 +1108,7 @@ mod tests {
             for aborted in [false, true] {
                 let mut game = waiting(creator);
                 if aborted {
-                    send(&mut game, creator, GameMessage::Abort).unwrap();
+                    send(&mut game, creator, GameMessage::CallOff).unwrap();
                 }
                 let state = if aborted {
                     "aborted from Waiting"

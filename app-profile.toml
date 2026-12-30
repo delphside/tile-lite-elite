@@ -65,6 +65,8 @@ non_shipping = [
   'crates/wordlist-tools/',
   # the test client: WP A's drivers, test code like e2e/, never built by the Dockerfile
   'crates/test-client/',
+  # the browser tests' stand-in for the server (#71 WP B), likewise
+  'crates/stub-server/',
   'LICENSE',
   '\.gitignore$',
   '\.markdownlint',

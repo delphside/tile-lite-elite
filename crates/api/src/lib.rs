@@ -122,8 +122,9 @@ pub mod settings;
 // been deleted (#66; migration 0009): a changed shape, in the same unreleased
 // 3.0, so the number does not move. It also brings `edition` on `RatingPointDto`
 // and `PlayerStatsDto`, which say which edition a rating is in (a rating is one
-// for each edition), and `RatingPointDto.rating_before`: additive on 3.0, fields
-// a client reads or ignores.
+// for each edition), `RatingPointDto.rating_before`, and
+// `HealthDto.test_version`: additive on 3.0, fields a client reads or ignores.
+// `CreateGameRequest.start` is one a client may leave out.
 pub const API_VERSION: ApiVersion = ApiVersion { major: 3, minor: 0 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +162,10 @@ pub struct HealthDto {
     /// `None` only for a database with nothing applied yet.
     #[serde(default)]
     pub schema_version: Option<i64>,
+    /// What a tester knows this deploy by, such as `#71 WP B-3`, where the deploy
+    /// was given one. The image is the one later released, so it cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -271,6 +276,9 @@ pub struct CreateGameRequest {
     /// How long a seat may sit on its turn before being auto-retired.
     /// `None` falls back to `settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS`.
     pub move_time_limit_seconds: Option<u64>,
+    /// Starts the game too, in the same step: both happen or neither does.
+    #[serde(default)]
+    pub start: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

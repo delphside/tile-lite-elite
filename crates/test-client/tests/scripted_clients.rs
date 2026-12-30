@@ -7,7 +7,7 @@ mod common;
 
 use api::game::{ChangeCategory, GameEventDto};
 use common::*;
-use game_wire::{GameStatus, Invitation, NewSeat, SeatId, SeatRack, SeatState};
+use game_wire::{ChatContent, GameStatus, Invitation, NewSeat, SeatId, SeatRack, SeatState};
 use test_client::NewGame;
 
 const BOB_SEAT: SeatId = SeatId(1);
@@ -101,8 +101,11 @@ async fn a_second_client_sees_every_change_the_first_makes_within_one_update() {
     })
     .await;
     assert_eq!(
-        view.messages.last().map(|m| m.body.as_str()),
-        Some("good luck")
+        view.messages.last().map(|m| m.content.clone()),
+        Some(ChatContent::Posted {
+            player: game_wire::PlayerId(bob.player_id().to_string()),
+            body: "good luck".to_string()
+        })
     );
     sees(&mut bob, said.view.version, |_| true).await;
 

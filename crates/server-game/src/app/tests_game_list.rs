@@ -64,6 +64,7 @@ async fn invited_game() -> Three {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -119,12 +120,12 @@ impl Three {
 
 use GameRelationship::{Creator, Invited, Participant, YourTurn};
 
-/// GAME-1 and GAME-12: aborting cancels every invitation still pending, so
-/// once the game is over a seat left `Invited` is not an unanswered
+/// GAME-1 and GAME-12: calling a game off cancels every invitation still
+/// pending and takes the game off its creator's list, so once the game is over a seat left `Invited` is not an unanswered
 /// invitation: it neither lists the game to its addressee, lets them read it
 /// nor lets them chat in it.
 #[tokio::test]
-async fn an_invitee_of_a_game_that_was_aborted_has_it_neither_listed_nor_chat() {
+async fn an_invitee_of_a_game_that_was_called_off_has_it_neither_listed_nor_chat() {
     let game = invited_game().await;
     assert_eq!(
         game.relationships().await,
@@ -134,12 +135,12 @@ async fn an_invitee_of_a_game_that_was_aborted_has_it_neither_listed_nor_chat() 
         accepted(send_chat(game.app.clone(), token, &game.game_id, "before").await).await;
     }
 
-    accepted(send_abort(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    accepted(send_call_off(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
 
     assert_eq!(
         game.relationships().await,
-        [Some(Participant), None, None],
-        "Alice keeps it until she hides it; a cancelled invitation lists nothing"
+        [None, None, None],
+        "it goes from Alice's list as she calls it off; a cancelled invitation lists nothing"
     );
     for token in [&game.bob.session_token, &game.carol.session_token] {
         refused(
@@ -553,7 +554,7 @@ async fn a_creator_who_withdrew_their_seat_and_hides_an_aborted_game_with_no_sea
         .await,
     )
     .await;
-    accepted(send_abort(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    force_end(game.app.clone(), &game.game_id).await;
     assert_eq!(game.relationships().await[0], Some(Creator));
     accepted(
         send_hide(
@@ -715,7 +716,7 @@ async fn a_listed_game_carries_no_rack() {
 #[tokio::test]
 async fn a_creator_holding_a_claimed_seat_hides_an_aborted_game_with_no_seat() {
     let game = invited_game().await.accepted().await;
-    accepted(send_abort(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    force_end(game.app.clone(), &game.game_id).await;
     assert!(
         game.relationships().await[0].is_some(),
         "listed until hidden"

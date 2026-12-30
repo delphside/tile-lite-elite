@@ -64,6 +64,7 @@ async fn start_with_bob_on_turn(app: Router, prefix: &str) -> HumanHumanEngine {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,

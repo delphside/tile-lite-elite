@@ -212,13 +212,41 @@ impl MoveKind {
     }
 }
 
-/// One chat message in a game, with the account that posted it.
+/// One entry of a game's chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: String,
-    pub player: PlayerId,
-    pub body: String,
     pub created_at: i64,
+    pub content: ChatContent,
+}
+
+/// What an entry of the chat says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatContent {
+    /// A player's message.
+    Posted { player: PlayerId, body: String },
+    /// From the game itself: its creator changed the edition, by its registry
+    /// name, before the start.
+    EditionChanged { variant: String },
+    /// From the game itself: its creator changed the time per move.
+    MoveTimeLimitChanged { move_time_limit_seconds: u64 },
+    /// An entry this build does not know, which is not shown.
+    Unknown,
+}
+
+impl ChatMessage {
+    /// Whether `viewer` received this entry, so that it may be unread to them:
+    /// a message somebody else posted, or a change of the game's terms to
+    /// everybody but the creator, who made it.
+    pub fn is_received_by(&self, viewer: &PlayerId, creator: &PlayerId) -> bool {
+        match &self.content {
+            ChatContent::Posted { player, .. } => player != viewer,
+            ChatContent::EditionChanged { .. } | ChatContent::MoveTimeLimitChanged { .. } => {
+                creator != viewer
+            }
+            ChatContent::Unknown => false,
+        }
+    }
 }
 
 /// The end-of-game rack bonus, when someone went out: the seat that received

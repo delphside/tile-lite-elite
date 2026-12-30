@@ -89,6 +89,7 @@ async fn create(app: &Router, creator: &PlayerSessionDto, seats: Vec<CreateSeatR
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -185,8 +186,10 @@ async fn game_with(
             // entry names him.
             if role == Role::ChatAuthor {
                 ok(send_start(app.clone(), creator, &id).await).await;
+                ok(send_abort(app.clone(), creator, &id).await).await;
+            } else {
+                ok(send_call_off(app.clone(), creator, &id).await).await;
             }
-            ok(send_abort(app.clone(), creator, &id).await).await;
             if role == Role::ChatAuthor {
                 // What the comment above says, held: the game names Zed in the
                 // chat and in no seat, so a fan-out that finds it is finding
@@ -210,7 +213,7 @@ async fn game_with(
                 assert!(
                     game.messages
                         .iter()
-                        .any(|m| Some(&m.player_id) == zed.as_ref()),
+                        .any(|m| m.posted().map(|(player, ..)| player) == zed.as_deref()),
                     "the chat names Zed"
                 );
             }
@@ -530,7 +533,7 @@ async fn a_game_is_held_from_the_moment_it_is_saved_so_a_rename_reaches_it() {
     let id = game.id.clone();
 
     // Nothing else has been awaited: the emails and the view come after this.
-    game_service::create(&state, game, &cast.alice.player_id)
+    game_service::create(&state, game, &cast.alice.player_id, false)
         .await
         .expect("a new game is saved");
     assert!(state.game_handle(&id).await.is_some(), "the game is held");

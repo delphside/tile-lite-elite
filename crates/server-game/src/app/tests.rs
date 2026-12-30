@@ -410,6 +410,7 @@ async fn create_game_and_list_games_via_http() {
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -488,6 +489,7 @@ async fn games_created_without_a_seed_get_different_racks() {
         language: None,
         board_layout: None,
         move_time_limit_seconds: None,
+        start: false,
     };
 
     let first: GameStateDto = read_json(
@@ -556,6 +558,7 @@ async fn a_second_start_answers_the_game_and_saves_and_announces_nothing() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -668,6 +671,7 @@ async fn a_finish_is_announced_after_the_ratings_are_settled() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -738,6 +742,7 @@ async fn human_move_endpoint_advances_state_and_triggers_engine_reply() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -1011,6 +1016,7 @@ async fn persisted_games_reload_into_new_app_state() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -1029,42 +1035,43 @@ async fn persisted_games_reload_into_new_app_state() {
     assert_eq!(restored.seats().len(), 2);
 }
 
-/// GAME-3. A one-seat game is not a small game — it is over on its first
-/// turn, because the finish rule reads "one seat or fewer still unresigned"
-/// as somebody having left, which is true from the start when nobody else
-/// was ever there.
+/// U13: an unset variable reaches the server as an empty one, through Compose,
+/// so both are no name, and the field is then absent rather than null.
 #[tokio::test]
-async fn creating_a_game_with_one_seat_is_rejected() {
-    let database_url = test_database_url();
-    let state = create_test_state(&database_url).await;
-    let app = build_router(state);
-    let alice = register_player(app.clone(), "Alice").await;
-
-    let response = send_json_auth(
-        app,
-        Method::POST,
-        "/games",
-        Some(&alice.session_token),
-        &CreateGameRequest {
-            seats: vec![CreateSeatRequest {
-                kind: SeatKind::Human,
-                display_name: "Alice".to_string(),
-                engine_id: None,
-                claim: Some(SeatClaim::Creator),
-            }],
-            seed: None,
-            variant: None,
-            language: None,
-            board_layout: None,
-            move_time_limit_seconds: None,
-        },
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+async fn health_names_the_version_under_test_only_where_one_was_given() {
+    let state = create_test_state(&test_database_url()).await;
+    for (given, named) in [
+        (Some("#71 WP B-3"), Some("#71 WP B-3")),
+        (Some("  #71 WP B-3 "), Some("#71 WP B-3")),
+        (None, None),
+        (Some(""), None),
+        (Some("   "), None),
+    ] {
+        let app = build_router(state.clone().with_test_version(given));
+        let health: serde_json::Value =
+            read_json(send_empty_auth(app, Method::GET, "/health", None).await).await;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(
+            health.get("test_version"),
+            named.map(serde_json::Value::from).as_ref(),
+            "{given:?}"
+        );
+    }
 }
 
-/// GAME-3, checked again where a roster can shrink. Seats may be removed
-/// after creation, so passing the check once is not enough.
+/// Only Preview's Compose file passes the version under test on, and by the
+/// name the server reads.
+#[test]
+fn preview_alone_passes_on_the_version_under_test() {
+    let passes_on = format!("{TEST_VERSION_SETTING}: ${{{TEST_VERSION_SETTING}:-}}");
+    assert!(include_str!("../../../../docker-compose.preview.yml").contains(&passes_on));
+    assert!(!include_str!("../../../../docker-compose.yml").contains(TEST_VERSION_SETTING));
+}
+
+/// GAME-3, where a roster has shrunk. A one-seat game is not a small game: it
+/// is over on its first turn, because the finish rule reads "one seat or fewer
+/// still unresigned" as somebody having left, which is true from the start when
+/// nobody else was ever there.
 #[tokio::test]
 async fn starting_a_game_cut_down_to_one_seat_is_rejected() {
     let database_url = test_database_url();
@@ -1098,6 +1105,7 @@ async fn starting_a_game_cut_down_to_one_seat_is_rejected() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -1144,6 +1152,7 @@ async fn creating_a_game_with_an_unknown_variant_is_rejected() {
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -1195,6 +1204,7 @@ async fn german_game_scores_the_same_move_differently_and_persists_its_own_rules
                     language: None,
                     board_layout: None,
                     move_time_limit_seconds: None,
+                    start: false,
                 },
             )
             .await,
@@ -1358,6 +1368,7 @@ async fn north_american_game_plays_a_move_and_persists_its_own_dictionary() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -1464,6 +1475,7 @@ async fn german_game_plays_a_move_with_an_umlaut_tile_and_persists_it() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -1572,6 +1584,7 @@ async fn create_and_start_spanish_game(
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -1929,6 +1942,7 @@ async fn a_named_seat_takes_the_invitees_own_spelling() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -2184,6 +2198,7 @@ pub(super) async fn create_two_human_game_waiting(app: Router) -> TwoHumanGame {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -2268,6 +2283,7 @@ pub(super) async fn create_three_human_game(app: Router) -> ThreeHumanGame {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -2413,6 +2429,7 @@ async fn six_player_game_ranks_finishers_by_score_then_resigners_by_recency_and_
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -2926,6 +2943,7 @@ async fn claimed_seat_rejects_actions_from_a_different_player() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -3025,6 +3043,7 @@ pub(super) async fn create_claimed_game_and_second_player(
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -3078,6 +3097,7 @@ async fn creating_a_game_without_auth_is_rejected() {
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -3174,7 +3194,6 @@ async fn seated_participant_can_chat_and_it_persists() {
     assert_eq!(response.status(), StatusCode::OK);
     let dto = accepted(response).await.game;
     assert_eq!(dto.messages.len(), 1);
-    assert_eq!(dto.messages[0].player_id, started.alice.player_id);
     assert!(
         dto.players
             .iter()
@@ -3182,7 +3201,11 @@ async fn seated_participant_can_chat_and_it_persists() {
         "the author's name is in the game's players"
     );
     // Trimmed, per `post_chat_message`'s own contract.
-    assert_eq!(dto.messages[0].body, "good luck!");
+    let posted = api::game::ChatContentDto::Posted {
+        player_id: started.alice.player_id.clone(),
+        body: "good luck!".to_string(),
+    };
+    assert_eq!(dto.messages[0].content, posted);
 
     // Shows up for the other participant too, via a plain fetch.
     let fetched: GameStateDto = read_json(
@@ -3196,7 +3219,7 @@ async fn seated_participant_can_chat_and_it_persists() {
     )
     .await;
     assert_eq!(fetched.messages.len(), 1);
-    assert_eq!(fetched.messages[0].body, "good luck!");
+    assert_eq!(fetched.messages[0].content, posted);
 }
 
 #[tokio::test]
@@ -3323,6 +3346,7 @@ async fn create_and_start_engine_game(app: Router, creator_name: &str) -> GameSt
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -4083,6 +4107,7 @@ async fn engine_vs_engine_game_runs_to_completion() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -4160,6 +4185,7 @@ async fn bot_showdown_nets_to_exactly_zero_rating_change_but_still_counts_the_ga
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -4511,6 +4537,7 @@ async fn engine_vs_engine_game_appears_in_its_creators_list() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -4575,6 +4602,7 @@ async fn removing_a_finished_engine_vs_engine_game_hides_it_from_its_unseated_cr
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -5329,8 +5357,8 @@ async fn auth_errors_name_the_field_the_form_asks_for() {
     // **The invitation flow's wording is not asserted here**, and that is a
     // judgement rather than an oversight. Its endpoint needs a signed-in player,
     // a real game and a `ConnectInfo` peer, so covering one string costs a whole
-    // fixture. The strings it uses — `Player to invite`, `a player or an email`,
-    // `No player named '<x>'` — are checked by eye on the form, which is how the
+    // fixture. The strings it uses — `Player` and `No player named '<x>'` — are
+    // checked by eye on the form, which is how the
     // inconsistency was found in the first place.
 }
 
@@ -5916,6 +5944,7 @@ async fn creating_a_game_with_an_unknown_named_invitee_is_rejected() {
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -6008,11 +6037,9 @@ pub(super) fn start_capturing_log_on_this_thread() -> LogCapture {
 
 /// This is a regression test for a real bug found in production
 /// 2026-07-18: `invite_player_to_game` had email wiring, but
-/// `create_game` — the *only* path the UI's initial draft builder
-/// actually calls, and so the only place a named invitation is created
-/// in practice — didn't, so nobody who got invited into a brand-new
-/// game ever received an email, only someone invited into an
-/// already-existing one (a code path the UI doesn't expose at all).
+/// `create_game` — then the only path the client called to invite anybody —
+/// didn't, so nobody who got invited into a brand-new game ever received an
+/// email, only someone invited into an already-existing one.
 #[tokio::test]
 async fn creating_a_game_with_a_named_invitee_emails_them() {
     let database_url = test_database_url();
@@ -6051,6 +6078,7 @@ async fn creating_a_game_with_a_named_invitee_emails_them() {
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -6104,6 +6132,7 @@ async fn creating_a_game_with_an_email_invitee_emails_a_join_link() {
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -6204,6 +6233,7 @@ async fn move_time_reminder_does_not_fire_for_a_same_day_limit_game() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: Some(3_600),
+                start: false,
             },
         )
         .await,
@@ -6278,6 +6308,7 @@ async fn email_invitation_does_not_appear_as_a_generic_open_invitation() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -6329,6 +6360,7 @@ async fn invitation_preview_returns_the_inviter_and_status_without_auth() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -6412,6 +6444,7 @@ async fn accepting_an_email_invitation_by_its_link_claims_the_seat() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -6467,6 +6500,7 @@ async fn only_one_creator_seat_is_allowed() {
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -6510,6 +6544,7 @@ async fn named_invitation_shows_up_and_claims_the_seat_on_accept() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -6593,6 +6628,7 @@ async fn open_invitation_is_claimed_by_only_the_first_acceptor() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -6660,6 +6696,7 @@ async fn accepting_an_open_invitation_replaces_the_placeholder_display_name() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -6719,6 +6756,7 @@ async fn rejecting_a_named_invitation_removes_it_without_claiming_the_seat() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -6829,6 +6867,7 @@ async fn overdue_turn_is_auto_retired_on_next_access() {
                 // rewound to the epoch below, which is overdue against any
                 // limit — so it just has to be one a caller may send.
                 move_time_limit_seconds: Some(api::settings::MIN_MOVE_TIME_LIMIT_SECONDS),
+                start: false,
             },
         )
         .await,
@@ -7444,14 +7483,14 @@ async fn creator_can_abort_a_waiting_game() {
     let waiting = create_two_human_game_waiting(app.clone()).await;
     assert_eq!(waiting.game.status, api::GameStatus::Waiting);
 
-    let response = send_abort(app, &waiting.alice.session_token, &waiting.game.id).await;
+    let response = send_call_off(app, &waiting.alice.session_token, &waiting.game.id).await;
     assert_eq!(response.status(), StatusCode::OK);
     let aborted = accepted(response).await.game;
     assert_eq!(aborted.status, api::GameStatus::Aborted);
 }
 
 /// 71-functional's *Aborting also cancels every invitation still pending*: the
-/// creator's abort, and an administrator's (GAME-11), leave no pending
+/// creator's call-off, and an administrator's (GAME-11), leave no pending
 /// invitation of the game (an open seat's, a named player's and an email's),
 /// and another game's stay as they were. An answer to one of them afterwards is
 /// refused and leaves it as it was.
@@ -7487,7 +7526,7 @@ async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
         );
     }
 
-    let aborted = send_abort(app.clone(), &alice.session_token, &by_creator.id).await;
+    let aborted = send_call_off(app.clone(), &alice.session_token, &by_creator.id).await;
     assert_eq!(aborted.status(), StatusCode::OK);
     let ended = send_admin::<()>(
         app.clone(),
@@ -7502,7 +7541,7 @@ async fn an_abort_cancels_the_games_pending_invitations_and_no_other_games() {
     assert_eq!(
         pending(by_creator.id.clone()).await,
         0,
-        "the creator's abort"
+        "the creator's call-off"
     );
     assert_eq!(pending(by_admin.id.clone()).await, 0, "the administrator's");
     assert_eq!(pending(untouched.id.clone()).await, 3, "another game's");
@@ -7789,6 +7828,7 @@ async fn every_view_is_newer_than_the_last_and_names_each_players_rating() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -8012,6 +8052,7 @@ fn game_request_with_limit(move_time_limit_seconds: Option<u64>) -> CreateGameRe
         language: None,
         board_layout: None,
         move_time_limit_seconds,
+        start: false,
     }
 }
 
@@ -8160,6 +8201,7 @@ async fn creating_a_game_stores_no_engine_id_on_a_human_seat_and_the_seat_is_rat
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -8223,6 +8265,7 @@ async fn creating_a_game_keeps_the_engine_id_on_an_engine_seat() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -8358,6 +8401,7 @@ async fn game_with_an_open_seat_and_a_seat_for_bob(
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -8467,7 +8511,7 @@ async fn an_answer_to_an_invitation_moves_the_games_version_once() {
     );
 }
 
-/// 71-04, *An invitation to an aborted game says the game was aborted*.
+/// 71-04, *An invitation to a game called off says so*.
 #[tokio::test]
 async fn accepting_or_declining_an_invitation_to_an_aborted_game_says_it_was_aborted() {
     let state = create_test_state(&test_database_url()).await;
@@ -8475,7 +8519,7 @@ async fn accepting_or_declining_an_invitation_to_an_aborted_game_says_it_was_abo
     let alice = register_player(app.clone(), "Alice").await;
     let bob = register_player(app.clone(), "Bob").await;
     let (created, _) = game_with_an_open_seat_and_a_seat_for_bob(app.clone(), &alice, &bob).await;
-    let aborted = send_abort(app.clone(), &alice.session_token, &created.id).await;
+    let aborted = send_call_off(app.clone(), &alice.session_token, &created.id).await;
     assert_eq!(aborted.status(), StatusCode::OK);
 
     for path in ["accept", "decline"] {
@@ -8689,6 +8733,7 @@ async fn creating_a_game_that_invites_yourself_by_name_is_your_own_seat() {
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,

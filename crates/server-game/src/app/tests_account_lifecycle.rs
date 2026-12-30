@@ -234,6 +234,7 @@ async fn create_game(app: Router, token: &str, seats: Vec<CreateSeatRequest>) ->
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         },
     )
     .await;
@@ -307,6 +308,10 @@ async fn abort(app: Router, game_id: &str, token: &str) {
     }
 }
 
+async fn call_off(app: Router, game_id: &str, token: &str) {
+    accepted(send_call_off(app, token, game_id).await).await;
+}
+
 async fn resign(app: Router, game_id: &str, token: &str, seat: u8) {
     let response = send_resign(app, token, game_id, seat).await;
     assert_eq!(
@@ -339,7 +344,7 @@ async fn cannot_delete_a_creator_of_an_unstarted_game_with_an_open_seat() {
 
     assert_refused(app.clone(), &alice.player_id, &[&game.id]).await;
 
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app, &state, &alice.player_id).await;
@@ -354,7 +359,7 @@ async fn cannot_delete_a_creator_while_an_invitation_is_outstanding() {
 
     assert_refused(app.clone(), &alice.player_id, &[&game.id]).await;
 
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app, &state, &alice.player_id).await;
@@ -371,7 +376,7 @@ async fn cannot_delete_a_creator_after_an_invitation_is_declined() {
     // Bob's decline does nothing for Alice, who still created the game.
     assert_refused(app.clone(), &alice.player_id, &[&game.id]).await;
 
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app, &state, &alice.player_id).await;
@@ -386,7 +391,7 @@ async fn cannot_delete_a_creator_of_a_game_ready_to_start() {
 
     assert_refused(app.clone(), &waiting.alice.player_id, &[&waiting.game.id]).await;
 
-    abort(app.clone(), &waiting.game.id, &waiting.alice.session_token).await;
+    call_off(app.clone(), &waiting.game.id, &waiting.alice.session_token).await;
     sweep_away(
         app.clone(),
         &state,
@@ -480,7 +485,7 @@ async fn cannot_delete_a_creator_who_took_no_seat() {
     // The creator arm of DEL-2 on its own: Alice holds no seat at all.
     assert_refused(app.clone(), &alice.player_id, &[&game.id]).await;
 
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app, &state, &alice.player_id).await;
@@ -566,7 +571,7 @@ async fn cannot_delete_a_player_with_an_unanswered_invitation() {
     // invitation he has not answered.
     assert_refused(app.clone(), &bob.player_id, &[&game.id]).await;
 
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app, &state, &bob.player_id).await;
@@ -613,7 +618,7 @@ async fn cannot_delete_the_addressee_of_an_email_seat() {
 
     assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
 
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     assert_refused(app.clone(), &carol.player_id, &[&game.id]).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
@@ -707,7 +712,7 @@ async fn adding_a_seat_leaves_an_earlier_invitation_holding_its_invitee() {
 
     assert_refused(app.clone(), &bob.player_id, &[&game.id]).await;
 
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app, &state, &bob.player_id).await;
@@ -1065,7 +1070,7 @@ async fn declining_an_invitation_does_not_release_the_account() {
 
     // The game going is what clears it, for the invitee as much as for the
     // players — there is nothing either of them can do to the roster.
-    abort(app.clone(), &game.id, &alice.session_token).await;
+    call_off(app.clone(), &game.id, &alice.session_token).await;
     sweep_away(app.clone(), &state, &game.id, &alice.session_token).await;
 
     assert_deleted(app.clone(), &state, &bob.player_id).await;
@@ -1095,7 +1100,7 @@ async fn retention_sweeps_games_past_the_window_and_keeps_the_rest() {
             ],
         )
         .await;
-        abort(app.clone(), &game.id, &alice.session_token).await;
+        call_off(app.clone(), &game.id, &alice.session_token).await;
         ended.push(game.id);
     }
     let unstarted = create_game(

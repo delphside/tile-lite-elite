@@ -1,6 +1,6 @@
 use super::*;
+use crate::game_state::{allowed_move_time_limit, offered_edition};
 use api::game::{GameRelationship, GameStateDto, GameSummaryDto, SeatDto};
-use api::settings::MINIMUM_SEATS;
 
 /// **The caller's games** (`GET /games`): the games where a seat names them
 /// and is not hidden (a seat they hold, or held at the start, until they hide
@@ -61,18 +61,19 @@ pub(crate) async fn list_games(
             tracing::error!(game_id = %game.id, "a game's variant is unknown to this build");
             continue;
         };
+        // The newest entry this caller did not make: their own never counts as
+        // unread. `view_as` leaves out the chat of a caller who may not chat here
+        // (GAME-12), so there is none to find.
+        let last_message_received_at = view
+            .messages
+            .iter()
+            .filter(|message| message.is_received_by(&caller, &view.creator))
+            .map(|message| message.created_at)
+            .max();
         let dto = game_wire::game_to_dto(&view);
         summaries.push(GameSummaryDto {
             last_activity_at: last_activity.get(&dto.id).copied().unwrap_or(0),
-            // The newest message this caller did not send. Their own never
-            // counts as unread. `view_as` leaves out the chat of a caller who
-            // may not chat here (GAME-12), so there is none to find.
-            last_message_received_at: dto
-                .messages
-                .iter()
-                .filter(|message| message.player_id != caller_player_id)
-                .map(|message| message.created_at)
-                .max(),
+            last_message_received_at,
             id: dto.id,
             status: dto.status,
             variant: dto.variant,
@@ -192,15 +193,13 @@ pub(crate) async fn create_game(
     // seat, so creating a game requires being signed in.
     let creator_player_id = require_session(&state, &headers, "Sign in to create a game").await?;
 
-    // Two, not one. A single-seat game is not merely pointless: the game ends
-    // as soon as one seat or fewer is still unresigned, which is true of a
-    // solo game from its first turn, so it finished after one move and
-    // declared that seat the winner. The finish rule is right — somebody left
-    // and one remains — and this is the precondition it always assumed.
-    if request.seats.len() < MINIMUM_SEATS {
+    // One is enough to create it, so that a creator with no seat of their own
+    // can invite people one at a time. The start is what needs two (GAME-3),
+    // and checks for them, here too where the request starts the game.
+    if request.seats.is_empty() {
         return Err(ApiProblem::new(
             Reason::TooFewSeats,
-            format!("A game needs at least {MINIMUM_SEATS} seats"),
+            "A new game needs at least one seat",
         ));
     }
 
@@ -277,12 +276,7 @@ pub(crate) async fn create_game(
     }
 
     let variant_name = request.variant.as_deref().unwrap_or("official");
-    let rules = rules_shared::VariantRules::by_name(variant_name).ok_or_else(|| {
-        ApiProblem::new(
-            Reason::UnknownVariant,
-            format!("Unknown game variant '{variant_name}'"),
-        )
-    })?;
+    let rules = offered_edition(variant_name).map_err(Refusal::from)?;
     let seats = request
         .seats
         .into_iter()
@@ -357,35 +351,9 @@ pub(crate) async fn create_game(
     // constant, so every game created through the UI (which never sends a
     // seed) dealt the exact same racks in the exact same order, every game.
     let seed = request.seed.unwrap_or_else(rand::random);
-    // Rejected rather than clamped: a caller asking for ten seconds has
-    // misunderstood the feature, and silently substituting an hour hides that
-    // from them. Not reachable through the UI, which offers a fixed set of
-    // choices — this guards what the API accepts from any other client.
     let move_time_limit_seconds = match request.move_time_limit_seconds {
         None => api::settings::DEFAULT_MOVE_TIME_LIMIT_SECONDS,
-        Some(requested)
-            if (api::settings::MIN_MOVE_TIME_LIMIT_SECONDS
-                ..=api::settings::MAX_MOVE_TIME_LIMIT_SECONDS)
-                .contains(&requested) =>
-        {
-            requested
-        }
-        Some(requested) => {
-            let (limit, field_value) = if requested < api::settings::MIN_MOVE_TIME_LIMIT_SECONDS {
-                (api::settings::MIN_MOVE_TIME_LIMIT_SECONDS, requested)
-            } else {
-                (api::settings::MAX_MOVE_TIME_LIMIT_SECONDS, requested)
-            };
-            return Err(ApiProblem::new(
-                Reason::MoveTimeLimitOutOfRange,
-                format!(
-                    "move_time_limit_seconds must be between {} and {} seconds (got {requested})",
-                    api::settings::MIN_MOVE_TIME_LIMIT_SECONDS,
-                    api::settings::MAX_MOVE_TIME_LIMIT_SECONDS,
-                ),
-            )
-            .with_violation("move_time_limit_seconds", field_value, limit));
-        }
+        Some(requested) => allowed_move_time_limit(requested).map_err(Refusal::from)?,
     };
     let game = GameSession::new(
         Uuid::new_v4().to_string(),
@@ -396,29 +364,40 @@ pub(crate) async fn create_game(
         move_time_limit_seconds,
     );
 
-    // Saved at version 1 with `Created` as the first row of its log, and held
-    // from that moment: a rename sent while the emails below go out reaches it.
-    // Were the view or an email to fail from here, the game stays held, as it
-    // stays stored: a stored game is never without a handle.
+    // Saved with `Created` as the first row of its log, and held from that
+    // moment: a rename sent while the emails below go out reaches it. Were the
+    // view or an email to fail from here, the game stays held, as it stays
+    // stored. The work is a task of its own, because a request is dropped where
+    // its caller goes away (a page reloaded), and one dropped just after the
+    // save would leave a stored game that is not held, whose bots do not play.
     let game_id = game.id.clone();
     let seats = game.seats().to_vec();
-    let handle = game_service::create(&state, game, &creator_player_id).await?;
+    let creating = {
+        let (state, creator_player_id) = (state.clone(), creator_player_id.clone());
+        async move {
+            let handle =
+                game_service::create(&state, game, &creator_player_id, request.start).await?;
 
-    // Every invited seat's invitation goes out with the game (71-04, *Adding
-    // an invited seat sends its invitation*): a row under the ID the seat was
-    // added with, and an email where there is somebody to tell. The game is
-    // saved, so a failure to send is logged and the game is still answered.
-    for seat in seats.iter().filter(|seat| seat.is_pending()) {
-        send_invitation_of_saved_seat(&state, &game_id, seat, &creator_player_id).await;
-    }
+            // Every invited seat's invitation goes out with the game (71-04,
+            // *Adding an invited seat sends its invitation*): a row under the ID
+            // the seat was added with, and an email where there is somebody to
+            // tell. The game is saved, so a failure to send is logged and the
+            // game is still answered.
+            for seat in seats.iter().filter(|seat| seat.is_pending()) {
+                send_invitation_of_saved_seat(&state, &game_id, seat, &creator_player_id).await;
+            }
 
-    tracing::info!(
-        game_id = %game_id,
-        creator_player_id = %creator_player_id,
-        seats = seats.len(),
-        move_time_limit_seconds,
-        "game created"
-    );
+            tracing::info!(
+                game_id = %game_id,
+                creator_player_id = %creator_player_id,
+                seats = seats.len(),
+                move_time_limit_seconds,
+                "game created"
+            );
+            Ok::<_, SubmitError>(handle)
+        }
+    };
+    let handle = error::finish_though_dropped(creating).await?;
 
     // The game as it stands now, which is the saved game or a later version of
     // it if a change (a rename) came in meanwhile. Like every reader it is read

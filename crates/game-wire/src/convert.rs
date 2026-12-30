@@ -7,10 +7,10 @@
 use std::fmt;
 
 use api::game::{
-    AcceptedDto, BoardCellDto, ChatMessageDto, DepartureDto, DirectionDto, GameMessageDto,
-    GameStateDto, GameStatus as GameStatusDto, InvitationDto, MoveCandidateDto, MoveRecordDto,
-    MoveTypeDto, NewSeatDto, PlayerRefDto, PositionDto, PremiumDto, RackDto, SeatDto, SeatRackDto,
-    SeatRefDto, SeatStateDto, ServerMessageDto, TileDto, TilePlacementDto,
+    AcceptedDto, BoardCellDto, ChatContentDto, ChatMessageDto, DepartureDto, DirectionDto,
+    GameMessageDto, GameStateDto, GameStatus as GameStatusDto, InvitationDto, MoveCandidateDto,
+    MoveRecordDto, MoveTypeDto, NewSeatDto, PlayerRefDto, PositionDto, PremiumDto, RackDto,
+    SeatDto, SeatRackDto, SeatRefDto, SeatStateDto, ServerMessageDto, TileDto, TilePlacementDto,
 };
 use rules_shared::{
     Alphabet, BoardCell, BoardState, Direction, EmptyCell, FilledCell, Letter, MAX_ALPHABET_SIZE,
@@ -18,9 +18,9 @@ use rules_shared::{
 };
 
 use crate::{
-    Accepted, ChatMessage, Departure, FinalBonus, GameId, GameMessage, GameStatus, GameUpdate,
-    GameView, Invitation, MoveKind, MoveRecord, NewSeat, PlayerId, PlayerRef, SeatId, SeatRack,
-    SeatRef, SeatState, SeatView, Variant,
+    Accepted, ChatContent, ChatMessage, Departure, FinalBonus, GameId, GameMessage, GameStatus,
+    GameUpdate, GameView, Invitation, MoveKind, MoveRecord, NewSeat, PlayerId, PlayerRef, SeatId,
+    SeatRack, SeatRef, SeatState, SeatView, Variant,
 };
 
 /// Why something from the wire is not an object the game can hold. Each
@@ -352,6 +352,15 @@ pub fn message_to_dto(message: &GameMessage, alphabet: &Alphabet) -> GameMessage
         GameMessage::Resign { seat } => GameMessageDto::Resign { seat: *seat },
         GameMessage::ForceResign { seat } => GameMessageDto::ForceResign { seat: *seat },
         GameMessage::Abort => GameMessageDto::Abort,
+        GameMessage::CallOff => GameMessageDto::CallOff,
+        GameMessage::EditionChanged { variant } => GameMessageDto::EditionChanged {
+            variant: variant.clone(),
+        },
+        GameMessage::MoveTimeLimitChanged {
+            move_time_limit_seconds,
+        } => GameMessageDto::MoveTimeLimitChanged {
+            move_time_limit_seconds: *move_time_limit_seconds,
+        },
         GameMessage::SeatAdded { seat } => GameMessageDto::SeatAdded {
             seat: match seat {
                 NewSeat::Own => NewSeatDto::Own,
@@ -409,6 +418,13 @@ pub fn message_from_dto(
         GameMessageDto::Resign { seat } => GameMessage::Resign { seat },
         GameMessageDto::ForceResign { seat } => GameMessage::ForceResign { seat },
         GameMessageDto::Abort => GameMessage::Abort,
+        GameMessageDto::CallOff => GameMessage::CallOff,
+        GameMessageDto::EditionChanged { variant } => GameMessage::EditionChanged { variant },
+        GameMessageDto::MoveTimeLimitChanged {
+            move_time_limit_seconds,
+        } => GameMessage::MoveTimeLimitChanged {
+            move_time_limit_seconds,
+        },
         GameMessageDto::SeatAdded { seat } => GameMessage::SeatAdded {
             seat: match seat {
                 NewSeatDto::Own => NewSeat::Own,
@@ -441,6 +457,50 @@ pub fn message_from_dto(
 }
 
 // ----- the game -----------------------------------------------------------------
+
+fn chat_to_dto(message: &ChatMessage) -> ChatMessageDto {
+    ChatMessageDto {
+        id: message.id.clone(),
+        created_at: message.created_at,
+        content: match &message.content {
+            ChatContent::Posted { player, body } => ChatContentDto::Posted {
+                player_id: player.0.clone(),
+                body: body.clone(),
+            },
+            ChatContent::EditionChanged { variant } => ChatContentDto::EditionChanged {
+                variant: variant.clone(),
+            },
+            ChatContent::MoveTimeLimitChanged {
+                move_time_limit_seconds,
+            } => ChatContentDto::MoveTimeLimitChanged {
+                move_time_limit_seconds: *move_time_limit_seconds,
+            },
+            ChatContent::Unknown => ChatContentDto::Unknown,
+        },
+    }
+}
+
+fn chat_from_dto(dto: &ChatMessageDto) -> ChatMessage {
+    ChatMessage {
+        id: dto.id.clone(),
+        created_at: dto.created_at,
+        content: match &dto.content {
+            ChatContentDto::Posted { player_id, body } => ChatContent::Posted {
+                player: PlayerId(player_id.clone()),
+                body: body.clone(),
+            },
+            ChatContentDto::EditionChanged { variant } => ChatContent::EditionChanged {
+                variant: variant.clone(),
+            },
+            ChatContentDto::MoveTimeLimitChanged {
+                move_time_limit_seconds,
+            } => ChatContent::MoveTimeLimitChanged {
+                move_time_limit_seconds: *move_time_limit_seconds,
+            },
+            ChatContentDto::Unknown => ChatContent::Unknown,
+        },
+    }
+}
 
 fn status_to_dto(status: GameStatus) -> GameStatusDto {
     match status {
@@ -633,16 +693,7 @@ pub fn game_to_dto(view: &GameView) -> GameStateDto {
                 elapsed_us: m.elapsed_us,
             })
             .collect(),
-        messages: view
-            .messages
-            .iter()
-            .map(|c| ChatMessageDto {
-                id: c.id.clone(),
-                player_id: c.player.0.clone(),
-                body: c.body.clone(),
-                created_at: c.created_at,
-            })
-            .collect(),
+        messages: view.messages.iter().map(chat_to_dto).collect(),
         players: view
             .players
             .iter()
@@ -704,16 +755,7 @@ pub fn game_from_dto(dto: &GameStateDto) -> Result<GameView, WireError> {
                 elapsed_us: m.elapsed_us,
             })
             .collect(),
-        messages: dto
-            .messages
-            .iter()
-            .map(|c| ChatMessage {
-                id: c.id.clone(),
-                player: PlayerId(c.player_id.clone()),
-                body: c.body.clone(),
-                created_at: c.created_at,
-            })
-            .collect(),
+        messages: dto.messages.iter().map(chat_from_dto).collect(),
         players: dto
             .players
             .iter()

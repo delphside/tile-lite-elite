@@ -230,6 +230,7 @@ async fn create_engine_game(
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start: false,
         })
         .send()
         .await?;

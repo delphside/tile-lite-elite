@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use crate::display_name::fold_display_name;
 use crate::game_state::{
-    ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, now_unix_seconds,
+    ChatContent, ChatMessageRecord, GameSession, GameSnapshot, MoveRecord, now_unix_seconds,
 };
 use game_wire::SeatId;
 use rules_shared::{Alphabet, GameState, Premium, Score, Tile, VariantRules};
@@ -377,16 +377,17 @@ pub struct GameLogRow {
 
 /// A game's state, saved on its own: for a game that has no change to log.
 pub async fn save_game(pool: &Pool<Sqlite>, session: &GameSession) -> Result<(), sqlx::Error> {
-    save_game_logged(pool, session, None).await
+    save_game_logged(pool, session, &[]).await
 }
 
-/// Saves a game and, in the same transaction, appends the change that led to
-/// this state to its log, so a game and its log never disagree. `log` is
-/// `None` where nothing is to be recorded.
+/// Saves a game and, in the same transaction, appends the changes that led to
+/// this state to its log, so a game and its log never disagree. `log` is empty
+/// where nothing is to be recorded, and holds more than one only for a game
+/// created started.
 pub async fn save_game_logged(
     pool: &Pool<Sqlite>,
     session: &GameSession,
-    log: Option<&GameLogRow>,
+    log: &[GameLogRow],
 ) -> Result<(), sqlx::Error> {
     let now = now_unix_seconds();
     // **`BEGIN IMMEDIATE`**, which takes the write lock before anything is read.
@@ -452,7 +453,7 @@ pub async fn save_game_logged(
     // RET-3's activity, and nothing else: a chat, a hide or a reminder saves
     // the game and leaves this alone, as does a rename. A new
     // game's row has it from the insert above, as `created_at`.
-    if log.is_some_and(|row| row.activity) {
+    if log.iter().any(|row| row.activity) {
         sqlx::query("update games set last_activity_at = ?2 where id = ?1")
             .bind(&session.id)
             .bind(now)
@@ -526,7 +527,15 @@ pub async fn save_game_logged(
         .execute(&mut *tx)
         .await?;
 
+    // The players' messages alone: an entry the game added itself is in the
+    // snapshot, which is what a game is read from.
     for record in &session.messages {
+        let ChatContent::Posted {
+            player_id, body, ..
+        } = &record.content
+        else {
+            continue;
+        };
         sqlx::query(
             "insert into game_messages (
                 id, game_id, player_id, body, created_at
@@ -534,8 +543,8 @@ pub async fn save_game_logged(
         )
         .bind(&record.id)
         .bind(&session.id)
-        .bind(&record.player_id)
-        .bind(&record.body)
+        .bind(player_id)
+        .bind(body)
         .bind(record.created_at)
         .execute(&mut *tx)
         .await?;
@@ -558,7 +567,7 @@ pub async fn save_game_logged(
             .await?;
     }
 
-    if let Some(row) = log {
+    for row in log {
         // `seq` is the log's own per-game sequence, 1 for the first row. The
         // game's lock serialises the saves of one game, and the primary key
         // refuses a second row of the same `seq` where it did not.

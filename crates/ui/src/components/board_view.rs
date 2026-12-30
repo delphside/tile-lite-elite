@@ -1,133 +1,142 @@
-use crate::app::StagedPlacementView;
-use api::{BoardCellDto, PremiumDto};
 use dioxus::prelude::*;
-use std::collections::HashSet;
+use rules_shared::{BoardCell, BoardState, Premium, Tile, VariantRules};
 
+use crate::client::{Client, Drag};
+use crate::compose::{cell_of, tile_text, tile_value};
+use crate::state::Screen;
+
+/// The board as drawn, with the tiles the player has staged on it. With no
+/// game open it is an empty board of the default edition, which every edition's
+/// layout is.
 #[component]
-#[allow(clippy::too_many_arguments)]
-pub fn BoardView(
-    board: Vec<BoardCellDto>,
-    staged_placements: Vec<StagedPlacementView>,
-    last_move_cells: HashSet<usize>,
-    can_stage_moves: bool,
-    selected_cell: Option<usize>,
-    /// The active game's letter values/alphabet, for tile-face point
-    /// values — different editions (German, Spanish, ...) genuinely
-    /// differ here, so this can't be a hardcoded constant.
-    letter_values: [u8; rules_shared::MAX_ALPHABET_SIZE],
-    alphabet: rules_shared::Alphabet,
-    on_drop_tile: EventHandler<usize>,
-    on_remove_staged: EventHandler<usize>,
-    on_drag_staged_tile: EventHandler<usize>,
-    on_drag_end_staged_tile: EventHandler<usize>,
-    on_select_cell: EventHandler<usize>,
-) -> Element {
-    let cells = board.iter().enumerate().map(|(index, cell)| {
-        let staged = staged_placements
-            .iter()
-            .find(|placement| placement.board_index == index);
-        let has_letter = cell.letter.is_some();
-        let is_staged = staged.is_some();
-        let can_drop = can_stage_moves && !has_letter && !is_staged;
-        let is_selectable = can_stage_moves && !has_letter;
-        let is_selected = selected_cell == Some(index);
-        let is_last_move = has_letter && last_move_cells.contains(&index);
-        // A staged tile can be picked back up and moved to another cell,
-        // or dragged off the board entirely to return it to the rack (see
-        // on_drag_end_staged_tile) — same turn-taking gate as a fresh drag
-        // from the rack.
-        let staged_draggable = is_staged && can_stage_moves;
+pub fn BoardView(client: Client, screen: Option<Screen>, on_click: EventHandler<()>) -> Element {
+    let rules = screen
+        .as_ref()
+        .map_or_else(VariantRules::official, |screen| screen.view.variant.rules());
+    let board = screen
+        .as_ref()
+        .map_or_else(|| BoardState::new(&rules), |screen| screen.drawn.board);
+    let can_stage = screen.as_ref().is_some_and(Screen::can_stage);
+    let can_take_back = screen.as_ref().is_some_and(Screen::can_compose);
+    let just_played: Vec<usize> = screen.as_ref().map_or_else(Vec::new, |screen| {
+        let played = screen.drawn.just_played(&screen.view);
+        played.iter().copied().map(cell_of).collect()
+    });
+    let composition = screen.map(|screen| screen.composition).unwrap_or_default();
 
-        let mut class_name = if has_letter {
-            format!(
-                "board-cell {} board-cell-filled",
-                premium_class(&cell.premium)
-            )
-        } else if is_staged {
-            format!(
-                "board-cell {} board-cell-staged",
-                premium_class(&cell.premium)
-            )
-        } else if can_drop {
-            format!(
-                "board-cell {} board-cell-droptarget",
-                premium_class(&cell.premium)
-            )
-        } else {
-            format!("board-cell {}", premium_class(&cell.premium))
+    let cells = board.cells.iter().enumerate().map(|(index, cell)| {
+        let staged = composition.staged.iter().find(|tile| tile.cell == index);
+        let is_staged = staged.is_some();
+        let is_filled = matches!(cell, BoardCell::Filled(_));
+        let is_selectable = can_stage && !is_filled;
+        // A staged tile can be moved to another square, or dragged off the
+        // board to go back to the rack.
+        let is_draggable = is_staged && can_take_back;
+
+        let premium = match cell {
+            BoardCell::Empty(empty) => empty.premium,
+            BoardCell::Filled(_) => Premium::Blank,
         };
-        if is_selectable {
-            class_name.push_str(" board-cell-clickable");
+        let mut class_name = format!("board-cell {}", premium_class(premium));
+        for (applies, name) in [
+            (is_filled, " board-cell-filled"),
+            (is_staged, " board-cell-staged"),
+            (is_selectable && !is_staged, " board-cell-droptarget"),
+            (is_selectable, " board-cell-clickable"),
+            (composition.cursor == Some(index), " board-cell-selected"),
+            (
+                is_filled && just_played.contains(&index),
+                " board-cell-last-move",
+            ),
+        ] {
+            if applies {
+                class_name.push_str(name);
+            }
         }
-        if is_selected {
-            class_name.push_str(" board-cell-selected");
-        }
-        if is_last_move {
-            class_name.push_str(" board-cell-last-move");
-        }
+        let played = match cell {
+            // A played blank shows its letter as any other tile does, and is
+            // told apart by scoring nothing.
+            BoardCell::Filled(filled) => Some((
+                tile_text(Tile::Letter(filled.letter), &rules.alphabet),
+                if filled.is_blank {
+                    0
+                } else {
+                    tile_value(Tile::Letter(filled.letter), &rules)
+                },
+            )),
+            BoardCell::Empty(_) => None,
+        };
+        let staged = staged.map(|staged| {
+            (
+                tile_text(staged.tile, &rules.alphabet),
+                tile_value(staged.tile, &rules),
+            )
+        });
 
         rsx! {
             div {
                 key: "{index}",
                 class: "{class_name}",
-                draggable: "{staged_draggable}",
-                // Accepts the drop on every cell, not just a valid
-                // (empty, unstaged) one — a `dragover` that never calls
-                // `prevent_default` tells the browser this isn't a drop
-                // target at all, so `ondrop` would never fire here for an
-                // invalid cell, and the app would have no chance to tell
-                // "dropped on an occupied cell" apart from "dropped off
-                // the board entirely" (see on_drop_board_cell in app.rs,
-                // which now makes that distinction itself).
-                ondragover: move |event| {
-                    event.prevent_default();
-                },
+                draggable: "{is_draggable}",
+                // Every square takes the drop, not only a free one. The browser
+                // sends no `drop` to a square that does not ask for it, and
+                // then a tile dropped on a taken square, which stays where it
+                // was, could not be told from one dropped off the board, which
+                // goes back to the rack.
+                ondragover: move |event| event.prevent_default(),
                 ondrop: move |event| {
                     event.prevent_default();
-                    on_drop_tile.call(index);
-                },
-                ondragstart: move |_| {
-                    if staged_draggable {
-                        on_drag_staged_tile.call(index);
+                    let mut drag = client.drag;
+                    let Some(dragged) = drag.write().take() else { return };
+                    if can_stage {
+                        client.compose(|move_, board, rack| match dragged {
+                            Drag::Rack(id) => move_.drop_rack_tile(board, rack, id, index),
+                            Drag::Staged(from) => move_.move_staged(board, from, index),
+                        });
                     }
                 },
+                ondragstart: move |_| {
+                    if is_draggable {
+                        let mut drag = client.drag;
+                        drag.set(Some(Drag::Staged(index)));
+                    }
+                },
+                // Comes after any drop. Still being dragged from here means
+                // that no square took it.
                 ondragend: move |_| {
-                    if staged_draggable {
-                        on_drag_end_staged_tile.call(index);
+                    let mut drag = client.drag;
+                    if drag.write().take() == Some(Drag::Staged(index)) {
+                        client.compose(|move_, _, _| move_.take_back(index));
                     }
                 },
                 onclick: move |_| {
-                    // A tap has no equivalent to a desktop right-click, so a
-                    // staged (not-yet-submitted) tile is picked back up on a
-                    // plain tap instead — the only way to undo a single
-                    // misplaced tile on a touch device would otherwise be
-                    // "Clear" (which drops the whole staged word). Mirrors
-                    // `oncontextmenu` below, including re-selecting the
-                    // freed cell (see `on_remove_staged` in app.rs).
-                    if is_staged {
-                        on_remove_staged.call(index);
+                    // A tap is the only way to take back a single tile on a
+                    // touch screen, which has no right-click.
+                    if is_staged && can_take_back {
+                        client.compose(|move_, _, _| move_.take_back(index));
                     } else if is_selectable {
-                        on_select_cell.call(index);
+                        on_click.call(());
+                        client.compose(|move_, board, _| move_.select(board, index));
                     }
                 },
                 oncontextmenu: move |event| {
-                    if is_staged {
+                    if is_staged && can_take_back {
                         event.prevent_default();
-                        on_remove_staged.call(index);
+                        client.compose(|move_, _, _| move_.take_back(index));
                     }
                 },
-                if let Some(letter) = &cell.letter {
+                if let Some((letter, value)) = played {
                     div { class: "tile-face",
                         span { class: "tile-letter", "{letter}" }
-                        span { class: "tile-value", "{crate::tile_value::board_cell_point_value(letter, cell.is_blank, &letter_values, &alphabet)}" }
+                        span { class: "tile-value", "{value}" }
                     }
-                } else if let Some(staged) = staged {
+                } else if let Some((letter, value)) = staged {
                     div { class: "tile-face tile-face-staged",
-                        span { class: "tile-letter", "{staged.display}" }
-                        span { class: "tile-value", "{crate::tile_value::tile_point_value(&staged.tile, &letter_values, &alphabet)}" }
+                        span { class: "tile-letter", "{letter}" }
+                        span { class: "tile-value", "{value}" }
                     }
                 } else {
-                    div { class: "premium-label", "{premium_label(&cell.premium)}" }
+                    div { class: "premium-label", "{premium_label(premium)}" }
                 }
             }
         }
@@ -138,22 +147,22 @@ pub fn BoardView(
     }
 }
 
-fn premium_class(premium: &PremiumDto) -> &'static str {
+fn premium_class(premium: Premium) -> &'static str {
     match premium {
-        PremiumDto::Blank => "premium-blank",
-        PremiumDto::DoubleLetter => "premium-double-letter",
-        PremiumDto::TripleLetter => "premium-triple-letter",
-        PremiumDto::DoubleWord => "premium-double-word",
-        PremiumDto::TripleWord => "premium-triple-word",
+        Premium::Blank => "premium-blank",
+        Premium::DoubleLetter => "premium-double-letter",
+        Premium::TripleLetter => "premium-triple-letter",
+        Premium::DoubleWord => "premium-double-word",
+        Premium::TripleWord => "premium-triple-word",
     }
 }
 
-fn premium_label(premium: &PremiumDto) -> &'static str {
+fn premium_label(premium: Premium) -> &'static str {
     match premium {
-        PremiumDto::Blank => "",
-        PremiumDto::DoubleLetter => "DL",
-        PremiumDto::TripleLetter => "TL",
-        PremiumDto::DoubleWord => "DW",
-        PremiumDto::TripleWord => "TW",
+        Premium::Blank => "",
+        Premium::DoubleLetter => "DL",
+        Premium::TripleLetter => "TL",
+        Premium::DoubleWord => "DW",
+        Premium::TripleWord => "TW",
     }
 }

@@ -449,7 +449,7 @@ pub(crate) async fn admin_abort_game(
     .await?;
     // The operator reads the whole roster: the admin shape, not a viewer's.
     let game = accepted.snapshot.ok_or_else(ApiProblem::internal)?;
-    // As a creator's abort does, it cancels the invitations still pending
+    // As a creator's call-off does, it cancels the invitations still pending
     // (GAME-1).
     super::invitations::cancel_pending_invitations_of_saved_abort(&state, &game_id).await;
     let created_at = persistence::created_at_by_game(&state.db)

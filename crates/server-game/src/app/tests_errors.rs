@@ -205,6 +205,7 @@ fn game_request(seats: Vec<CreateSeatRequest>, limit: Option<u64>) -> Value {
         language: None,
         board_layout: None,
         move_time_limit_seconds: limit,
+        start: false,
     })
     .unwrap()
 }
@@ -335,10 +336,7 @@ async fn every_refusal_is_a_classified_problem_and_leaks_no_words() {
             Method::POST,
             "/games".into(),
             Some(alice),
-            Some(game_request(
-                vec![seat(SeatKind::Human, "A", Some(SeatClaim::Creator))],
-                None,
-            )),
+            Some(game_request(vec![], None)),
             Reason::TooFewSeats,
         ),
         (
@@ -733,10 +731,10 @@ async fn rule_refusals_are_403_and_the_same_call_succeeds_for_the_right_caller()
     let ok = send_msg(&app, Some(bob), gid, M::SeatWithdrawn { seat: 1 }).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
-    let refused = send_msg(&app, Some(bob), gid, M::Abort).await;
+    let refused = send_msg(&app, Some(bob), gid, M::CallOff).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     assert_problem(&refused, Reason::NotGameCreator);
-    let ok = send_msg(&app, Some(alice), gid, M::Abort).await;
+    let ok = send_msg(&app, Some(alice), gid, M::CallOff).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
 
     // Force-resign, on an active game.
@@ -930,6 +928,25 @@ async fn router_with_odd_routes() -> (Router, AppState) {
             get(|| async { panic!("secret internal words") }),
         )
         .route(
+            "/__panic_in_task",
+            get(|| {
+                error::finish_though_dropped(async {
+                    tokio::task::yield_now().await;
+                    if true {
+                        panic!("secret internal words \"bob@example.com\"");
+                    }
+                })
+            }),
+        )
+        .route(
+            "/__id_in_task",
+            get(|| {
+                error::finish_though_dropped(async {
+                    error::current_request_id().unwrap_or_default()
+                })
+            }),
+        )
+        .route(
             "/__teapot",
             get(|| async { (StatusCode::IM_A_TEAPOT, "short and stout") }),
         )
@@ -944,9 +961,24 @@ async fn router_with_odd_routes() -> (Router, AppState) {
 /// T5: a panic answers 500 with the body; its words are logged, not sent.
 #[tokio::test]
 async fn a_panicking_handler_answers_500_and_logs_the_words() {
+    let _app = panics_as_a_handler_does("/__panic").await;
+}
+
+/// The same where the handler's work is a task of its own, which a dropped
+/// request leaves running: its panic is the handler's, and its log lines carry
+/// the request's ID.
+#[tokio::test]
+async fn a_handlers_own_task_panics_and_logs_as_the_handler_does() {
+    let app = panics_as_a_handler_does("/__panic_in_task").await;
+    let reply = call(&app, Method::GET, "/__id_in_task", None, None).await;
+    assert_eq!(reply.text, reply.request_id());
+}
+
+async fn panics_as_a_handler_does(path: &str) -> Router {
     let log = start_capturing_log_on_this_thread();
-    let (app, _state) = router_with_odd_routes().await;
-    let reply = call(&app, Method::GET, "/__panic", None, None).await;
+    let (app, state) = router_with_odd_routes().await;
+    let reply = call(&app, Method::GET, path, None, None).await;
+    assert_eq!(state.metrics.snapshot().panics_caught, 1);
     let body = assert_problem(&reply, Reason::Internal);
     assert_eq!(body["detail"], INTERNAL_MESSAGE);
     assert!(!reply.text.contains("secret internal words"));
@@ -958,10 +990,12 @@ async fn a_panicking_handler_answers_500_and_logs_the_words() {
     assert!(panic_line.contains("ERROR"), "{panic_line}");
     assert!(panic_line.contains("secret internal words"), "{panic_line}");
     assert!(panic_line.contains(&reply.request_id()), "{panic_line}");
+    assert!(!panic_line.contains("bob@example.com"), "{panic_line}");
 
     // And the server answers the next request.
     let ok = call(&app, Method::GET, "/__ok", None, None).await;
     assert_eq!(ok.status, StatusCode::OK);
+    app
 }
 
 /// T20: axum's own rejections answer the body, with their words in the log

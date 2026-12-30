@@ -4,8 +4,8 @@ import { execSync } from 'node:child_process';
 // The suite runs against an ALREADY-RUNNING dev environment — runbook step 2
 // (`services.sh restart-server` / `restart`) starts server (:3000) and web
 // (:8080), and step 3 runs these tests against it. Point elsewhere (e.g.
-// preview on :8081) with PLAYWRIGHT_BASE_URL. There is deliberately no
-// `webServer:` block: this suite does not own the app's lifecycle.
+// preview on :8081) with PLAYWRIGHT_BASE_URL. This suite does not own the
+// app's lifecycle: the only thing it starts is its own stub server, below.
 const baseURL = process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:8080';
 
 // Rehearsal is closed by the Caddyfile (#240): everything but `/health`
@@ -54,6 +54,26 @@ function gateState() {
   };
 }
 
+const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
+
+// The `stub` specs meet a scripted stand-in for the server (crates/stub-server,
+// #71 WP B), on real HTTP and WebSockets. The client keeps the server address
+// it was built with, and the browser is told that the address is the stub's.
+// Not over https, where the stub has no certificate for the name.
+const STUB_PORT = 3100;
+const hasStub = baseURL.startsWith('http://');
+const { host } = new URL(baseURL);
+// The local web client is served apart from the server; elsewhere one host
+// serves both, and the stub fetches the client's files from it.
+const serverHost = host === 'localhost:8080' ? '127.0.0.1:3000' : host;
+const stub = {
+  testMatch: /stub-.*\.spec\.ts/,
+  launchOptions: {
+    ...(executablePath ? { executablePath } : {}),
+    args: [`--host-resolver-rules=MAP ${serverHost} 127.0.0.1:${STUB_PORT}`],
+  },
+};
+
 export default defineConfig({
   testDir: './tests',
   fullyParallel: true,
@@ -78,16 +98,38 @@ export default defineConfig({
     // A cloud session cannot download Playwright's browser, so
     // .claude/cloud-setup.sh points this at the one its image already has.
     // Unset everywhere else, where Playwright uses its own.
-    launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
-      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE }
-      : {},
+    launchOptions: executablePath ? { executablePath } : {},
   },
   // Two form factors. Layout regressions are invisible to the desktop run —
   // the board, the games panel and the top bar all reflow at phone width —
   // and CI minutes are free on a public repo, so the whole suite runs twice
   // rather than a hand-picked subset that would drift out of date.
   projects: [
-    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
-    { name: 'mobile', use: { ...devices['Pixel 5'] } },
+    { name: 'chromium', testIgnore: stub.testMatch, use: { ...devices['Desktop Chrome'] } },
+    { name: 'mobile', testIgnore: stub.testMatch, use: { ...devices['Pixel 5'] } },
+    ...(hasStub
+      ? [
+          {
+            name: 'stub',
+            testMatch: stub.testMatch,
+            use: { ...devices['Desktop Chrome'], launchOptions: stub.launchOptions },
+          },
+          {
+            name: 'stub-mobile',
+            testMatch: stub.testMatch,
+            use: { ...devices['Pixel 5'], launchOptions: stub.launchOptions },
+          },
+        ]
+      : []),
   ],
+  webServer: hasStub
+    ? {
+        command: `cargo run --quiet -p stub-server -- --port ${STUB_PORT} --web ${baseURL}`,
+        cwd: `${__dirname}/..`,
+        url: `http://127.0.0.1:${STUB_PORT}/health`,
+        // The first run compiles it.
+        timeout: 300_000,
+        reuseExistingServer: false,
+      }
+    : undefined,
 });

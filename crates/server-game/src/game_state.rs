@@ -84,12 +84,14 @@ mod apply;
 mod invitation_changes;
 mod seat;
 mod seat_changes;
+mod terms_changes;
 mod view;
 pub use apply::{
-    Applied, ApplyError, Finish, GameCommand, GameEnd, GameEvent, Resolved, SeatChange,
+    Applied, ApplyError, BeforeStart, Finish, GameCommand, GameEnd, GameEvent, Resolved,
     SystemMessage,
 };
 pub use seat::{Invitation, InvitationId, Seat, SeatState, unsent_invitation_id};
+pub(crate) use terms_changes::{allowed_move_time_limit, offered_edition};
 pub use view::{PlayerLookup, Viewer};
 
 #[derive(Clone)]
@@ -142,17 +144,92 @@ pub struct MoveRecord {
     pub elapsed_us: Option<u64>,
 }
 
-/// A single chat message posted to a game. `player_id`/`display_name` are
-/// denormalized snapshots at send time (matching `ParticipantState.display_name`'s
-/// own precedent of not joining back to `players`), not a live lookup.
+/// One entry of a game's chat, as the snapshot stores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredChatMessage")]
 pub struct ChatMessageRecord {
     pub id: String,
-    pub player_id: String,
-    pub display_name: String,
-    pub body: String,
-    #[serde(deserialize_with = "deserialize_i64_flexible")]
     pub created_at: i64,
+    #[serde(flatten)]
+    pub content: ChatContent,
+}
+
+/// What an entry of the chat says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatContent {
+    /// A player's message. `player_id` and `display_name` are as they were when
+    /// it was sent, not a live lookup.
+    Posted {
+        player_id: String,
+        display_name: String,
+        body: String,
+    },
+    /// The game's own entry, which names nobody (GAME-19).
+    EditionChanged {
+        variant: String,
+    },
+    MoveTimeLimitChanged {
+        move_time_limit_seconds: u64,
+    },
+}
+
+/// An entry as any snapshot may hold it: one stored with no kind, before the
+/// game had entries of its own, is a player's message.
+#[derive(Deserialize)]
+struct StoredChatMessage {
+    id: String,
+    #[serde(deserialize_with = "deserialize_i64_flexible")]
+    created_at: i64,
+    #[serde(flatten)]
+    content: StoredChatContent,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredChatContent {
+    OfAKind(ChatContent),
+    PlayersMessage {
+        player_id: String,
+        display_name: String,
+        body: String,
+    },
+}
+
+#[cfg(test)]
+impl ChatMessageRecord {
+    /// A player's message: whose it is, the name it was sent under and its text.
+    pub(crate) fn posted(&self) -> Option<(&str, &str, &str)> {
+        match &self.content {
+            ChatContent::Posted {
+                player_id,
+                display_name,
+                body,
+            } => Some((player_id, display_name, body)),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoredChatMessage> for ChatMessageRecord {
+    fn from(stored: StoredChatMessage) -> Self {
+        Self {
+            id: stored.id,
+            created_at: stored.created_at,
+            content: match stored.content {
+                StoredChatContent::OfAKind(content) => content,
+                StoredChatContent::PlayersMessage {
+                    player_id,
+                    display_name,
+                    body,
+                } => ChatContent::Posted {
+                    player_id,
+                    display_name,
+                    body,
+                },
+            },
+        }
+    }
 }
 
 /// Cap on a single chat message's length — plain hygiene, not intended to be
@@ -347,11 +424,7 @@ impl GameSession {
         rules: VariantRules,
         move_time_limit_seconds: u64,
     ) -> Self {
-        let dictionary = rules_shared::dictionary_by_name(&rules.language)
-            .expect("game rules should reference a known dictionary");
-        let state = GameState::new(&rules, dictionary);
-        let mut bag = build_bag(&rules);
-        shuffle_bag(&mut bag, random_seed);
+        let (state, bag) = lay_out(&rules, random_seed);
 
         Self {
             id,
@@ -798,14 +871,23 @@ impl GameSession {
         if length > MAX_CHAT_MESSAGE_LEN {
             return Err(ApplyError::ChatTooLong { length });
         }
+        self.add_to_chat(
+            ChatContent::Posted {
+                player_id: player.0.clone(),
+                display_name,
+                body,
+            },
+            now,
+        );
+        Ok(())
+    }
+
+    fn add_to_chat(&mut self, content: ChatContent, now: i64) {
         self.messages.push(ChatMessageRecord {
             id: uuid::Uuid::new_v4().to_string(),
-            player_id: player.0.clone(),
-            display_name,
-            body,
             created_at: now,
+            content,
         });
-        Ok(())
     }
 
     /// Plays a word. `elapsed_us` is the move's measured duration where the
@@ -1139,22 +1221,21 @@ impl GameSession {
         Ok(self.handle_seat_exit(seat_number, now))
     }
 
-    /// An administrator's abort (GAME-11), the creator's in all but the
-    /// record of who made it: the game is aborted, whether it is waiting or in
-    /// play, with no result and no rating change (RATE-1). A game already
-    /// over is refused, as `abort_game` refuses it, so a mistyped id cannot
-    /// turn a result into an abort.
+    /// An administrator's abort (GAME-11), of a game waiting or in play, which
+    /// stays on its creator's list. A game already over is refused, as
+    /// `abort_game` refuses it, so a mistyped id cannot turn a result into an
+    /// abort.
     fn admin_abort(&mut self, now: i64) -> Result<GameEvent, ApplyError> {
         self.abort_game(now, "Game aborted by an administrator")
     }
 
-    /// The creator's "abort" — cancels the whole game at once, conceptually
-    /// force-resigning every seat still in play. Unlike `force_resign` (which
-    /// runs the last-seat-standing win logic via `handle_seat_exit`), an abort
-    /// has no winner and settles no ratings: it lands in its own terminal
-    /// `Aborted` state, distinct from a played-out `Finished`. Allowed from
-    /// `Waiting` (cancel before it starts) or `Active`; a game that's already
-    /// terminal is rejected so an abort can't overwrite a real result.
+    /// Ends the whole game at once, for the creator's abort and call-off and an
+    /// administrator's abort; whether the game has started is theirs to check.
+    /// Unlike `force_resign` (which runs the last-seat-standing win logic via
+    /// `handle_seat_exit`), it leaves no winner and settles no ratings
+    /// (RATE-1): the game lands in its own terminal `Aborted` state, distinct
+    /// from a played-out `Finished`. A game that's already terminal is refused
+    /// so an abort can't overwrite a real result.
     ///
     /// **Every seat stays as it stands** (GAME-1): `Invited` and `Claimed`
     /// seats of a game not started, `Playing` and `Departed` ones of a game in
@@ -1405,6 +1486,16 @@ fn number_seats(mut seats: Vec<Seat>) -> Vec<Seat> {
         seat.number = index as u8;
     }
     seats
+}
+
+/// What an edition gives a game before a tile is drawn: its empty board and its
+/// bag, shuffled by the game's seed.
+fn lay_out(rules: &VariantRules, random_seed: u64) -> (GameState, Vec<Tile>) {
+    let dictionary = rules_shared::dictionary_by_name(&rules.language)
+        .expect("game rules should reference a known dictionary");
+    let mut bag = build_bag(rules);
+    shuffle_bag(&mut bag, random_seed);
+    (GameState::new(rules, dictionary), bag)
 }
 
 fn build_bag(rules: &VariantRules) -> Vec<Tile> {
@@ -1708,6 +1799,42 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Every kind of entry reads back as it was written, and one written before
+    /// the game had entries of its own is a player's message.
+    #[test]
+    fn a_stored_chat_entry_reads_back_with_its_kind_or_as_a_players_message() {
+        let posted = ChatContent::Posted {
+            player_id: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            body: "gg".to_string(),
+        };
+        for content in [
+            posted.clone(),
+            ChatContent::EditionChanged {
+                variant: "german".to_string(),
+            },
+            ChatContent::MoveTimeLimitChanged {
+                move_time_limit_seconds: 3600,
+            },
+        ] {
+            let entry = ChatMessageRecord {
+                id: "m1".to_string(),
+                created_at: 1_800_000_000,
+                content,
+            };
+            let stored = serde_json::to_string(&entry).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ChatMessageRecord>(&stored).unwrap(),
+                entry,
+                "{stored}"
+            );
+        }
+        let before = r#"{"id":"m1","player_id":"bob","display_name":"Bob","body":"gg","created_at":1800000000}"#;
+        let read: ChatMessageRecord = serde_json::from_str(before).unwrap();
+        assert_eq!(read.content, posted);
+        assert_eq!(read.created_at, 1_800_000_000);
+    }
+
     #[test]
     fn post_chat_message_rejects_an_over_length_body() {
         let mut game = two_human_game(Some("alice"));
@@ -1721,13 +1848,8 @@ mod tests {
         let mut game = two_human_game(Some("alice"));
         chat(&mut game, "bob", "  gg  ").expect("bob is seated and should be able to chat");
         assert_eq!(game.messages.len(), 1);
-        assert_eq!(game.messages[0].player_id, "bob");
-        assert_eq!(
-            game.messages[0].display_name, "Seat 1",
-            "the name is the seat's"
-        );
-        // Trimmed, matching `post_chat_message`'s own doc comment.
-        assert_eq!(game.messages[0].body, "gg");
+        // The name is the seat's, and the text is trimmed.
+        assert_eq!(game.messages[0].posted(), Some(("bob", "Seat 1", "gg")));
     }
 
     // ========== A departing seat returns its tiles (#21) ==========

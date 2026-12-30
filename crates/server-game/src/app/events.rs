@@ -1,5 +1,5 @@
 use super::*;
-use crate::game_state::{Applied, PlayerLookup, Viewer};
+use crate::game_state::{Applied, ChatContent, PlayerLookup, Viewer};
 use game_wire::{GameId, GameUpdate, update_to_dto};
 use tokio::sync::watch;
 
@@ -140,8 +140,14 @@ impl PlayerLookupCache {
                     .or_else(|| {
                         game.messages
                             .iter()
-                            .find(|message| message.player_id == id.0)
-                            .map(|message| message.display_name.clone())
+                            .find_map(|message| match &message.content {
+                                ChatContent::Posted {
+                                    player_id,
+                                    display_name,
+                                    ..
+                                } if *player_id == id.0 => Some(display_name.clone()),
+                                _ => None,
+                            })
                     })
             };
             let Some(display_name) = stored_name.clone().or_else(recorded) else {

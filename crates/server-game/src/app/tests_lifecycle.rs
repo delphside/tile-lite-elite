@@ -376,6 +376,15 @@ async fn an_admin_abort_and_a_sweeps_deletion_reach_the_subscribers_as_a_request
 // ---- creating a game, and the seats of one --------------------------------------
 
 async fn create_request(state: &AppState, token: &str, seats: Vec<CreateSeatRequest>) -> Answer {
+    create_and_perhaps_start(state, token, seats, false).await
+}
+
+async fn create_and_perhaps_start(
+    state: &AppState,
+    token: &str,
+    seats: Vec<CreateSeatRequest>,
+    start: bool,
+) -> Answer {
     send_json_auth(
         build_router(state.clone()),
         Method::POST,
@@ -388,9 +397,24 @@ async fn create_request(state: &AppState, token: &str, seats: Vec<CreateSeatRequ
             language: None,
             board_layout: None,
             move_time_limit_seconds: None,
+            start,
         },
     )
     .await
+}
+
+/// Asks until there is an answer, for up to a minute.
+async fn eventually<T, F: Future<Output = Option<T>>>(ask: impl Fn() -> F) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if let Some(answer) = ask().await {
+                break answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it happens within a minute")
 }
 
 async fn games_in_the_database(state: &AppState) -> Vec<String> {
@@ -405,6 +429,15 @@ fn named(name: &str) -> SeatClaim {
     }
 }
 
+fn bot() -> CreateSeatRequest {
+    CreateSeatRequest {
+        kind: api::SeatKind::Engine,
+        display_name: "Greedy".to_string(),
+        engine_id: Some("greedy-v1".to_string()),
+        claim: None,
+    }
+}
+
 /// How many emails the log shows were sent to this address.
 fn mails_to(log: &super::tests::LogCapture, address: &str) -> usize {
     log.text()
@@ -413,57 +446,186 @@ fn mails_to(log: &super::tests::LogCapture, address: &str) -> usize {
         .count()
 }
 
-/// Box 42, GAME-3 at creation: a create with one seat, or none, is refused and
-/// creates nothing, and with two it succeeds.
+/// U11, GAME-3 at creation and at the start: a create with no seat is refused
+/// and creates nothing; one seat of any kind is enough, and sends the invitation
+/// it asks for; and the game starts only once two seats are held, however it
+/// came to have one.
 #[tokio::test]
-async fn a_create_with_one_seat_or_none_is_refused_and_creates_nothing_and_two_succeed() {
+async fn a_create_with_no_seat_is_refused_and_one_seat_is_enough_until_the_start() {
+    let log = start_capturing_log_on_this_thread();
     let state = create_test_state(&test_database_url()).await;
     let alice = register_player(build_router(state.clone()), "Alice").await;
+    let bob = register_player(build_router(state.clone()), "Bob").await;
     let token = &alice.session_token;
 
-    for (what, seats) in [
-        ("no seat", vec![]),
-        ("one seat", vec![human("Alice", SeatClaim::Creator)]),
-        (
-            "one seat, an open one",
-            vec![human("Open seat", SeatClaim::Open)],
-        ),
-    ] {
-        refused(
-            create_request(&state, token, seats).await,
-            400,
-            Reason::TooFewSeats,
-        )
-        .await;
-        assert!(
-            games_in_the_database(&state).await.is_empty(),
-            "{what}: no game is stored"
-        );
-        assert!(state.games.read().await.is_empty(), "{what}: none is held");
-        let listed: Vec<api::game::GameSummaryDto> = read_json(
-            send_empty_auth(
-                build_router(state.clone()),
-                Method::GET,
-                "/games",
-                Some(token),
-            )
-            .await,
-        )
-        .await;
-        assert!(listed.is_empty(), "{what}: none is listed");
-    }
-
-    let two = create_request(
-        &state,
-        token,
-        vec![
-            human("Alice", SeatClaim::Creator),
-            human("Open seat", SeatClaim::Open),
-        ],
+    let refusal = refused(
+        create_request(&state, token, vec![]).await,
+        400,
+        Reason::TooFewSeats,
     )
     .await;
-    assert_eq!(two.status(), StatusCode::OK);
-    assert_eq!(games_in_the_database(&state).await.len(), 1);
+    assert_eq!(refusal.sentence(), "A new game needs at least one seat");
+    assert!(games_in_the_database(&state).await.is_empty());
+    assert!(state.games.read().await.is_empty());
+    let listed: Vec<api::game::GameSummaryDto> = read_json(
+        send_empty_auth(
+            build_router(state.clone()),
+            Method::GET,
+            "/games",
+            Some(token),
+        )
+        .await,
+    )
+    .await;
+    assert!(listed.is_empty());
+
+    let email = SeatClaim::Email {
+        email: "carol@example.com".to_string(),
+    };
+    for (what, only, invitations) in [
+        ("the creator's own", human("Alice", SeatClaim::Creator), 0),
+        ("a bot's", bot(), 0),
+        ("by name", human("Bob", named("Bob")), 1),
+        ("by email", human("carol", email), 1),
+        ("open", human("Open seat", SeatClaim::Open), 1),
+    ] {
+        let game_id = create(&state, token, vec![only]).await;
+        let sent = persistence::get_invitations_for_game(&state.db, &game_id)
+            .await
+            .unwrap();
+        assert_eq!(sent.len(), invitations, "{what}");
+        let start = || async { send(&state, token, &game_id, M::Start).await };
+        if invitations == 1 {
+            refused(start().await, 400, Reason::TooFewSeats).await;
+            if what == "by email" {
+                assert_eq!(mails_to(&log, "carol@example.com"), 1);
+                let seat = seat_id(&state, &game_id, 0).await;
+                let link = invitation_of(&state, &game_id, seat).await;
+                let taken = accept_link(&state, Some(&bob.session_token), &link).await;
+                assert_eq!(taken.status(), StatusCode::OK);
+            } else {
+                let seat = seat_id(&state, &game_id, 0).await;
+                let accept = M::InvitationAccepted { seat };
+                accepted(send(&state, &bob.session_token, &game_id, accept).await).await;
+            }
+        }
+        refused(start().await, 400, Reason::TooFewSeats).await;
+
+        // Up to two and back to one, which is no better than starting there.
+        let add_own = || M::SeatAdded {
+            seat: NewSeatDto::Own,
+        };
+        accepted(send(&state, token, &game_id, add_own()).await).await;
+        let seat = seat_id(&state, &game_id, 1).await;
+        let withdraw = M::SeatWithdrawn { seat };
+        accepted(send(&state, token, &game_id, withdraw).await).await;
+        refused(start().await, 400, Reason::TooFewSeats).await;
+
+        accepted(send(&state, token, &game_id, add_own()).await).await;
+        accepted(start().await).await;
+    }
+}
+
+/// U15, 71-07 *Setting up a game*: a create that also starts does both or
+/// neither. Refused by either of the start's rules, or not saved, it leaves no
+/// game, no invitation and no event behind. Accepted, the answer is a game in
+/// play whose log holds the creation and then the start, and a bot whose turn it
+/// is plays with nobody sending the game anything more.
+#[tokio::test]
+async fn a_create_that_starts_saves_a_started_game_or_none() {
+    let log = start_capturing_log_on_this_thread();
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    register_player(build_router(state.clone()), "Bob").await;
+    let token = &alice.session_token;
+    let own = || human("Alice", SeatClaim::Creator);
+    let create_started = |seats| create_and_perhaps_start(&state, token, seats, true);
+    let mails = mails_to(&log, "@example.com");
+    let nothing_is_left = || async {
+        assert!(games_in_the_database(&state).await.is_empty());
+        assert!(state.games.read().await.is_empty());
+        let rows: i64 = sqlx::query_scalar(
+            "select (select count(*) from game_invitations) + (select count(*) from game_events)",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0, "invitations and events");
+        assert_eq!(state.bots.count(), 0);
+        assert_eq!(mails_to(&log, "@example.com"), mails);
+    };
+
+    let one_seat = create_started(vec![own()]).await;
+    refused(one_seat, 400, Reason::TooFewSeats).await;
+    nothing_is_left().await;
+
+    let invited = vec![own(), bot(), human("Bob", named("Bob"))];
+    refused(create_started(invited).await, 400, Reason::SeatsNotFilled).await;
+    nothing_is_left().await;
+
+    super::tests_game_service::fail_next_saves(&state, [sqlx::Error::RowNotFound]);
+    let unsaved = create_started(vec![own(), bot()]).await;
+    refused(unsaved, 503, Reason::ServiceBusy).await;
+    nothing_is_left().await;
+
+    let started: api::game::GameStateDto =
+        read_json(create_started(vec![bot(), bot()]).await).await;
+    assert_eq!(started.status, api::GameStatus::Active);
+    // The bot whose turn it is plays.
+    let logged = eventually(|| async {
+        let events = super::tests_game_service::log(&state, &started.id).await;
+        (events.len() > 2).then_some(events)
+    })
+    .await;
+    let first: Vec<_> = logged[..2]
+        .iter()
+        .map(|row| (row.kind.as_str(), row.actor_id.as_deref()))
+        .collect();
+    let creator = Some(alice.player_id.as_str());
+    assert_eq!(first, [("created", creator), ("started", creator)]);
+    assert_eq!((logged[0].version, logged[1].version), (1, 2));
+}
+
+/// 71-07 *Setting up a game*: a create whose caller goes away once the game is
+/// saved, as a page reloaded does, is finished all the same. The game is held,
+/// its bots play and its invitations go out.
+#[tokio::test]
+async fn a_create_is_finished_though_its_caller_has_gone() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    register_player(build_router(state.clone()), "Bob").await;
+
+    for (seats, start) in [
+        (vec![bot(), bot()], true),
+        (vec![bot(), human("Bob", named("Bob"))], false),
+    ] {
+        let before = games_in_the_database(&state).await;
+        // The game is saved, and then waits here to be held.
+        let held = state.games.write().await;
+        let request = tokio::spawn({
+            let (state, token) = (state.clone(), alice.session_token.clone());
+            async move { create_and_perhaps_start(&state, &token, seats, start).await }
+        });
+        let game_id = eventually(|| async {
+            let games = games_in_the_database(&state).await;
+            games.into_iter().find(|game| !before.contains(game))
+        })
+        .await;
+        request.abort();
+        assert!(request.await.is_err(), "the request was dropped");
+        drop(held);
+
+        eventually(|| async {
+            let done = if start {
+                super::tests_game_service::log(&state, &game_id).await.len() > 2
+            } else {
+                let sent = persistence::get_invitations_for_game(&state.db, &game_id).await;
+                sent.unwrap().len() == 1
+            };
+            (done && state.games.read().await.contains_key(&game_id)).then_some(())
+        })
+        .await;
+    }
 }
 
 /// Box 43, GAME-9: a create or an added seat naming an account that does not
@@ -1568,7 +1730,7 @@ async fn an_abort_of_a_finished_or_an_aborted_game_is_refused_and_leaves_the_rat
     assert!((kept[0].1 - ratings.iter().find(|row| row.0 == a.player_id).unwrap().2).abs() < 1e-9);
 
     let aborted = alices_open_game(&state, token).await;
-    accepted(send_abort(app(), token, &aborted).await).await;
+    accepted(send_call_off(app(), token, &aborted).await).await;
     refused(
         send_abort(app(), token, &aborted).await,
         400,
@@ -1583,7 +1745,7 @@ async fn an_abort_of_a_finished_or_an_aborted_game_is_refused_and_leaves_the_rat
 /// Box 66: no state or event sent to a client names the account that acted,
 /// beyond the seat it acted on; the log row's `actor_id` does. (A chat names its
 /// author, 71-05b's `ChatPosted { seat, player }`, and a rename its player; both
-/// are by design and are left out.) The creator's abort and an administrator's
+/// are by design and are left out.) The creator's call-off and an administrator's
 /// abort are the same event, told apart in the log.
 #[tokio::test]
 async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
@@ -1684,14 +1846,14 @@ async fn no_state_or_event_names_the_account_that_acted_but_the_log_row_does() {
     );
     assert_eq!(actor_of("passed").as_deref(), Some(bob.player_id.as_str()));
 
-    // A creator's abort and an administrator's say the same thing.
+    // A creator's call-off and an administrator's abort say the same thing.
     let by_creator = alices_open_game(&state, a).await;
     let by_admin = alices_open_game(&state, a).await;
     let mut seen = Vec::new();
     for game in [&by_creator, &by_admin] {
         let mut updates = watch(&state, game, &alice).await;
         if game == &by_creator {
-            accepted(send(&state, a, game, M::Abort).await).await;
+            accepted(send(&state, a, game, M::CallOff).await).await;
         } else {
             let response = send_admin::<()>(
                 app(),
@@ -1781,10 +1943,10 @@ async fn only_a_chats_author_and_a_renamed_player_are_named_by_an_event_and_nobo
         api::GameStatus::Finished
     );
 
-    // An abort by the creator, one by the administrator, and one by the
+    // A call-off by the creator, an abort by the administrator, and one by the
     // administrator of a game in play.
     let by_creator = alices_open_game(&state, a).await;
-    accepted(send_abort(app(), a, &by_creator).await).await;
+    accepted(send_call_off(app(), a, &by_creator).await).await;
     let admin_end = |game: String| {
         let router = app();
         async move {
@@ -1916,7 +2078,7 @@ async fn the_admin_deletes_a_game_not_started_and_a_game_over_and_refuses_one_in
     let a = &alice.session_token;
     let waiting = alices_open_game(&state, a).await;
     let aborted = alices_open_game(&state, a).await;
-    accepted(send_abort(app(), a, &aborted).await).await;
+    accepted(send_call_off(app(), a, &aborted).await).await;
     let (finished, players) = started_game_of(&state, &["X1", "X2"]).await;
     accepted(send_resign(app(), &players[1].session_token, &finished, 1).await).await;
     let (in_play, players) = started_game_of(&state, &["Y1", "Y2"]).await;

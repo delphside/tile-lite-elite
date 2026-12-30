@@ -5,6 +5,7 @@
 //!   logged in": `localStorage` when checked, so it survives closing the
 //!   browser; `sessionStorage` when not, so it survives a reload but not
 //!   the tab closing. See `save_authenticated`.
+//! - The new games not yet saved (`new_games`), which a reload must not lose.
 //! - `StoredChatWatermarks`: per-game "last seen chat message" markers, so
 //!   an unread-messages indicator survives a reload. There's no server-side
 //!   read-receipt concept — this is purely local to the device/browser.
@@ -32,6 +33,10 @@ const STORAGE_KEY: &str = "tile_lite_elite_auth";
 /// stores hold tokens with deliberately different lifetimes.
 #[cfg(target_arch = "wasm32")]
 const SESSION_TOKEN_KEY: &str = "tile_lite_elite_session_token";
+
+/// In `sessionStorage`, as they belong to this tab alone.
+#[cfg(target_arch = "wasm32")]
+const NEW_GAMES_KEY: &str = "tile_lite_elite_new_games";
 
 pub fn load() -> StoredAuth {
     load_impl().unwrap_or_default()
@@ -82,10 +87,12 @@ pub fn save_authenticated(remembered_name: Option<String>, token: &str, stay_log
     save_transient_token(if stay_logged_in { None } else { Some(token) });
 }
 
-/// Drops the token from both stores, keeping any remembered display name.
-/// For logging out, a password change, and a token the server has stopped
+/// Drops what belongs to a session that has ended: the token, from both
+/// stores, and the new games kept. Any remembered display name stays. For
+/// logging out, a password change, and a token the server has stopped
 /// accepting.
-pub fn clear_tokens() {
+pub fn clear_session() {
+    save_new_games(None);
     let remembered_name = load().remembered_name;
     save(&StoredAuth {
         remembered_name,
@@ -117,6 +124,30 @@ fn save_transient_token(token: Option<&str>) {
         }
         None => gloo_storage::SessionStorage::delete(SESSION_TOKEN_KEY),
     }
+}
+
+pub fn load_new_games() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    return gloo_storage::SessionStorage::raw()
+        .get_item(NEW_GAMES_KEY)
+        .ok()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    None
+}
+
+/// Keeps the new games in place of any kept before, or with `None` keeps none.
+/// Where the browser refuses, they last until the reload.
+pub fn save_new_games(games: Option<&str>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let store = gloo_storage::SessionStorage::raw();
+        let _ = match games {
+            Some(games) => store.set_item(NEW_GAMES_KEY, games),
+            None => store.remove_item(NEW_GAMES_KEY),
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = games;
 }
 
 // Desktop has no sessionStorage, and no reload for it to survive — the app

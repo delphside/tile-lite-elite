@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mkfavicon.py — draw assets/favicon.ico.
+"""mkfavicon.py — draw assets/favicon.ico and assets/brand-mark.png.
 
 The icon is a Scrabble-style tile carrying a letter T that is also a tree: a
 trunk for the stem, an overhanging canopy for the crossbar, a bush beneath the
@@ -15,7 +15,11 @@ command.
 
     python3 scripts/develop/mkfavicon.py
 
-Writes crates/ui/assets/favicon.ico. Deterministic: same input, same bytes, so a rerun
+Writes crates/ui/assets/favicon.ico, for the browser tab, and
+crates/ui/assets/brand-mark.png, for beside the product's name in the top bar
+(#313). The mark is its own file because an <img> cannot say which size of an
+.ico it wants, and is drawn larger than it is shown so that a dense screen has
+the pixels it needs. Deterministic: same input, same bytes, so a rerun
 that changes nothing leaves the tree clean.
 """
 
@@ -33,6 +37,9 @@ GREEN = (0x4A, 0x6B, 0x2F, 255)  # bush
 CLEAR = (0, 0, 0, 0)
 
 SIZES = (16, 32, 48)
+
+# The top bar shows the mark at about a third of this.
+MARK_SIZE = 96
 
 # Below this the canopy's notch is one pixel wide and reads as a broken bar
 # rather than a tree, so at 16px the icon is a plain T. Small is the letter;
@@ -131,20 +138,24 @@ def tree(g, n):
     rect(g, 3.2 * u, 12.2 * u, right, 12.2 * u + max(0, round(0.35 * u)), BROWN)
 
 
-def main():
+def icon(n):
+    g = tile(n)
+    tree(g, n)
+    return png(n, n, g)
+
+
+def write(name, blob, note):
     here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    out = os.path.join(here, "crates", "ui", "assets", "favicon.ico")
-
-    images = []
-    for n in SIZES:
-        g = tile(n)
-        tree(g, n)
-        images.append((n, png(n, n, g)))
-
-    blob = ico(images)
+    out = os.path.join(here, "crates", "ui", "assets", name)
     with open(out, "wb") as f:
         f.write(blob)
-    print(f"{out}: {len(blob)} bytes, sizes {', '.join(str(n) for n in SIZES)}")
+    print(f"{out}: {len(blob)} bytes, {note}")
+
+
+def main():
+    write("favicon.ico", ico([(n, icon(n)) for n in SIZES]),
+          f"sizes {', '.join(str(n) for n in SIZES)}")
+    write("brand-mark.png", icon(MARK_SIZE), f"{MARK_SIZE} px")
 
 
 if __name__ == "__main__":

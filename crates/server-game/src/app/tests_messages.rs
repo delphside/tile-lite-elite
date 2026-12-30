@@ -66,6 +66,7 @@ pub(super) async fn create(state: &AppState, token: &str, seats: Vec<CreateSeatR
                 language: None,
                 board_layout: None,
                 move_time_limit_seconds: None,
+                start: false,
             },
         )
         .await,
@@ -874,7 +875,7 @@ async fn the_game_service_refuses_every_message_from_a_caller_its_table_does_not
     .await;
     assert_eq!(version_of(&state, &seatless).await, version);
     assert_eq!(log_rows(&state, &seatless).await.len(), rows);
-    accepted(send(&state, &erin.session_token, &seatless, M::Abort).await).await;
+    force_end(build_router(state.clone()), &seatless).await;
     accepted(
         send(
             &state,
@@ -1043,7 +1044,7 @@ async fn an_abort_and_a_force_resignation_are_the_creators() {
     let answer = accepted(send(&state, &alice, &game_id, M::ForceResign { seat: 1 }).await).await;
     assert_eq!(answer.game.status, api::GameStatus::Finished);
 
-    // A finished game cannot be aborted, and a waiting one can.
+    // A finished game cannot be aborted, and a waiting one can be called off.
     refused(
         send(&state, &alice, &game_id, M::Abort).await,
         400,
@@ -1052,7 +1053,7 @@ async fn an_abort_and_a_force_resignation_are_the_creators() {
     .await;
     let creator = register_player(build_router(state.clone()), "Dee").await;
     let waiting = alices_open_game(&state, &creator.session_token).await;
-    let answer = accepted(send(&state, &creator.session_token, &waiting, M::Abort).await).await;
+    let answer = accepted(send(&state, &creator.session_token, &waiting, M::CallOff).await).await;
     assert_eq!(answer.game.status, api::GameStatus::Aborted);
 }
 
@@ -1066,7 +1067,7 @@ async fn a_start_and_a_keep_on_an_aborted_game_are_refused_as_aborted() {
     let creator = register_player(build_router(state.clone()), "Edda").await;
     let token = &creator.session_token;
     let game_id = alices_open_game(&state, token).await;
-    accepted(send(&state, token, &game_id, M::Abort).await).await;
+    accepted(send(&state, token, &game_id, M::CallOff).await).await;
     let version = version_of(&state, &game_id).await;
     let rows = log_rows(&state, &game_id).await.len();
 
@@ -1103,7 +1104,9 @@ async fn chat_is_for_the_seated_and_a_finished_game_is_hidden_by_its_own_players
     )
     .await;
     assert_eq!(answer.game.messages.len(), 1);
-    assert_eq!(answer.game.messages[0].body, "gg");
+    assert!(
+        matches!(&answer.game.messages[0].content, api::game::ChatContentDto::Posted { body, .. } if body == "gg")
+    );
     refused(
         send(
             &state,
@@ -1721,7 +1724,7 @@ async fn an_answer_by_link_is_refused_in_the_order_the_design_gives() {
     both(started_link, 400, Reason::GameNotWaiting).await;
 
     // An aborted game says so, whatever the seat.
-    accepted(send(&state, a, &game_id, M::Abort).await).await;
+    accepted(send(&state, a, &game_id, M::CallOff).await).await;
     both(link.clone(), 400, Reason::GameAborted).await;
     refused(
         accept_link(&state, Some(c), &link).await,
@@ -1918,7 +1921,7 @@ async fn the_preview_says_what_the_link_is_for_the_visitor() {
     );
 
     // The game aborted, or started, to whoever holds no seat by the link.
-    accepted(send(&state, &alice.session_token, &game_id, M::Abort).await).await;
+    accepted(send(&state, &alice.session_token, &game_id, M::CallOff).await).await;
     assert_eq!(
         read(preview(&state, Some(&dave.session_token), &link).await).await,
         Preview::Aborted {
@@ -1983,7 +1986,7 @@ async fn the_preview_says_yours_to_the_holder_whatever_the_games_status() {
                 accepted(send(&state, a, &game_id, M::Resign { seat: 0 }).await).await;
             }
             _ => {
-                accepted(send(&state, a, &game_id, M::Abort).await).await;
+                accepted(send(&state, a, &game_id, M::CallOff).await).await;
             }
         }
         let inviter = "Alice".to_string();
@@ -2047,7 +2050,7 @@ async fn the_preview_tells_an_addressee_that_the_game_was_aborted() {
             seat
         }
     );
-    accepted(send(&state, &alice.session_token, &game_id, M::Abort).await).await;
+    accepted(send(&state, &alice.session_token, &game_id, M::CallOff).await).await;
     let response = preview(&state, Some(&bob.session_token), &invitation).await;
     assert_eq!(
         read_json::<Preview>(response).await,
@@ -2073,7 +2076,7 @@ async fn an_emailed_link_to_an_aborted_game_says_so_on_its_page_and_to_both_answ
             let declined = decline_link(&state, None, &link).await;
             assert_eq!(declined.status(), StatusCode::NO_CONTENT);
         }
-        accepted(send(&state, a, &game_id, M::Abort).await).await;
+        accepted(send(&state, a, &game_id, M::CallOff).await).await;
 
         for visitor in [None, c] {
             assert_eq!(
@@ -2112,7 +2115,7 @@ async fn a_link_whose_accepted_seat_was_withdrawn_answers_that_account_as_anybod
                 "waiting" => {}
                 "active" => start_with_a_bot(&state, a, &game_id).await,
                 _ => {
-                    accepted(send(&state, a, &game_id, M::Abort).await).await;
+                    accepted(send(&state, a, &game_id, M::CallOff).await).await;
                 }
             }
             let inviter = "Alice".to_string();
@@ -2295,7 +2298,7 @@ async fn the_open_seats_are_the_open_invitations_of_waiting_games_and_nothing_mo
 
     let other = alices_open_game(&state, &alice.session_token).await;
     assert_eq!(listed(bob.session_token.clone()).await.len(), 1);
-    accepted(send(&state, &alice.session_token, &other, M::Abort).await).await;
+    accepted(send(&state, &alice.session_token, &other, M::CallOff).await).await;
     assert!(listed(bob.session_token.clone()).await.is_empty());
 }
 
@@ -2482,7 +2485,7 @@ async fn saves_of_different_games_at_the_same_moment_all_succeed() {
         .into_iter()
         .map(|session| {
             let pool = state.db.clone();
-            tokio::spawn(async move { persistence::save_game_logged(&pool, &session, None).await })
+            tokio::spawn(async move { persistence::save_game_logged(&pool, &session, &[]).await })
         })
         .collect();
     for save in saves {

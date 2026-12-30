@@ -36,6 +36,17 @@ pub fn format_relative_time(epoch_seconds: i64) -> String {
     }
 }
 
+/// A game's time per move, in whole days or hours where it is so many.
+pub fn time_limit_label(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        s if s % 86_400 == 0 => (s / 86_400, "day"),
+        s if s % 3_600 == 0 => (s / 3_600, "hour"),
+        s => (s / 60, "minute"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural}")
+}
+
 /// How long is left on the current turn before the seat gets auto-retired
 /// (see `GameSession::apply_move_timeout` on the server), given when the
 /// turn started and the game's move-time-limit, both in seconds since the

@@ -9,7 +9,7 @@
 use api::SeatKind;
 use game_wire::{NewSeat, PlayerId, SeatId};
 
-use super::apply::{ApplyError, GameEvent, Resolved, SeatChange};
+use super::apply::{ApplyError, BeforeStart, GameEvent, Resolved};
 use super::{GameSession, Invitation, Seat, SeatState};
 use api::GameStatus;
 use api::settings::MINIMUM_SEATS;
@@ -44,7 +44,7 @@ impl GameSession {
         resolved: Option<Resolved>,
     ) -> Result<GameEvent, ApplyError> {
         if self.status != GameStatus::Waiting {
-            return Err(ApplyError::SeatChangeAfterStart(SeatChange::Add));
+            return Err(ApplyError::AfterStart(BeforeStart::Add));
         }
         let missing = || ApplyError::Unknown("a seat was added without its lookup".to_string());
         let lookup = resolved.ok_or_else(missing)?;
@@ -109,7 +109,7 @@ impl GameSession {
     /// own seat is the exception: the game stays in their list.
     pub(super) fn withdraw_seat(&mut self, id: SeatId) -> Result<GameEvent, ApplyError> {
         if self.status != GameStatus::Waiting {
-            return Err(ApplyError::SeatChangeAfterStart(SeatChange::Withdraw));
+            return Err(ApplyError::AfterStart(BeforeStart::Withdraw));
         }
         let creator = self.creator_player_id.as_deref();
         let seat = self
@@ -137,7 +137,7 @@ impl GameSession {
         b: SeatId,
     ) -> Result<Option<GameEvent>, ApplyError> {
         if self.status != GameStatus::Waiting {
-            return Err(ApplyError::SeatChangeAfterStart(SeatChange::Reorder));
+            return Err(ApplyError::AfterStart(BeforeStart::Reorder));
         }
         let place = |id: SeatId| {
             self.seats
@@ -595,7 +595,7 @@ mod tests {
                 },
             )
             .resolving(lookup("late")),
-            ApplyError::SeatChangeAfterStart(SeatChange::Add),
+            ApplyError::AfterStart(BeforeStart::Add),
         );
     }
 
@@ -686,7 +686,7 @@ mod tests {
         refused(
             &mut game,
             player(GameMessage::SeatWithdrawn { seat: SeatId(1) }),
-            ApplyError::SeatChangeAfterStart(SeatChange::Withdraw),
+            ApplyError::AfterStart(BeforeStart::Withdraw),
         );
     }
 
@@ -777,7 +777,7 @@ mod tests {
                 a: SeatId(0),
                 b: SeatId(1),
             }),
-            ApplyError::SeatChangeAfterStart(SeatChange::Reorder),
+            ApplyError::AfterStart(BeforeStart::Reorder),
         );
     }
 
@@ -832,7 +832,8 @@ mod tests {
             GameMessage::SeatWithdrawn { seat: SeatId(0) },
         )
         .unwrap();
-        send_as(&mut game, "alice", GameMessage::Abort).unwrap();
+        game.apply(GameCommand::System(SystemMessage::AdminAbort), NOW)
+            .unwrap();
         send_as(&mut game, "alice", GameMessage::Hide { seat: None }).unwrap();
         assert!(game.removed_by_creator());
         assert!(game.seat(SeatId(0)).unwrap().hidden_by_player);
@@ -1137,7 +1138,7 @@ mod tests {
         let mut game = creators_game();
         add_open(&mut game);
         let before: Vec<_> = game.seats().iter().map(|s| s.state.clone()).collect();
-        send_as(&mut game, "alice", GameMessage::Abort).unwrap();
+        send_as(&mut game, "alice", GameMessage::CallOff).unwrap();
         let after: Vec<_> = game.seats().iter().map(|s| s.state.clone()).collect();
         assert_eq!(before, after, "GAME-1: seats are frozen, not changed");
         assert!(game.admin_participants().iter().all(|p| p.resigned));

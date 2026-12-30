@@ -213,6 +213,9 @@ fn authorise(
         }
         GameMessage::ForceResign { .. } => creator_only("force-resign a seat"),
         GameMessage::Abort => creator_only("abort a game"),
+        GameMessage::CallOff => creator_only("call a game off"),
+        GameMessage::EditionChanged { .. } => creator_only("change its edition"),
+        GameMessage::MoveTimeLimitChanged { .. } => creator_only("change its time per move"),
         GameMessage::SeatAdded { .. } => creator_only("add a seat"),
         GameMessage::SeatsSwapped { .. } => creator_only("reorder seats"),
         GameMessage::Start => creator_only("start it"),
@@ -277,7 +280,7 @@ enum Followup {
         seat: SeatId,
         by_its_player: bool,
     },
-    /// The game was aborted: its pending invitations are cancelled.
+    /// The game was aborted or called off: its pending invitations are cancelled.
     Aborted,
 }
 
@@ -305,7 +308,7 @@ impl Followup {
                     .seat(*seat)
                     .is_some_and(|held| held.holder() == Some(caller.0.as_str())),
             },
-            GameMessage::Abort => Self::Aborted,
+            GameMessage::Abort | GameMessage::CallOff => Self::Aborted,
             _ => Self::Nothing,
         }
     }

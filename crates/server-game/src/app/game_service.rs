@@ -306,7 +306,7 @@ async fn run(
     match &applied.event {
         Some(event) => {
             let row = log_row(&game, &applied, event, actor);
-            save(state, &mut game, Some(&row)).await?;
+            save(state, &mut game, &[row]).await?;
         }
         // Nothing changed, so there is nothing to save.
         None => game.set_unsaved(false),
@@ -389,15 +389,15 @@ fn log_row(
     }
 }
 
-/// Saves a game and its log row under the lock the caller holds, and clears
+/// Saves a game and its log rows under the lock the caller holds, and clears
 /// the `unsaved` flag. A failure that remains leaves the game as its stored row
 /// has it, and says to try again.
 async fn save(
     state: &AppState,
     game: &mut GameGuard,
-    row: Option<&GameLogRow>,
+    log: &[GameLogRow],
 ) -> Result<(), SubmitError> {
-    match save_with_retries(state, game, row).await {
+    match save_with_retries(state, game, log).await {
         Ok(()) => {
             game.set_unsaved(false);
             Ok(())
@@ -416,11 +416,11 @@ async fn save(
 async fn save_with_retries(
     state: &AppState,
     game: &GameSession,
-    row: Option<&GameLogRow>,
+    log: &[GameLogRow],
 ) -> Result<(), sqlx::Error> {
     let mut attempt = 1;
     loop {
-        match save_once(state, game, row).await {
+        match save_once(state, game, log).await {
             Ok(()) => return Ok(()),
             Err(error) if is_transient_database_error(&error) && attempt < SAVE_ATTEMPTS => {
                 tracing::warn!(game_id = %game.id, attempt, %error, "a save failed; trying again");
@@ -435,13 +435,13 @@ async fn save_with_retries(
 async fn save_once(
     state: &AppState,
     game: &GameSession,
-    row: Option<&GameLogRow>,
+    log: &[GameLogRow],
 ) -> Result<(), sqlx::Error> {
     #[cfg(test)]
     if let Some(error) = state.save_failures.lock().expect("lock").pop_front() {
         return Err(error);
     }
-    persistence::save_game_logged(&state.db, game, row).await
+    persistence::save_game_logged(&state.db, game, log).await
 }
 
 /// Locks a game found earlier for writing. `None` where the game was deleted
@@ -599,12 +599,16 @@ async fn reload(state: &AppState, game: &mut GameGuard) -> Result<(), sqlx::Erro
 /// whose fan-out walked the map then misses it, and no client can hold a stale
 /// name from that: nobody reads the game before it is in the map, and the names
 /// in a view are looked up when the view is built.
+///
+/// Where `starts`, the creator's start is applied before that save, under the
+/// rules of any start, so the game is stored started or not at all.
 pub(crate) async fn create(
     state: &AppState,
-    game: GameSession,
+    mut game: GameSession,
     creator_player_id: &str,
-) -> Result<GameHandle, ApiProblem> {
-    let row = GameLogRow {
+    starts: bool,
+) -> Result<GameHandle, SubmitError> {
+    let created = GameLogRow {
         version: game.version(),
         kind: "created".to_string(),
         actor_id: Some(creator_player_id.to_string()),
@@ -613,11 +617,35 @@ pub(crate) async fn create(
         // The insert gives a new game its `last_activity_at`.
         activity: false,
     };
-    save_with_retries(state, &game, Some(&row))
+    let mut log = vec![created];
+    let mut started = None;
+    if starts {
+        let creator = PlayerId(creator_player_id.to_string());
+        let start = GameCommand::sent_by(creator, GameMessage::Start);
+        let actor = actor_of(&start);
+        let applied = game
+            .apply(start, now_unix_seconds())
+            .map_err(SubmitError::Refused)?;
+        if let Some(event) = &applied.event {
+            log.push(log_row(&game, &applied, event, actor));
+        }
+        started = Some(applied);
+    }
+    save_with_retries(state, &game, &log)
         .await
         .map_err(|error| {
             tracing::error!(game_id = %game.id, %error, "a new game could not be saved");
             unavailable()
         })?;
-    Ok(state.insert_game(game).await)
+    if let Some(applied) = &started {
+        log_lifecycle(&game, applied, false);
+    }
+    let game_id = game.id.clone();
+    let bots = bots::engine_seats_to_run(&game);
+    let handle = state.insert_game(game).await;
+    // As after any change (`run`), once the bot can find the game.
+    for seat in bots {
+        bots::ensure_bot(state, &game_id, seat);
+    }
+    Ok(handle)
 }
