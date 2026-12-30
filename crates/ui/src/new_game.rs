@@ -274,7 +274,7 @@ pub enum AddedSeat {
 
 impl AddedSeat {
     /// In the order shown.
-    pub const ALL: [Self; 5] = [Self::Named, Self::Email, Self::Open, Self::Bot, Self::Own];
+    pub const ALL: [Self; 5] = [Self::Open, Self::Named, Self::Email, Self::Bot, Self::Own];
 
     /// The seat to ask the server for, or `None` while a name or an address is
     /// still wanted. A bot is given by its engine, as the server lists it.

@@ -2379,8 +2379,8 @@ test('each row that adds a seat keeps its own text and refusal', async ({ page, 
   // the fields and the buttons in line from row to row.
   const table = page.getByRole('group', { name: 'Add new seat' });
   await expect(table.getByText('Add new seat')).toBeVisible();
-  await expect(table.locator('.add-seat-who')).toHaveText(['Player', 'Email', 'Anyone', 'Bot', 'Yourself']);
-  await expect(table.getByRole('button')).toHaveText(['Invite', 'Invite', 'Open seat', 'Add', 'Add']);
+  await expect(table.locator('.add-seat-who')).toHaveText(['Anyone', 'Player', 'Email', 'Bot', 'Yourself']);
+  await expect(table.getByRole('button')).toHaveText(['Open seat', 'Invite', 'Invite', 'Add', 'Add']);
   const columns = new Set<string>();
   const fields = new Set<string>();
   for (const kind of ['named', 'email', 'open', 'bot', 'own'] as const) {
