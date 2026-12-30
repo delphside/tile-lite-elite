@@ -595,7 +595,7 @@ test('the next account finds nothing of the last one, nor waits for it', async (
   await stub.put(game());
   await stub.signIn(page, 'alice');
   await page.getByRole('button', { name: 'New Game' }).click();
-  await page.getByPlaceholder('Email to invite').fill('friend@example.test');
+  await page.getByPlaceholder('Address', { exact: true }).fill('friend@example.test');
   await page.locator('.chat-input').fill('half a message');
   await stage(page, 7, 7, 'DO');
   await stub.answer({ on: 'place', hold: true });
@@ -611,7 +611,7 @@ test('the next account finds nothing of the last one, nor waits for it', async (
   const newGame = page.getByRole('button', { name: 'New Game' });
   await expect(newGame).toBeEnabled({ timeout: 2000 });
   await newGame.click();
-  await expect(page.getByPlaceholder('Email to invite')).toHaveValue('');
+  await expect(page.getByPlaceholder('Address', { exact: true })).toHaveValue('');
 });
 
 test('the latest game opens though the open seats cannot be read', async ({ page, stub }) => {

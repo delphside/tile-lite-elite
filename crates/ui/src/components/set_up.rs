@@ -15,6 +15,8 @@ use crate::time_format::time_limit_label;
 
 // ----- adding a seat ----------------------------------------------------------
 
+const CAPTION: &str = "Add new seat";
+
 /// A row for each way to add a seat to a game that has not started. An invited
 /// seat's invitation is sent with it.
 #[component]
@@ -26,7 +28,8 @@ pub fn AddSeats(
     on_add: EventHandler<AddedSeat>,
 ) -> Element {
     rsx! {
-        div { class: "add-seats",
+        div { class: "add-seats", role: "group", aria_label: "{CAPTION}",
+            p { class: "add-seats-caption", "{CAPTION}" }
             for row in AddedSeat::ALL {
                 AddSeat {
                     key: "{row:?}",
@@ -41,16 +44,23 @@ pub fn AddSeats(
     }
 }
 
-/// What a row is called, to somebody who cannot see where it is, and the words
-/// on its button.
-fn words(row: AddedSeat) -> (&'static str, &'static str) {
-    match row {
-        AddedSeat::Named => ("Invite a player", "Invite"),
-        AddedSeat::Email => ("Invite by email", "Invite"),
-        AddedSeat::Open => ("Let anyone join", "Open a seat"),
-        AddedSeat::Bot => ("Add a bot", "Add"),
-        AddedSeat::Own => ("Add yourself", "Add"),
-    }
+struct Words {
+    /// What the row is called to somebody who cannot see where it is.
+    label: &'static str,
+    /// Who the seat is for, at the row's start.
+    who: &'static str,
+    button: &'static str,
+}
+
+fn words(row: AddedSeat) -> Words {
+    let (label, who, button) = match row {
+        AddedSeat::Named => ("Invite a player", "Player", "Invite"),
+        AddedSeat::Email => ("Invite by email", "Email", "Invite"),
+        AddedSeat::Open => ("Let anyone join", "Anyone", "Open seat"),
+        AddedSeat::Bot => ("Add a bot", "Bot", "Add"),
+        AddedSeat::Own => ("Add yourself", "Yourself", "Add"),
+    };
+    Words { label, who, button }
 }
 
 #[component]
@@ -64,7 +74,7 @@ fn AddSeat(
     let rows = client.add_rows(&of);
     let can_submit = is_ready && !client.is_loading() && client.seat_asked_for(&of, row).is_some();
     let typed = rows.typed(row).to_string();
-    let (label, button) = words(row);
+    let Words { label, who, button } = words(row);
     let set_typed = use_callback(move |typed: String| {
         client.change_add_rows(&of, |rows| rows.set_typed(row, typed));
     });
@@ -86,6 +96,7 @@ fn AddSeat(
                     on_add.call(row);
                 }
             },
+            span { class: "add-seat-who", "{who}" }
             match row {
                 AddedSeat::Named => rsx! {
                     NameAutocompleteInput {
@@ -93,14 +104,14 @@ fn AddSeat(
                         on_change: move |value| set_typed.call(value),
                         server_url: (client.server_url)(),
                         token: client.token(),
-                        placeholder: "Player to invite".to_string(),
+                        placeholder: "Name".to_string(),
                     }
                 },
                 AddedSeat::Email => rsx! {
                     input {
                         class: "seat-draft-name-input",
                         r#type: "email",
-                        placeholder: "Email to invite",
+                        placeholder: "Address",
                         value: "{typed}",
                         oninput: move |event| set_typed.call(event.value()),
                     }
@@ -111,16 +122,11 @@ fn AddSeat(
                         aria_label: "Bot",
                         onchange: move |event| set_typed.call(event.value()),
                         for (engine, name) in (client.bots)() {
-                            option { key: "{engine}", value: "{engine}", selected: typed == engine, "{name} (bot)" }
+                            option { key: "{engine}", value: "{engine}", selected: typed == engine, "{name}" }
                         }
                     }
                 },
-                AddedSeat::Open => rsx! {
-                    span { class: "add-seat-label", "Anyone" }
-                },
-                AddedSeat::Own => rsx! {
-                    span { class: "add-seat-label", "Yourself" }
-                },
+                AddedSeat::Open | AddedSeat::Own => rsx! {},
             }
             button {
                 class: "toggle-button toggle-button-muted",

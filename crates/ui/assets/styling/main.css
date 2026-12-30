@@ -1270,16 +1270,20 @@ button:disabled {
     min-width: 0;
 }
 
-.name-autocomplete-dropdown {
+.name-autocomplete-dropdown,
+.name-autocomplete-empty {
     position: absolute;
     top: calc(100% + 2px);
     left: 0;
     right: 0;
     z-index: 20;
-    background: var(--panel);
+    background: #fffaf0;
     border: 1px solid rgba(111, 75, 44, 0.25);
     border-radius: 10px;
     box-shadow: var(--shadow);
+}
+
+.name-autocomplete-dropdown {
     max-height: 160px;
     overflow-y: auto;
 }
@@ -1299,11 +1303,12 @@ button:disabled {
     background: rgba(212, 162, 58, 0.18);
 }
 
+/* It goes as a button is pressed, so it takes no room: the button would move
+   from under the press. */
 .name-autocomplete-empty {
-    display: block;
-    margin-top: 3px;
+    padding: 6px 10px;
     font-size: 0.75rem;
-    color: rgba(35, 25, 15, 0.5);
+    color: rgba(35, 25, 15, 0.6);
 }
 
 .game-builder-add-row {
@@ -1315,16 +1320,35 @@ button:disabled {
 .add-seats {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
-    gap: 6px;
+    border: 1px solid rgba(111, 75, 44, 0.2);
+    border-radius: 12px;
+    /* Not clipped: the names offered hang below their row. */
+    background: rgba(255, 255, 255, 0.55);
 }
 
-/* One line for each way to add a seat, its button at the end, however narrow
-   the page: the field gives way. */
+.add-seats-caption {
+    margin: 0;
+    padding: 7px 10px;
+    border-radius: 11px 11px 0 0;
+    background: rgba(111, 75, 44, 0.07);
+    color: rgba(35, 25, 15, 0.55);
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-align: right;
+    text-transform: uppercase;
+}
+
+/* One line for each way to add a seat: who it is for, a field where there is
+   something to say, and its button. However narrow the page, the field gives
+   way, and the columns line up from row to row. */
 .add-seat {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: 3.9rem minmax(0, 1fr) 5.75rem;
     align-items: center;
     gap: 6px 8px;
+    padding: 6px 8px 6px 10px;
+    border-top: 1px solid rgba(111, 75, 44, 0.12);
 }
 
 .add-seat > .seat-draft-name-input,
@@ -1340,8 +1364,12 @@ button:disabled {
     font-size: 0.78rem;
 }
 
-.add-seat-label {
-    padding: 6px 10px;
+.add-seat .toggle-button {
+    grid-column: 3;
+    padding: 6px 4px;
+}
+
+.add-seat-who {
     font-size: 0.85rem;
 }
 

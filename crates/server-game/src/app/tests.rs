@@ -5357,8 +5357,8 @@ async fn auth_errors_name_the_field_the_form_asks_for() {
     // **The invitation flow's wording is not asserted here**, and that is a
     // judgement rather than an oversight. Its endpoint needs a signed-in player,
     // a real game and a `ConnectInfo` peer, so covering one string costs a whole
-    // fixture. The strings it uses — `Player to invite`, `a player or an email`,
-    // `No player named '<x>'` — are checked by eye on the form, which is how the
+    // fixture. The strings it uses — `Player` and `No player named '<x>'` — are
+    // checked by eye on the form, which is how the
     // inconsistency was found in the first place.
 }
 

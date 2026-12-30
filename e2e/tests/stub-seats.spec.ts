@@ -2314,6 +2314,20 @@ for (const player of ['alice', 'bob']) {
   });
 }
 
+test('a note about a name does not move the buttons from under a press', async ({ page, stub }) => {
+  await stub.signIn(page, 'alice');
+  await button(page, 'New Game').click();
+  const note = page.getByText('No matching player');
+  const [invite, open] = [addButton(page, 'named'), addButton(page, 'open')];
+  await typedIn(page, 'named').fill('Crl');
+  await expect(note).toBeVisible();
+  const [before, below] = [await invite.boundingBox(), await open.boundingBox()];
+  await typedIn(page, 'named').blur();
+  await expect(note).toHaveCount(0);
+  expect(await invite.boundingBox()).toEqual(before);
+  expect(await open.boundingBox()).toEqual(below);
+});
+
 test('each row that adds a seat keeps its own text and refusal', async ({ page, stub }) => {
   await stub.signIn(page, 'alice');
   await button(page, 'New Game').click();
@@ -2349,7 +2363,7 @@ test('each row that adds a seat keeps its own text and refusal', async ({ page, 
   await expect(problem(page)).toHaveText([detail]);
 
   await adds({ id: 5, state: 'open' }, () => addSeat(page, 'open'));
-  await addRow(page, 'bot').getByRole('combobox').selectOption({ label: 'Steady (bot)' });
+  await addRow(page, 'bot').getByRole('combobox').selectOption({ label: 'Steady' });
   await adds({ id: 6, state: 'claimed', player: 'greedy' }, () => addSeat(page, 'bot'));
   await adds({ ...OWN, id: 7 }, () => addSeat(page, 'own'));
   const sent = (await stub.log()).messages.slice(1).map(({ message }) => message?.seat);
@@ -2361,18 +2375,34 @@ test('each row that adds a seat keeps its own text and refusal', async ({ page, 
     { kind: 'own' },
   ]);
 
-  // Each on one line, with nothing beyond the page's edge.
-  for (const kind of ['email', 'open', 'bot', 'own', 'named'] as const) {
+  // One table: each row on one line with nothing beyond the page's edge, and
+  // the fields and the buttons in line from row to row.
+  const table = page.getByRole('group', { name: 'Add new seat' });
+  await expect(table.getByText('Add new seat')).toBeVisible();
+  await expect(table.locator('.add-seat-who')).toHaveText(['Player', 'Email', 'Anyone', 'Bot', 'Yourself']);
+  await expect(table.getByRole('button')).toHaveText(['Invite', 'Invite', 'Open seat', 'Add', 'Add']);
+  const columns = new Set<string>();
+  const fields = new Set<string>();
+  for (const kind of ['named', 'email', 'open', 'bot', 'own'] as const) {
     const line = (await addRow(page, kind).boundingBox())!;
     const press = (await addButton(page, kind).boundingBox())!;
-    const [control] = await addRow(page, kind)
-      .locator('input, select, .add-seat-label')
+    const parts = await addRow(page, kind)
+      .locator('.add-seat-who, input, select')
       .evaluateAll((all) => all.map((one) => one.getBoundingClientRect().toJSON()));
+    expect(parts, kind).toHaveLength(kind === 'open' || kind === 'own' ? 1 : 2);
     const middle = (box: { y: number; height: number }) => box.y + box.height / 2;
-    expect(Math.abs(middle(control) - middle(press)), kind).toBeLessThan(4);
-    expect(control.x + control.width, kind).toBeLessThanOrEqual(press.x);
-    expect(press.x + press.width, kind).toBeLessThanOrEqual(line.x + line.width + 1);
+    let from = line.x;
+    for (const part of [...parts, press]) {
+      expect(Math.abs(middle(part) - middle(press)), kind).toBeLessThan(4);
+      expect(part.x, kind).toBeGreaterThanOrEqual(from);
+      from = part.x + part.width;
+    }
+    expect(from, kind).toBeLessThanOrEqual(line.x + line.width);
+    columns.add(`${press.x} ${press.width}`);
+    if (parts[1]) fields.add(`${parts[1].x} ${parts[1].width}`);
   }
+  expect([...columns]).toHaveLength(1);
+  expect([...fields]).toHaveLength(1);
   const wide = await page.evaluate(() => {
     const { scrollWidth, clientWidth } = document.documentElement;
     return scrollWidth - clientWidth;
