@@ -4,7 +4,8 @@
 //! rating, deletes every game and what is keyed to it, makes an account for each
 //! engine that had ratings, and refuses (leaving the database at 0008) on a
 //! player already holding a bot's name, on a trigger or a view, and on a
-//! foreign-key violation.
+//! foreign-key violation. The one it repairs rather than refuses is a deleted
+//! player's rating rows, which it leaves out.
 
 use super::game_log_tests::{TempDatabase, insert_old_game, pool_at};
 use super::*;
@@ -566,15 +567,59 @@ async fn a_row_that_breaks_a_foreign_key_stops_the_migration() {
     assert_eq!(count(&pool, "sessions").await, 3);
     assert_eq!(count(&pool, "games").await, 2);
 
-    // A rating row for an account that is gone.
+    // A rating or a point of a kind nothing writes: only a deleted person's rows
+    // are left out, so any other row with no account still stops it.
+    for sql in [
+        "insert into player_ratings (subject_kind, subject_id, rating, games_rated, updated_at)
+         values ('team', 'nobody', 1500, 1, 1)",
+        "insert into rating_history
+            (id, subject_kind, subject_id, game_id, rating_before, rating_after, created_at)
+         values ('stray', 'team', 'nobody', 'g1', 1500, 1510, 10)",
+    ] {
+        let (pool, _file) = populated().await;
+        run(&pool, sql).await;
+        refused(&pool).await;
+    }
+}
+
+/// Before 0.4.11 deleting an account left its rating and its points behind
+/// (DEL-7 says they go), and production holds some. The migration leaves out
+/// those rows and no others.
+#[tokio::test]
+async fn a_deleted_players_ratings_and_points_are_left_out_and_no_others() {
+    let (untouched, _file) = populated().await;
+    let (ratings, points) = (
+        count(&untouched, "player_ratings").await,
+        count(&untouched, "rating_history").await,
+    );
+
     let (pool, _file) = populated().await;
     run(
         &pool,
         "insert into player_ratings (subject_kind, subject_id, rating, games_rated, updated_at)
-         values ('player', 'nobody', 1500, 1, 1)",
+         values ('player', 'nobody', 1512, 1, 1), ('player', 'no-points', 1488, 1, 1)",
     )
     .await;
-    refused(&pool).await;
+    run(
+        &pool,
+        "insert into rating_history
+            (id, subject_kind, subject_id, game_id, rating_before, rating_after, created_at)
+         values ('stray', 'player', 'nobody', 'g1', 1500, 1512, 10)",
+    )
+    .await;
+    migrate(&pool).await.expect("0009 applies");
+
+    assert_eq!(count(&pool, "player_ratings").await, ratings);
+    assert_eq!(count(&pool, "rating_history").await, points);
+    for table in ["player_ratings", "rating_history"] {
+        let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "select count(*) from {table} where player_id in ('nobody', 'no-points')"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
 }
 
 /// The last statements of the migration, which refuse a violation the copies
