@@ -170,6 +170,11 @@ create table password_reset_tokens (
 -- is rated like anybody else. Every existing row becomes the `official`
 -- edition's (English, International); the other editions start at 1500, which is
 -- no row.
+--
+-- A `player` row whose account is gone is not copied, here or in the history
+-- below: before 0.4.11, deleting an account left them behind, and DEL-7 says
+-- they go with it. Any other row this file copies that names no account stops
+-- the migration.
 create table player_ratings (
     player_id text not null references players (id) on delete cascade,
     edition text not null,
@@ -185,7 +190,8 @@ select
     'official', old.rating, old.games_rated, old.updated_at
 from player_ratings_old old
 left join players bot
-    on old.subject_kind = 'engine' and bot.display_name = old.subject_id || ' (bot)';
+    on old.subject_kind = 'engine' and bot.display_name = old.subject_id || ' (bot)'
+where old.subject_kind <> 'player' or old.subject_id in (select id from players);
 
 -- A point outlives its game: `game_id` is null once the game is deleted (#66),
 -- and is null for every row copied, because every game is deleted.
@@ -212,7 +218,8 @@ select old.id,
     'official', null, old.rating_before, old.rating_after, old.created_at
 from rating_history_old old
 left join players bot
-    on old.subject_kind = 'engine' and bot.display_name = old.subject_id || ' (bot)';
+    on old.subject_kind = 'engine' and bot.display_name = old.subject_id || ' (bot)'
+where old.subject_kind <> 'player' or old.subject_id in (select id from players);
 
 -- ---- Children of games (nothing is copied) ---------------------------------
 
