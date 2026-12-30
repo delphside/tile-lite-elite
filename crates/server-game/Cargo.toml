@@ -10,6 +10,7 @@ api = { path = "../api" }
 argon2 = "0.5"
 axum = { version = "0.8", features = ["ws", "macros"] }
 engine-core = { path = "../engine-core" }
+game-wire = { path = "../game-wire", features = ["bot"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rules-shared = { path = "../rules-shared" }
@@ -23,9 +24,12 @@ tower-http = { version = "0.6", features = ["cors", "trace", "set-header", "catc
 tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-# Unicode NFC normalization for case-insensitive display-name matching (see
-# persistence::fold_display_name) — so composed vs decomposed accents match.
+# Unicode NFKC, for the bot look-alike check's skeleton (persistence::
+# is_bot_display_name); the display-name pipeline itself is in the `api` crate.
 unicode-normalization = "0.1"
+# The UTS #39 confusable skeleton, so a name that only looks like a bot's is refused
+# (persistence::is_bot_display_name). MIT OR Apache-2.0; it adds unicode-script.
+unicode-security = "0.1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]

@@ -19,8 +19,8 @@ use crate::app::tests::{
     send_admin, test_database_url,
 };
 use api::{
-    CreateSeatRequest, DirectionDto, MoveCandidateDto, PlayerActionDto, PositionDto, SeatClaim,
-    SeatKind, TileDto, TilePlacementDto,
+    CreateSeatRequest, DirectionDto, MoveCandidateDto, PositionDto, SeatClaim, SeatKind, TileDto,
+    TilePlacementDto,
 };
 use axum::body::Body;
 use axum::http::{Method, Request};
@@ -111,12 +111,12 @@ impl World {
                 "/auth/logout"
                 | "/games/{game_id}/abort"
                 | "/games/{game_id}/remove"
-                | "/games/{game_id}/suggest"
                 | "/games/{game_id}/seats/{seat_number}/remove"
                 | "/games/{game_id}/seats/{seat_number}/withdraw"
                 | "/games/{game_id}/seats/{seat_number}/force-resign"
                 | "/invitations/{invitation_id}/accept"
-                | "/invitations/{invitation_id}/reject",
+                | "/invitations/{invitation_id}/reject"
+                | "/invitations/{invitation_id}/decline",
             ) => None,
             (Verb::Post, path) => match path {
                 "/auth/register" => {
@@ -166,40 +166,16 @@ impl World {
                     })
                     .unwrap(),
                 ),
-                "/games/{game_id}/start" => Some(to_value(StartGameRequest::default()).unwrap()),
-                "/games/{game_id}/reorder-seats" => Some(
-                    to_value(SwapSeatsRequest {
-                        seat_a: 0,
-                        seat_b: 1,
-                    })
-                    .unwrap(),
-                ),
-                "/games/{game_id}/seats" => Some(to_value(engine_seat).unwrap()),
-                "/games/{game_id}/actions" => Some(
-                    to_value(GameActionRequest {
-                        seat_number: 1,
-                        action: PlayerActionDto::Pass,
-                    })
-                    .unwrap(),
-                ),
-                "/games/{game_id}/chat" => Some(
-                    to_value(PostChatMessageRequest {
-                        body: "hello".to_string(),
-                    })
-                    .unwrap(),
-                ),
+                // A seat the game has no id for: anybody signed in gets past the
+                // route to `apply`, which answers 400, and a message that
+                // needs more than a session is refused 403 by its own rule.
+                "/games/{game_id}/messages" => {
+                    Some(json!({"kind": "invitation_accepted", "seat": 99}))
+                }
                 "/games/{game_id}/preview" => Some(
                     to_value(PreviewMoveRequest {
                         seat_number: 1,
                         candidate: one_tile,
-                    })
-                    .unwrap(),
-                ),
-                "/games/{game_id}/invite" => Some(
-                    to_value(InvitePlayerRequest {
-                        invited_display_name: Some("Bob".to_string()),
-                        invited_email: None,
-                        seat_number: 1,
                     })
                     .unwrap(),
                 ),
@@ -345,21 +321,6 @@ async fn every_handler_meets_the_level_its_route_declares() {
                 ));
                 cases.push(("a seated player", Some(&bob), Expect::Admitted));
             }
-            Access::Creator => {
-                cases.push(("no token", None, Expect::Status(401)));
-                cases.push(("an unknown token", Some(&unknown), Expect::Status(401)));
-                cases.push((
-                    "a player outside the game",
-                    Some(&mallory),
-                    Expect::Status(403),
-                ));
-                cases.push((
-                    "a seated player who is not the creator",
-                    Some(&bob),
-                    Expect::Status(403),
-                ));
-                cases.push(("the creator", Some(&own), Expect::Admitted));
-            }
             Access::Loopback => {
                 let uri = world.uri(&route);
                 let body = (route.path == "/admin/users/{player_id}/reset-password")
@@ -429,14 +390,12 @@ fn the_route_list_is_consistent() {
             "{}: /admin/* is Loopback and nothing else is",
             route.path
         );
-        if route.access == Access::Loopback {
-            assert_eq!(
-                route.limit,
-                Limit::Unlimited,
-                "{}: admin is unlimited",
-                route.path
-            );
-        }
+        assert_eq!(
+            route.limit == Limit::Unlimited,
+            route.access == Access::Loopback || route.path == "/health",
+            "{}: admin and /health are unlimited and nothing else is",
+            route.path
+        );
         if route.access == Access::Owner {
             assert!(
                 route.path.contains("{player_id}"),
@@ -532,4 +491,84 @@ fn the_route_list_and_the_api_schema_agree() {
         "the route list and docs/4.4.3 differ:\n{}",
         problems.join("\n")
     );
+}
+
+const CADDYFILE: &str = include_str!("../../../../Caddyfile");
+const CADDYFILE_PREVIEW: &str = include_str!("../../../../Caddyfile.preview");
+
+/// The proxy serves the API only for the paths its `@api` matcher lists, and
+/// answers anything else with the web client's page, so a route the server
+/// has and the matcher lacks works against the server and fails in
+/// production (R17: `/open-seats`; R18: the same in `Caddyfile.preview`). In
+/// both files, every route the router serves must be covered as Caddy
+/// matches: `/x` is the path `/x` only, and `/x/*` the paths under it, so a
+/// route with no nested path needs the exact `/x` entry. The one exception is
+/// `Loopback`, the `/admin/*` routes, which the Caddyfile deliberately does
+/// not proxy: the server accepts them only from the host itself. No such
+/// route may be covered.
+#[test]
+fn every_public_route_is_proxied_by_the_caddyfile() {
+    for (name, file) in [
+        ("Caddyfile", CADDYFILE),
+        ("Caddyfile.preview", CADDYFILE_PREVIEW),
+    ] {
+        let missing = uncovered_routes(file, &routes::all());
+        assert!(
+            missing.is_empty(),
+            "{name}'s @api matcher does not cover, or wrongly covers: {missing:?}"
+        );
+    }
+}
+
+/// The routes `caddyfile`'s `@api` matcher gets wrong: a public one it does
+/// not cover, or a `Loopback` one it covers.
+fn uncovered_routes(caddyfile: &str, all: &[Route]) -> Vec<&'static str> {
+    let api_line = caddyfile
+        .lines()
+        .find(|line| line.trim_start().starts_with("@api path "))
+        .expect("the file has an @api matcher");
+    let listed: Vec<&str> = api_line.split_whitespace().skip(2).collect();
+    let covers = |path: &str| {
+        listed.iter().any(|entry| match entry.strip_suffix("/*") {
+            Some(prefix) => path.starts_with(&format!("{prefix}/")),
+            None => *entry == path,
+        })
+    };
+
+    let mut wrong = Vec::new();
+    for route in all {
+        // A path parameter stands for one segment: `{id}` is checked as `x`.
+        let concrete = route
+            .path
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') {
+                    "x"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if covers(&concrete) != (route.access != Access::Loopback) {
+            wrong.push(route.path);
+        }
+    }
+    wrong
+}
+
+/// R18: `/x/*` does not cover `/x`, as Caddy matches, so a matcher with
+/// `/open-seats/*` and not `/open-seats` is refused; and a covered `Loopback`
+/// route is too.
+#[test]
+fn the_route_check_matches_as_caddy_does() {
+    let all = routes::all();
+    assert!(uncovered_routes(CADDYFILE, &all).is_empty());
+
+    let wrong_form = CADDYFILE.replace(" /open-seats ", " /open-seats/* ");
+    assert!(wrong_form.contains("/open-seats/*"));
+    assert_eq!(uncovered_routes(&wrong_form, &all), vec!["/open-seats"]);
+
+    let loopback_covered = CADDYFILE.replace(" /games ", " /admin/* /games ");
+    assert!(!uncovered_routes(&loopback_covered, &all).is_empty());
 }

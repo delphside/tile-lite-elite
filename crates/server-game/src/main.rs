@@ -1,3 +1,8 @@
+// Outside tests no code in server-game's library or binary may use `unsafe`: it
+// could transmute a game's guard or handle back into the lock under it
+// (app/game_service/handle.rs).
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 use std::net::SocketAddr;
 
 use server_game::email::EmailConfig;
@@ -17,9 +22,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // which is the right moment, because a stored line has to serve every
     // future question and a rendered one serves the question being asked now.
     //
-    // Every field a line carries is declared in `docs/4.7-log-events.md`, and a
-    // test compares the two — see `tests/log_schema.rs`. Adding a field to an
-    // event without adding it there fails CI, which is what keeps
+    // `docs/4.4.7-log-events.md` lists the events and their fields, and its
+    // schema declares some of them. CI's *Log hygiene* step
+    // (`check-log-hygiene.py`) compares the test suite's log with it. A field
+    // added to a declared event without adding it there fails CI, which keeps
     // "identifiers only" a property rather than an intention.
     tracing_subscriber::fmt()
         .json()
@@ -61,29 +67,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("SUPPORT_POLL_GITHUB_TOKEN").ok(),
     );
 
-    // `--migrate-only`: apply pending migrations and exit, without binding a
+    // `--list-bot-names`: the pre-flight read of production before the 1.0.0
+    // deploy, tab-separated, and exit. One line for each account whose name is
+    // a bot's or looks like one (`persistence::is_bot_display_name`):
+    // `id`, display name, `person` or `bot`. Then one line for each group of
+    // accounts whose names fold to one (they would stop the start-up rebuild):
+    // `collision`, the ids; and one for each person's name that breaks the
+    // rules a name is now set by (informational, as stored names are
+    // grandfathered): `rule`, id, display name, the rule. A read only: the
+    // database is opened read-only and not migrated (4.4.2's 0009 row; the
+    // release runbook is #268's `## Runbook`).
+    if std::env::args().any(|arg| arg == "--list-bot-names") {
+        let report = server_game::persistence::read_display_name_report(&database_url).await?;
+        for (id, display_name, has_credentials) in report.bot_names {
+            let kind = if has_credentials { "person" } else { "bot" };
+            println!("{id}\t{display_name}\t{kind}");
+        }
+        for ids in report.collisions {
+            println!("collision\t{}", ids.join(","));
+        }
+        for (id, display_name, rule) in report.rule_breaking {
+            println!("rule\t{id}\t{display_name}\t{rule}");
+        }
+        return Ok(());
+    }
+
+    // `--migrate-only`: apply pending migrations and the display-name fold
+    // rebuild (`persistence::connect` runs both) and exit, without binding a
     // port or loading any games.
     //
-    // Exists so a deploy can find out whether this build's migrations apply
-    // to the live database *before* it becomes the live server. Migrations
-    // otherwise run as a side effect of startup, which fuses two questions
-    // that want separate answers: "does the schema change work" and "does
+    // Exists so a deploy can find out whether this build's migrations and
+    // fold rebuild apply to the live database *before* it becomes the live
+    // server. Migrations otherwise run as a side effect of startup, which fuses
+    // two questions that want separate answers: "does the schema change work" and "does
     // the new version serve traffic". Fused, a failing migration takes the
     // site down — the old container has already been replaced and the new
     // one exits, restarts, exits. Asked separately, the old version is still
     // running and the deploy can simply stop.
     //
     // Safe to run against a database an older server is still using: SQLite
-    // wraps each migration in a transaction, so this either completes or
-    // leaves nothing behind. `scripts/deploy.sh` stops the server first
-    // anyway, so the old code never sees a half-changed schema.
+    // wraps each migration in a transaction, so a failed one leaves nothing
+    // behind, though those before it, or before a fold collision, stay
+    // applied. `scripts/deliver/deploy.sh` and Turpin stop the server first and
+    // restore the snapshot on failure.
     if std::env::args().any(|arg| arg == "--migrate-only") {
         let pool = server_game::persistence::connect(&database_url).await?;
         let version = server_game::persistence::applied_schema_version(&pool).await?;
         tracing::info!(
             database_url,
             schema_version = version.unwrap_or(0),
-            "migrations applied; exiting (--migrate-only)"
+            "migrations and fold rebuild applied; exiting (--migrate-only)"
         );
         return Ok(());
     }
@@ -91,6 +124,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState::new(&database_url, public_base_url, email_config)
         .await?
         .with_support_mail(support_mail);
+    // A game already under way with an engine seat is played by its bot, which
+    // is started here for the games just loaded (71-06, *The model*) and by
+    // the Game service for every change after.
+    state.resume_bots().await;
     // Turn expiry, move-time reminders and the stall watchdog (#400), and the
     // support-mail poller when configured — everything else this server does
     // lazily stays lazy; see `docs/3.7`.

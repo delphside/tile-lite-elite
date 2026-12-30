@@ -1609,6 +1609,12 @@ button:disabled {
     width: 140px;
 }
 
+.auth-hint {
+    margin: 0;
+    font-size: 0.78rem;
+    color: rgba(35, 25, 15, 0.72);
+}
+
 .auth-checkbox-label {
     display: flex;
     align-items: center;

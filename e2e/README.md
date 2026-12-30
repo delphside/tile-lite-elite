@@ -18,6 +18,8 @@ What each file holds:
 | [`tests/smoke.spec.ts`](tests/smoke.spec.ts) | registering, logging in and out, staying logged in, a password change, a bot game's board, unread chat, the invite-by-name dropdown, cache headers (Caddy targets only) and layout at phone widths |
 | [`tests/ui-state.spec.ts`](tests/ui-state.spec.ts) | the panes follow the selected game, including after **Remove** and **Log out** |
 | [`tests/live.spec.ts`](tests/live.spec.ts) | an accepted invitation is pushed to the inviter |
+| [`tests/add-seat.spec.ts`](tests/add-seat.spec.ts) | the add-seat form on a waiting game adds a seat without reloading the page |
+| [`tests/client-version.spec.ts`](tests/client-version.spec.ts) | the top bar's client and, on a dev build, server versions; a signed-out tab that becomes visible reloading onto a new bundle |
 | [`tests/bundle.spec.ts`](tests/bundle.spec.ts) | an idle tab notices a new bundle after a deploy |
 | [`tests/naming.spec.ts`](tests/naming.spec.ts) | the account-name format, with no browser or server |
 
@@ -51,6 +53,19 @@ The variables it reads:
 | `E2E_PREFIX` | the prefix `e2e-clean.sh` deletes by hand, for example `T-e2e-<run>-` |
 | `E2E_TARGET` | the environment `e2e-clean.sh` cleans, else `PLAYWRIGHT_BASE_URL`, else local |
 
+`client-version.spec.ts` works out which build it has met from `/version.txt`
+([4.4.1](../docs/4.4.1-configuration.md#how-a-tab-learns-there-is-a-new-build)
+says when an image has one):
+
+| case | runs on | skips on |
+| --- | --- | --- |
+| the dev top bar | the local web client (`dx serve`), which has none | a stamped image |
+| the release top bar, and the three becoming-visible cases | a stamped image | the local web client |
+
+An image built by hand without `TILE_LITE_ELITE_BUILD_ID` has no
+`/version.txt`, so the spec takes it for the local web client and the dev case
+fails; the `build` hook and both deploy scripts set the id.
+
 Every run:
 
 - **Projects**: every spec runs in two, `chromium` (Desktop Chrome) and
@@ -83,9 +98,9 @@ account's name says which run made it and what the test called it. Its parts:
 | --- | --- |
 | `T-` | a test account, by convention: a player can take a name of this shape |
 | `e2e` | the suite |
-| `<run>` | the *run ID*, one value for the whole run: a base36 timestamp and four random characters, timestamp first, so sorting names sorts the runs |
-| `<base>` | the account within the run, as the test named it |
-| `<rand>` | five random characters, because both projects run the same specs and `display_name` is unique |
+| `<run>` | the *run ID*, one value for the whole run: a base36 timestamp and two random characters, timestamp first, so sorting names sorts the runs |
+| `<base>` | the account within the run, as the test named it: at most eight characters, so the whole name fits `DISPLAY_NAME_MAX_GRAPHEMES` ([4.4.1](../docs/4.4.1-configuration.md#product-settings-held-in-code)) |
+| `<rand>` | four random characters, because both projects run the same specs and `display_name` is unique |
 
 **The name gives three prefixes**, and
 [`clean-test-accounts.sh`](../scripts/deliver/clean-test-accounts.sh)

@@ -181,6 +181,9 @@ for game in games:
 GAMES_REMOVED=0
 while IFS= read -r gid; do
   [[ -n "$gid" ]] || continue
+  # A game in play is not deleted (ADM-2): end it first. A game already over
+  # refuses the force-end, which is no matter.
+  admin games force-end "$gid" > /dev/null 2>&1 || true
   admin games delete "$gid" > /dev/null 2>&1 && GAMES_REMOVED=$(( GAMES_REMOVED + 1 )) \
     || echo "clean-test-accounts: could not delete game '$gid'" >&2
 done <<< "$GAME_IDS"

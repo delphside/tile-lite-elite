@@ -8,6 +8,16 @@ repository.workspace=true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+# The display-name pipeline (display_name.rs), shared by the server and the
+# admin tool so one function answers what a name may be. The client reads only
+# the settings and the hint, so these tables reach the wasm bundle only if it
+# calls the pipeline. All MIT OR Apache-2.0 and already in the lock.
+# NFC/NFKC (UAX #15):
+unicode-normalization = "0.1"
+# General categories (UAX #44): letters, numbers, format and control characters.
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+# Grapheme clusters (UAX #29), the unit a name's length is counted in.
+unicode-segmentation = "1"
 
 [dev-dependencies]
 serde_json = "1"

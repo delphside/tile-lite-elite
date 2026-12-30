@@ -1,0 +1,46 @@
+[package]
+name = "test-client"
+description = "WP A's drivers (#71): `ExternalLink`, a scripted client over HTTP and the game WebSocket, and a binary that signs in and logs what arrives. Test-only: never built into the image."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# Never published, and never built into the image: the Dockerfile builds
+# `-p server-game -p admin-cli` and the web client.
+publish = false
+
+[lib]
+name = "test_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "test-client"
+path = "src/main.rs"
+
+[dependencies]
+api = { path = "../api" }
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+# `bot`: the client plays with `Bot<ExternalLink>`, the same bot the server
+# runs in-process (71-05, *The interface layer*).
+game-wire = { path = "../game-wire", features = ["bot"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rules-shared = { path = "../rules-shared" }
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+# Native, over TLS for `wss`, as the desktop client already does. The web
+# client's own link is WP B's.
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+axum = "0.8"
+# The server the component tests start in-process (`tests/common`): a
+# dev-dependency, so nothing here reaches the library or the binary.
+engine-core = { path = "../engine-core" }
+server-game = { path = "../server-game" }
+# To run the binary under test and read what it logs.
+tokio = { version = "1", features = ["process", "io-util"] }
+uuid = { version = "1", features = ["v4"] }

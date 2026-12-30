@@ -50,13 +50,13 @@ pub(crate) async fn record_database_size(state: &AppState) {
 ///
 /// Concurrency: two callers racing into this (e.g. two participants both
 /// hitting `GET /games` at once) can't corrupt anything or double-fire a
-/// broadcast — (1) the write lock is held across the *entire* sweep,
-/// including the awaited deletes, exactly like `expire_overdue_turns`
-/// already does, so a second concurrent caller simply waits for the first
-/// sweep to finish rather than running alongside it; (2) every step is
-/// independently idempotent as a second line of defense regardless of
-/// locking — a SQL `delete ... where id = ?` on an already-gone row affects
-/// zero rows, and removing an already-removed key from the map is a no-op.
+/// broadcast — (1) each game is deleted under its own lock (`delete_game`),
+/// so a second caller waits for the first to finish with that game, and a
+/// handler that already holds the game's handle finds it `deleted` and
+/// saves nothing; (2) every step is independently idempotent as a second line
+/// of defense regardless of locking — a SQL `delete ... where id = ?` on an
+/// already-gone row affects zero rows, and removing an already-removed key
+/// from the map is a no-op.
 pub(crate) async fn expire_old_terminal_games(state: &AppState) {
     let now = now_unix_seconds();
     let cutoff = now - COMPLETED_GAME_RETENTION.as_secs() as i64;
@@ -71,12 +71,9 @@ pub(crate) async fn expire_old_terminal_games(state: &AppState) {
         return;
     }
 
-    let mut games = state.games.write().await;
     for game_id in stale_ids {
-        match persistence::delete_game(&state.db, &game_id).await {
+        match delete_game(state, &game_id).await {
             Ok(_) => {
-                games.remove(&game_id);
-                let _ = state.deleted_games.send(game_id.clone());
                 tracing::info!(
                     game_id,
                     retention = %format_duration_days_hours(COMPLETED_GAME_RETENTION.as_secs()),

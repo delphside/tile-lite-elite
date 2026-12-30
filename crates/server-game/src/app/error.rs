@@ -36,6 +36,14 @@ pub(crate) fn current_request_id() -> Option<String> {
     REQUEST_ID.try_with(Clone::clone).ok()
 }
 
+/// Runs `work` as if inside a request, for a test that renders an error by
+/// hand: the refusal's log line carries the request's ID (docs/4.4.7), and a
+/// line written outside a request has none.
+#[cfg(test)]
+pub(crate) async fn within_request<T>(work: impl std::future::Future<Output = T>) -> T {
+    REQUEST_ID.scope(new_request_id(), work).await
+}
+
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// 12 Crockford base32 characters from 60 random bits: short enough to read
@@ -82,6 +90,20 @@ pub struct ApiProblem {
     /// immediately, which is the worst thing to do to a server that just said
     /// it was full.
     retry_after: Option<u32>,
+}
+
+/// Whether a database error is load rather than a fault: the one rule for
+/// answering 503 (`ApiProblem::from_sqlx`) and for retrying a save in place
+/// (`game_service`).
+pub(crate) fn is_transient_database_error(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => true,
+        sqlx::Error::Database(db) => matches!(
+            db.code().as_deref(),
+            Some(code) if code.starts_with('5') || code.starts_with('6')
+        ),
+        _ => false,
+    }
 }
 
 impl ApiProblem {
@@ -162,14 +184,7 @@ impl ApiProblem {
     /// rather than on equality — `517` is `SQLITE_BUSY_SNAPSHOT` and is the
     /// same answer.
     fn is_transient(error: &sqlx::Error) -> bool {
-        match error {
-            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => true,
-            sqlx::Error::Database(db) => matches!(
-                db.code().as_deref(),
-                Some(code) if code.starts_with('5') || code.starts_with('6')
-            ),
-            _ => false,
-        }
+        is_transient_database_error(error)
     }
 
     /// A write that races a check-then-insert. #380 R5.
@@ -219,6 +234,22 @@ impl ApiProblem {
 
     fn status(&self) -> StatusCode {
         StatusCode::from_u16(self.reason.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    /// The body a refusal carries, for a caller that is not a route: the
+    /// in-process link hands it to a bot as the `ErrorDto` a client would read.
+    pub(crate) fn error_dto(&self) -> ApiError {
+        self.body()
+    }
+
+    /// The reason the problem carries.
+    pub(crate) fn reason(&self) -> Reason {
+        self.reason
+    }
+
+    /// Seconds to wait before trying again, where the problem says.
+    pub(crate) fn retry_after_seconds(&self) -> Option<u32> {
+        self.retry_after
     }
 
     fn body(&self) -> ApiError {
@@ -515,8 +546,10 @@ mod database_failures {
     #[tokio::test]
     async fn a_body_that_fails_to_serialise_answers_the_fixed_fallback() {
         let failure = serde_json::from_str::<u8>("not a number").unwrap_err();
-        let response =
-            ApiProblem::new(Reason::GameNotFound, "Game not found").render(|_| Err(failure));
+        let response = within_request(async {
+            ApiProblem::new(Reason::GameNotFound, "Game not found").render(|_| Err(failure))
+        })
+        .await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
             response.headers().get("content-type").unwrap(),

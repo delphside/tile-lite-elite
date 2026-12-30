@@ -26,7 +26,7 @@ export default async function globalSetup() {
     return;
   }
   const stamp = Date.now().toString(36);
-  const rand = Math.random().toString(36).slice(2, 6);
+  const rand = Math.random().toString(36).slice(2, 4);
   process.env[RUN_ID_VAR] = `${stamp}${rand}`;
   console.log(
     `[e2e] run ${process.env[RUN_ID_VAR]} — accounts are ${runPrefixFor(process.env[RUN_ID_VAR]!)}*`,

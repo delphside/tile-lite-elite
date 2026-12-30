@@ -24,9 +24,8 @@ use super::*;
 /// and ascending: one bucket per bound and one for the overflow. A product
 /// setting held in this one module (docs/1.10), listed in 4.4.1's *Product
 /// settings held in code*. The bounds sit at the cost of a read (10 ms), a
-/// write or a hash (50 and 100 ms), a move against one or two engine seats
-/// (250 ms, from the pacing of `ENGINE_TURN_BROADCAST_DELAY`), a few engine
-/// turns (500 ms and 1 s), `ENGINE_TURN_TIMEOUT` (5 s), and beyond every
+/// write or a hash (50 and 100 ms), an engine's search for one move (250 ms),
+/// a few of them (500 ms and 1 s), `ENGINE_TURN_TIMEOUT` (5 s), and beyond every
 /// per-request timeout the server sets (60 s). Moving one is a code change and
 /// a release, and the body carries the bounds so a reader is never told wrong.
 pub(crate) const LATENCY_BOUNDS_MS: [u64; 8] = [10, 50, 100, 250, 500, 1_000, 5_000, 60_000];

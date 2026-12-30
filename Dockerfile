@@ -25,15 +25,36 @@ WORKDIR /workspace
 # has it; the runtime stages copy built output alone.
 COPY rust-toolchain.toml ./
 
-# dioxus-cli version pinned to match crates/ui's `dioxus`/`dioxus-web` deps
-# (0.6.3) — a mismatched dx/wasm-bindgen version is a known source of wasm
-# build failures in this project (see docs/operations.md). wasm-bindgen-cli
-# itself must match the `wasm-bindgen` crate version pinned in Cargo.lock —
-# `dx build` doesn't provision this automatically, so it's installed
-# explicitly rather than left implicit.
+# dioxus-cli must equal the `dioxus` version in Cargo.lock exactly: on a
+# mismatch dx 0.7 logs "dx and dioxus versions are incompatible!" and builds
+# on regardless.
+# wasm-bindgen-cli must equal the `wasm-bindgen` crate in Cargo.lock. A
+# mismatched dx/wasm-bindgen version is a known source of wasm build failures
+# in this project.
+#
+# dx 0.7 also uses esbuild and binaryen's wasm-opt, and by default downloads
+# its own copy of each of these three tools. NO_DOWNLOADS makes it take them
+# from PATH instead, so each is pinned here rather than chosen by dx at build
+# time. The esbuild and binaryen versions are the ones dx 0.7.10 downloads
+# (binaryen by its hard-coded URLs, though its BINARYEN_VERSION const reads
+# 129).
+ARG ESBUILD_VERSION=0.27.3
+ARG BINARYEN_VERSION=127
+ENV NO_DOWNLOADS=1
 RUN rustup target add wasm32-unknown-unknown \
-    && cargo install dioxus-cli --version 0.6.3 --locked \
-    && cargo install wasm-bindgen-cli --version 0.2.103 --locked
+    && cargo install dioxus-cli --version 0.7.10 --locked \
+    && cargo install wasm-bindgen-cli --version 0.2.130 --locked \
+    && case "$(uname -m)" in \
+        x86_64) ESBUILD_ARCH=x64; BINARYEN_ARCH=x86_64 ;; \
+        aarch64) ESBUILD_ARCH=arm64; BINARYEN_ARCH=aarch64 ;; \
+        *) echo "no esbuild/wasm-opt pin for $(uname -m)" >&2; exit 1 ;; \
+       esac \
+    && curl -sSfL "https://registry.npmjs.org/@esbuild/linux-${ESBUILD_ARCH}/-/linux-${ESBUILD_ARCH}-${ESBUILD_VERSION}.tgz" \
+        | tar -xzO package/bin/esbuild > /usr/local/bin/esbuild \
+    && chmod +x /usr/local/bin/esbuild \
+    && curl -sSfL "https://github.com/WebAssembly/binaryen/releases/download/version_${BINARYEN_VERSION}/binaryen-version_${BINARYEN_VERSION}-${BINARYEN_ARCH}-linux.tar.gz" \
+        | tar -xzO "binaryen-version_${BINARYEN_VERSION}/bin/wasm-opt" > /usr/local/bin/wasm-opt \
+    && chmod +x /usr/local/bin/wasm-opt
 
 # .cargo/config.toml sets required wasm32 rustflags
 # (target-feature=+reference-types,+multivalue) that wasm-bindgen needs to
@@ -77,7 +98,10 @@ RUN cargo build --release -p server-game -p admin-cli
 # `RootApp`'s `server_url` in crates/ui/src/app.rs), which is what lets one
 # wasm build work behind the Caddy reverse proxy regardless of the host's
 # actual IP or domain, with no rebuild needed if that changes.
-RUN cd crates/ui && CARGO_INCREMENTAL=0 TILE_LITE_ELITE_API_BASE_URL="" dx build --platform web --release
+# `--package` names the client: without it dx 0.7 canonicalises each
+# `default-members` entry as a literal path, and panics on the glob
+# `crates/*`.
+RUN CARGO_INCREMENTAL=0 TILE_LITE_ELITE_API_BASE_URL="" dx build --package tile-lite-elite-ui --platform web --release
 
 # Identifies the bundle in /srv by the build id, the commit it was built from.
 # An already-running tab fetches this to decide whether reloading would land

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rules_shared::{
     GameState, MoveCandidate, MoveGenerator, Rack, RulesEngine, Score, VariantRules,
     dictionary_by_name,
@@ -31,6 +33,10 @@ pub struct EngineRequest<'a> {
     /// silently misplay any edition other than whatever it was built for.
     pub rules: &'a VariantRules,
     pub time_budget_ms: Option<u64>,
+    /// Set when the turn's time runs out: an engine checks it as it searches
+    /// and returns its best so far (71-06, *How the engine uses the blocking
+    /// pool*).
+    pub stop: &'a AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -76,10 +82,61 @@ fn move_is_avoided_by(
             .any(|cross| avoid(&cross.word))
 }
 
+/// How hard an engine plays: 1 is the weakest, the engine's `max_level` the
+/// strongest. An engine whose `max_level` is 1 has one level (71-06b,
+/// *What the engine gains: levels*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Level(pub u8);
+
+/// Why an engine refused to start at a level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LevelError {
+    OutOfRange { asked: Level, max: Level },
+}
+
+impl std::fmt::Display for LevelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfRange { asked, max } => {
+                write!(f, "level {} is outside 1 to {}", asked.0, max.0)
+            }
+        }
+    }
+}
+
+impl std::error::Error for LevelError {}
+
+/// The check every engine's `start` makes: a level from 1 to `max`.
+pub fn check_level(level: Level, max: Level) -> Result<Level, LevelError> {
+    if level.0 >= 1 && level <= max {
+        Ok(level)
+    } else {
+        Err(LevelError::OutOfRange { asked: level, max })
+    }
+}
+
 pub trait GameEngine: Send + Sync {
     fn metadata(&self) -> &EngineMetadata;
 
+    /// The as-is call, which the server makes in-process. It goes when the
+    /// server's bots play through `start` and `EnginePlayer` (#268).
     fn choose_action(&self, request: EngineRequest<'_>) -> EngineResponse;
+
+    /// The strongest level; 1 means the engine has one level.
+    fn max_level(&self) -> Level;
+
+    /// The level a bot plays at when its listing names none.
+    fn default_level(&self) -> Level;
+
+    /// Called once, when a bot object is made for a seat. Refuses a level
+    /// outside 1 to `max_level`. The player it returns may keep what it
+    /// learns about its game between turns.
+    fn start(&self, level: Level) -> Result<Box<dyn EnginePlayer>, LevelError>;
+}
+
+/// One engine playing one seat at one level.
+pub trait EnginePlayer: Send {
+    fn choose_action(&mut self, request: EngineRequest<'_>) -> EngineResponse;
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +163,7 @@ impl GreedyEngine {
                 // as a deliberate declaration, not a limitation.
                 // Retired editions are included deliberately: the server
                 // refuses to run an engine whose metadata omits a game's
-                // variant (`game_state::maybe_run_engine_turn`), so dropping
+                // variant (`bots::play`, in the server), so dropping
                 // a withdrawn edition from this list would strand any bot
                 // still seated in a game created under it.
                 supported_variants: VariantRules::EDITION_NAMES
@@ -152,6 +209,9 @@ impl GreedyEngine {
         let mut candidate_count = 0;
 
         for candidate in engine.enumerate_legal_moves(request.state, request.rack) {
+            if request.stop.load(Ordering::Relaxed) {
+                break;
+            }
             candidate_count += 1;
             if let Ok(validated) =
                 engine.validate_game_move(request.state, Some(request.rack), &candidate)
@@ -193,35 +253,65 @@ impl GameEngine for GreedyEngine {
         &self.metadata
     }
 
-    fn choose_action(&self, request: EngineRequest<'_>) -> EngineResponse {
-        let (best, candidate_count) = Self::best_move(&request, &|word| {
-            rules_shared::wordlists::is_avoided_by_engines(word)
-        });
+    fn max_level(&self) -> Level {
+        Level(1)
+    }
 
-        match best {
-            Some((candidate, score)) => EngineResponse {
-                action: EngineAction::Place(candidate),
-                diagnostics: EngineDiagnostics {
-                    explanation: Some("selected best legal move by score".to_string()),
-                    candidate_count,
-                    chosen_score: Some(score),
-                },
+    fn default_level(&self) -> Level {
+        Level(1)
+    }
+
+    fn start(&self, level: Level) -> Result<Box<dyn EnginePlayer>, LevelError> {
+        check_level(level, self.max_level())?;
+        Ok(Box::new(GreedyPlayer))
+    }
+
+    fn choose_action(&self, request: EngineRequest<'_>) -> EngineResponse {
+        greedy_choice(request)
+    }
+}
+
+/// The greedy engine in one seat. It remembers nothing between turns.
+struct GreedyPlayer;
+
+impl EnginePlayer for GreedyPlayer {
+    fn choose_action(&mut self, request: EngineRequest<'_>) -> EngineResponse {
+        greedy_choice(request)
+    }
+}
+
+fn greedy_choice(request: EngineRequest<'_>) -> EngineResponse {
+    let (best, candidate_count) = GreedyEngine::best_move(&request, &|word| {
+        rules_shared::wordlists::is_avoided_by_engines(word)
+    });
+
+    match best {
+        Some((candidate, score)) => EngineResponse {
+            action: EngineAction::Place(candidate),
+            diagnostics: EngineDiagnostics {
+                explanation: Some("selected best legal move by score".to_string()),
+                candidate_count,
+                chosen_score: Some(score),
             },
-            None => EngineResponse {
-                action: EngineAction::Pass,
-                diagnostics: EngineDiagnostics {
-                    explanation: Some("no legal move available".to_string()),
-                    candidate_count,
-                    chosen_score: None,
-                },
+        },
+        None => EngineResponse {
+            action: EngineAction::Pass,
+            diagnostics: EngineDiagnostics {
+                explanation: Some("no legal move available".to_string()),
+                candidate_count,
+                chosen_score: None,
             },
-        }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EngineAction, EngineRequest, GameEngine, GreedyEngine};
+    use super::{EngineAction, EngineRequest, GameEngine, GreedyEngine, Level, LevelError};
+    use std::sync::atomic::AtomicBool;
+
+    /// A stop flag that is never set, for requests built in closures.
+    static NEVER: AtomicBool = AtomicBool::new(false);
     use rules_shared::{GERMAN, GameState, Letter, Rack, SOWPODS, VariantRules};
 
     /// A word the engine should decline is declined — including when it is a
@@ -300,6 +390,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &AtomicBool::new(false),
         });
         assert!(
             matches!(response.action, EngineAction::Place(_)),
@@ -335,6 +426,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &NEVER,
         };
 
         let (best, _) = GreedyEngine::best_move(&request(), &|_| false);
@@ -408,6 +500,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &NEVER,
         };
         let engine = RulesEngine {
             rules: &rules,
@@ -466,6 +559,7 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &AtomicBool::new(false),
         });
 
         assert!(matches!(response.action, EngineAction::Place(_)));
@@ -496,8 +590,61 @@ mod tests {
             rack: &rack,
             rules: &rules,
             time_budget_ms: None,
+            stop: &AtomicBool::new(false),
         });
 
+        assert!(matches!(response.action, EngineAction::Place(_)));
+    }
+
+    #[test]
+    fn a_search_asked_to_stop_before_it_starts_considers_nothing_and_passes() {
+        let rules = VariantRules::official();
+        let state = GameState::new(&rules, &*SOWPODS);
+        let mut rack = Rack::default();
+        rack.add_letter(Letter::from('A'));
+        rack.add_letter(Letter::from('T'));
+        let response = GreedyEngine::new().choose_action(EngineRequest {
+            state: &state,
+            seat_number: 0,
+            rack: &rack,
+            rules: &rules,
+            time_budget_ms: None,
+            stop: &AtomicBool::new(true),
+        });
+        assert!(matches!(response.action, EngineAction::Pass));
+        assert_eq!(response.diagnostics.candidate_count, 0);
+    }
+
+    /// An engine's `start` refuses a level of 0 or above its maximum, and one
+    /// with a maximum of 1 starts at level 1 and plays (71-06b, *Levels*).
+    #[test]
+    fn start_refuses_level_zero_and_above_the_maximum_and_a_maximum_of_one_plays_at_one() {
+        let engine = GreedyEngine::new();
+        assert_eq!(engine.max_level(), Level(1), "Greedy has one level");
+        for asked in [Level(0), Level(2), Level(255)] {
+            assert_eq!(
+                engine.start(asked).err(),
+                Some(LevelError::OutOfRange {
+                    asked,
+                    max: Level(1)
+                })
+            );
+        }
+        let mut player = engine.start(Level(1)).expect("level 1 is its top level");
+
+        let rules = VariantRules::official();
+        let state = GameState::new(&rules, &*SOWPODS);
+        let mut rack = Rack::default();
+        rack.add_letter(Letter::from('A'));
+        rack.add_letter(Letter::from('T'));
+        let response = player.choose_action(EngineRequest {
+            state: &state,
+            seat_number: 0,
+            rack: &rack,
+            rules: &rules,
+            time_budget_ms: None,
+            stop: &AtomicBool::new(false),
+        });
         assert!(matches!(response.action, EngineAction::Place(_)));
     }
 }

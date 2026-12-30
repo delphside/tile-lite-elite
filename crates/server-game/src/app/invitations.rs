@@ -2,178 +2,56 @@ use super::*;
 
 // ========== Game Invitation Handlers ==========
 
-/// Records that a game's invitations changed, and tells everyone watching.
+/// Records a seat's invitation in `game_invitations` and sends it: **adding an
+/// invited seat sends its invitation** (71-04, owner, 2026-10-14), so there is
+/// no step between a seat and its invitation.
 ///
-/// **Every write to `game_invitations` must end here.** A seat's invitation
-/// status is rendered as part of the game but stored in its own table, and
-/// `version` — the only freshness signal a client has — lives on the
-/// `GameSession`. So a row written without this leaves every open tab showing
-/// the old seat: not by broadcast, since none is sent, and not by an explicit
-/// refresh either, since `should_apply_update` only takes a version higher
-/// than the one already held. A full page reload is the only thing that
-/// notices, which is how three of these were found — by reloading.
-///
-/// Funnelled rather than repeated because there are seven writers across
-/// three modules and nothing in the type system connects them. Some of them
-/// happen to be safe already — accepting claims a seat, withdrawing releases
-/// one, removing a seat removes it, and each of those bumps `version` on its
-/// own account. That is luck, not design: it holds only while the invitation
-/// change travels with a change to the session, and it is exactly why the two
-/// that did not (sending, declining) went unnoticed until somebody reloaded a
-/// page. **If in doubt, call this. Calling it twice is harmless** — `version`
-/// is a counter and a second identical update is discarded by the client.
-///
-/// The underlying split is a data-model question rather than a coding one,
-/// and is tracked as its own design note.
-pub(crate) async fn announce_invitation_change(
+/// The row carries the ID the seat was added with, keyed by the seat's id, and
+/// is the record of who was asked and when. Where the seat is by name, the
+/// invitee is told by email; by email, the address gets the join link; an open
+/// seat has nobody to tell. A seat that is not `Invited` has nothing to send.
+pub(crate) async fn send_seat_invitation(
     state: &AppState,
     game_id: &str,
-) -> Result<(), ApiProblem> {
-    let dto = {
-        let mut games = state.games.write().await;
-        let Some(game) = games.get_mut(game_id) else {
-            // A game that has gone since the write is not an error worth
-            // failing the caller's action over — there is simply nobody left
-            // to tell.
-            return Ok(());
-        };
-        game.touch();
-        persistence::save_game(&state.db, game)
+    seat: &Seat,
+    inviter_id: &str,
+    inviter_display_name: Option<&str>,
+) -> Result<Option<persistence::InvitationRecord>, ApiProblem> {
+    let Some(invitation_id) = seat.pending_invitation() else {
+        return Ok(None);
+    };
+    let invited_player = match &seat.invitation {
+        Some(Invitation::ByName { player }) => persistence::get_player_by_id(&state.db, &player.0)
             .await
-            .map_err(ApiProblem::from_sqlx)?;
-        game_dto_with_invitation_status(state, game).await?
+            .map_err(ApiProblem::from_sqlx)?,
+        _ => None,
     };
-    let _ = state.events.send(GameEventDto::StateUpdated { game: dto });
-    Ok(())
-}
-
-pub(crate) async fn invite_player_to_game(
-    Path(game_id): Path<String>,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<InvitePlayerRequest>,
-) -> Result<Json<GameInvitationDto>, ApiProblem> {
-    let inviting_player_id = require_session(&state, &headers, "Sign in to invite players").await?;
-
-    let games = state.games.read().await;
-    let game = games
-        .get(&game_id)
-        .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-
-    if !caller_may_manage_game(game, Some(&inviting_player_id)) {
-        return Err(ApiProblem::new(
-            Reason::NotGameCreator,
-            "Only the game's creator can invite players",
-        ));
-    }
-
-    if game.status != api::GameStatus::Waiting {
-        return Err(ApiProblem::new(
-            Reason::GameNotWaiting,
-            "Game must be in waiting state to invite players",
-        ));
-    }
-
-    let seat = game
-        .participants
-        .iter()
-        .find(|p| p.seat_number == request.seat_number)
-        .ok_or_else(|| ApiProblem::new(Reason::UnknownSeat, "No such seat"))?;
-    if seat.kind != api::SeatKind::Human || seat.player_id.is_some() {
-        return Err(ApiProblem::new(
-            Reason::SeatNotInvitable,
-            "That seat is not open to be invited to",
-        ));
-    }
-    if persistence::get_pending_invitation_for_seat(&state.db, &game_id, request.seat_number)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .is_some()
-    {
-        return Err(ApiProblem::new(
-            Reason::SeatInvitationPending,
-            "This seat already has a pending invitation",
-        ));
-    }
-
-    if request.invited_display_name.is_some() && request.invited_email.is_some() {
-        return Err(ApiProblem::new(
-            Reason::InvitationTargetAmbiguous,
-            // **A player, not a User ID** — owner, 2026-09-09. The invitation
-            // flow is about a person you are inviting into a game, and within
-            // the game a person is a player. D48's distinction is credential
-            // versus person: `User ID` where it identifies an account, the
-            // domain word where it means somebody to play against. This message
-            // and the two placeholders beside it were left saying `User` when
-            // the login form was corrected.
-            "An invitation can target a player or an email, not both",
-        ));
-    }
-
-    // `None` means an open/stranger invitation — any logged-in player may
-    // accept it, not just one specific invitee.
-    let invited_player = match &request.invited_display_name {
-        Some(display_name) => Some(
-            persistence::get_player_by_name(&state.db, display_name)
-                .await
-                .map_err(ApiProblem::from_sqlx)?
-                .ok_or_else(|| {
-                    ApiProblem::new(
-                        Reason::PlayerNotFound,
-                        format!("No player named '{display_name}'"),
-                    )
-                })?,
-        ),
-        None => None,
-    };
-    let invited_email = request.invited_email.as_deref();
-
-    let inviting_player = persistence::get_player_by_id(&state.db, &inviting_player_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .ok_or_else(|| {
-            ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired")
-        })?;
-
-    let invitation_id = Uuid::new_v4().to_string();
+    let invited_email = seat.invited_email();
     let record = persistence::create_invitation(
         &state.db,
-        &invitation_id,
-        &game_id,
-        invited_player.as_ref().map(|p| p.id.as_str()),
-        &inviting_player_id,
-        request.seat_number,
+        &invitation_id.0,
+        game_id,
+        invited_player.as_ref().map(|player| player.id.as_str()),
+        inviter_id,
+        seat.id,
         invited_email,
     )
     .await
     .map_err(ApiProblem::from_sqlx)?;
 
-    tracing::info!(
-        game_id,
-        invitation_id,
-        seat_number = request.seat_number,
-        invited_player_id = record.invited_player_id.as_deref(),
-        "invitation created"
-    );
-
-    // `game`/`seat` (borrowed from this guard) aren't needed past this
-    // point — released explicitly rather than held across the email send
-    // below, which talks to an external service and could be much slower
-    // than the local DB awaits this guard was already (pre-existing
-    // pattern) held across.
-    drop(games);
-
-    announce_invitation_change(&state, &game_id).await?;
-
-    // Named and email invitations have a specific address to notify — an
-    // open/stranger invitation has no invitee yet, just an open seat.
-    if let Some(invited_player) = &invited_player {
+    let Some(inviter_display_name) = inviter_display_name else {
+        return Ok(Some(record));
+    };
+    if let Some(invited_player) = &invited_player
+        // A bot's account has no address to tell.
+        && let Some(address) = invited_player.email()
+    {
         crate::email::send_invitation(
             &state.email,
-            &invited_player.email,
+            address,
             Some(invited_player.id.as_str()),
             &invited_player.display_name,
-            &inviting_player.display_name,
+            inviter_display_name,
             &state.public_base_url,
         )
         .await;
@@ -182,23 +60,117 @@ pub(crate) async fn invite_player_to_game(
         crate::email::send_join_invitation(
             &state.email,
             invited_email,
-            &inviting_player.display_name,
+            inviter_display_name,
             &join_url,
         )
         .await;
     }
+    Ok(Some(record))
+}
 
-    Ok(Json(GameInvitationDto {
-        id: record.id,
-        game_id: record.game_id,
-        invited_player_id: record.invited_player_id,
-        inviting_player_id: record.inviting_player_id,
-        seat_number: record.seat_number,
-        status: InvitationStatus::Pending,
-        created_at: record.created_at,
-        responded_at: None,
-        inviting_player_display_name: inviting_player.display_name,
-    }))
+/// Sends the invitation of a seat whose adding is already saved: the creator
+/// has been told by then that the game changed, so a failure here, in reading
+/// the inviter's name or writing the row, is logged and the change stands. The
+/// seat is as it was added, and its link can be sent again.
+pub(crate) async fn send_invitation_of_saved_seat(
+    state: &AppState,
+    game_id: &str,
+    seat: &Seat,
+    inviter_id: &str,
+) {
+    let sent = async {
+        let inviter_display_name = persistence::get_player_by_id(&state.db, inviter_id)
+            .await
+            .map_err(ApiProblem::from_sqlx)?
+            .map(|player| player.display_name);
+        send_seat_invitation(
+            state,
+            game_id,
+            seat,
+            inviter_id,
+            inviter_display_name.as_deref(),
+        )
+        .await
+    };
+    if let Err(problem) = sent.await {
+        tracing::error!(
+            game_id,
+            reason = ?problem.reason(),
+            "a seat's invitation could not be sent after the seat was saved"
+        );
+    }
+}
+
+/// Records an answer to an invitation on its row, once the answer is saved as a
+/// change to the game: the row only records what happened, so a failure is
+/// logged and the change stands.
+pub(crate) async fn record_answer_of_saved_change(
+    state: &AppState,
+    game_id: &str,
+    invitation_id: &str,
+    status: &str,
+    answered_by: Option<&str>,
+) {
+    if let Err(error) =
+        persistence::record_invitation_answer(&state.db, invitation_id, status, answered_by).await
+    {
+        tracing::error!(game_id, %error, "an invitation's record could not be updated after its change was saved");
+    }
+}
+
+/// The row of a seat the creator spent: its pending invitation is cancelled.
+/// The withdrawal is saved by now, so a failure is logged and the change
+/// stands.
+pub(crate) async fn cancel_pending_invitation_of_saved_withdrawal(
+    state: &AppState,
+    game_id: &str,
+    seat: SeatId,
+) {
+    let cancelled = async {
+        if let Some(pending) =
+            persistence::get_pending_invitation_for_seat(&state.db, game_id, seat).await?
+        {
+            persistence::update_invitation_status(&state.db, &pending.id, "cancelled").await?;
+        }
+        Ok::<(), sqlx::Error>(())
+    };
+    if let Err(error) = cancelled.await {
+        tracing::error!(game_id, %error, "an invitation's record could not be updated after its change was saved");
+    }
+}
+
+/// The rows of an aborted game: every invitation still pending is cancelled,
+/// so none is offered to its addressee as one to answer. The abort is saved by
+/// now, so a failure is logged and the change stands.
+pub(crate) async fn cancel_pending_invitations_of_saved_abort(state: &AppState, game_id: &str) {
+    if let Err(error) = persistence::cancel_pending_invitations(&state.db, game_id).await {
+        tracing::error!(game_id, %error, "an invitation's record could not be updated after its change was saved");
+    }
+}
+
+/// The row of a seat its own player gave back: the accepted invitation reads
+/// `rejected`, as a declined seat's does (a deliberate blur between "never said
+/// yes" and "said yes, then withdrew"). Logged and carried on, as
+/// [`cancel_pending_invitation_of_saved_withdrawal`] is.
+pub(crate) async fn reject_accepted_invitation_of_saved_withdrawal(
+    state: &AppState,
+    game_id: &str,
+    seat: SeatId,
+) {
+    let rejected = async {
+        let invitations = persistence::get_invitations_for_game(&state.db, game_id).await?;
+        if let Some(accepted) = invitations
+            .iter()
+            .filter(|invitation| invitation.seat_id == seat && invitation.status == "accepted")
+            .max_by(|a, b| a.created_at.cmp(&b.created_at))
+        {
+            persistence::update_invitation_status(&state.db, &accepted.id, "rejected").await?;
+        }
+        Ok::<(), sqlx::Error>(())
+    };
+    if let Err(error) = rejected.await {
+        tracing::error!(game_id, %error, "an invitation's record could not be updated after its change was saved");
+    }
 }
 
 /// A player's invitations are theirs alone: the caller signs in, and asks for
@@ -249,7 +221,7 @@ async fn invitations_for_player(
                 game_id: inv.game_id,
                 invited_player_id: inv.invited_player_id,
                 inviting_player_id: inv.inviting_player_id,
-                seat_number: inv.seat_number,
+                seat: inv.seat_id.0,
                 status: invitation_status_from_str(&inv.status),
                 created_at: inv.created_at,
                 responded_at: inv.responded_at,
@@ -270,184 +242,273 @@ pub(crate) fn invitation_status_from_str(status: &str) -> InvitationStatus {
     }
 }
 
-/// Unauthenticated: the landing page an emailed join link opens on needs
-/// this before the visitor has necessarily registered or logged in — see
-/// `api::InvitationPreviewDto`'s doc comment for exactly what it does and
-/// doesn't reveal.
+/// What the page behind an invitation's link shows (71-04, *Who may accept*;
+/// INV-8): public, because the page an emailed link opens on is seen before the
+/// visitor has an account. It names the creator, and the seat's game only to
+/// its holder or addressee and while the seat can still be had, and **never who
+/// took a seat**: a seat the visitor cannot have is `spent`, whoever has it. A
+/// visitor signed in as the seat's holder sees `yours` whatever the game's
+/// status, and one signed in as its addressee while the game is waiting. A
+/// `GET` answers nothing: each answer is its own `POST`.
 pub(crate) async fn preview_invitation(
     Path(invitation_id): Path<String>,
     State(state): State<AppState>,
-) -> Result<Json<api::InvitationPreviewDto>, ApiProblem> {
-    let invitation = persistence::get_invitation_by_id(&state.db, &invitation_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .ok_or_else(|| ApiProblem::new(Reason::InvitationNotFound, "Invitation not found"))?;
-    let inviter = persistence::get_player_by_id(&state.db, &invitation.inviting_player_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .ok_or_else(|| ApiProblem::new(Reason::InvitationNotFound, "Invitation not found"))?;
+    headers: HeaderMap,
+) -> Result<Json<api::game::InvitationPreviewDto>, ApiProblem> {
+    use api::game::InvitationPreviewDto as Preview;
 
-    Ok(Json(api::InvitationPreviewDto {
-        inviting_player_display_name: inviter.display_name,
-        status: invitation_status_from_str(&invitation.status),
+    let record = linked_invitation(&state, &invitation_id).await?;
+    let inviter = persistence::get_player_by_id(&state.db, &record.inviting_player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?
+        .ok_or_else(invitation_not_found)?
+        .display_name;
+    let visitor = authenticated_player_id(&state, &headers).await;
+    let game = state
+        .read_saved_game(&record.game_id)
+        .await?
+        .ok_or_else(invitation_not_found)?;
+
+    let seat = game.seat(record.seat_id);
+    if let Some(seat) = seat
+        && visitor.is_some()
+        && seat.holder() == visitor.as_deref()
+    {
+        return Ok(Json(Preview::Yours {
+            game_id: game.id.clone(),
+            seat: seat.id.0,
+        }));
+    }
+
+    Ok(Json(match game.status {
+        api::GameStatus::Aborted => Preview::Aborted { inviter },
+        api::GameStatus::Active | api::GameStatus::Finished => Preview::Started { inviter },
+        api::GameStatus::Waiting => match seat {
+            Some(seat) if is_addressee(seat, visitor.as_deref()) => Preview::Yours {
+                game_id: game.id.clone(),
+                seat: seat.id.0,
+            },
+            Some(seat)
+                if matches!(
+                    seat.state,
+                    SeatState::Invited {
+                        addressee: None,
+                        ..
+                    }
+                ) =>
+            {
+                let (seats_filled, seats_total) = game.seats_filled_and_total();
+                Preview::Open {
+                    inviter,
+                    invited_email: seat.invited_email().map(str::to_string),
+                    game_id: game.id.clone(),
+                    variant: game.variant.clone(),
+                    seats_filled,
+                    seats_total,
+                }
+            }
+            _ => Preview::Spent { inviter },
+        },
     }))
 }
 
-pub(crate) async fn accept_invitation(
+/// Whether the seat is still waiting on the visitor: they are its addressee.
+fn is_addressee(seat: &Seat, visitor: Option<&str>) -> bool {
+    matches!(
+        &seat.state,
+        SeatState::Invited { addressee: Some(addressee), .. }
+            if visitor == Some(addressee.0.as_str())
+    )
+}
+
+/// Accepts by the emailed link, for the signed-in caller (INV-2, INV-3): they
+/// take the seat, in one change. While the game is waiting, the caller already
+/// holding it is a success that changes nothing. Refused in this order: no
+/// session, no such link, an aborted game, a game that has started, a seat the
+/// link cannot give. Never a `GET`.
+pub(crate) async fn accept_invitation_by_link(
     Path(invitation_id): Path<String>,
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<api::GameStateDto>, ApiProblem> {
-    let caller_player_id =
-        require_session(&state, &headers, "Sign in to accept an invitation").await?;
-
-    // Race-safe: for an open invitation, this is where "first to accept
-    // wins" is actually decided (an atomic DB update, not a check-then-act
-    // in application code) — see `claim_invitation`.
-    let record = persistence::claim_invitation(&state.db, &invitation_id, &caller_player_id)
-        .await
-        .map_err(|error| match error {
-            persistence::ClaimInvitationError::NotFound => {
-                ApiProblem::new(Reason::InvitationNotFound, "Invitation not found")
-            }
-            persistence::ClaimInvitationError::NoLongerAvailable => ApiProblem::new(
-                Reason::InvitationUnavailable,
-                "This invitation is no longer available — it may already have been claimed",
-            ),
-            persistence::ClaimInvitationError::NotYourInvitation => ApiProblem::new(
-                Reason::NotYourInvitation,
-                "This invitation was not sent to you",
-            ),
-        })?;
-
-    // Needed to fill in the seat's real display name below — an Open
-    // seat's participant row is created with a generic "Open seat"
-    // placeholder (there's no invitee to name yet), and a Named seat's
-    // already-correct name shouldn't silently diverge from the account
-    // that actually claimed it (e.g. after a display-name change).
-    let claimant = persistence::get_player_by_id(&state.db, &caller_player_id)
-        .await
-        .map_err(ApiProblem::from_sqlx)?
-        .ok_or_else(|| {
-            ApiProblem::new(Reason::SessionExpired, "Session is invalid or has expired")
-        })?;
-
-    let (mut dto, access) = {
-        let mut games = state.games.write().await;
-        let game = games
-            .get_mut(&record.game_id)
-            .ok_or_else(|| ApiProblem::new(Reason::GameNotFound, "Game not found"))?;
-        // Through the method, not inline: `claim_seat` bumps `version`, and
-        // without that the state change reaches no client at all — not by
-        // broadcast, and not by an explicit Refresh either.
-        game.claim_seat(
-            record.seat_number,
-            caller_player_id.clone(),
-            claimant.display_name.clone(),
+) -> Result<Json<api::game::InvitationAcceptedDto>, ApiProblem> {
+    let caller = require_session(&state, &headers, "Sign in to accept an invitation").await?;
+    let record = linked_invitation(&state, &invitation_id).await?;
+    let by = PlayerId(caller.clone());
+    let display_name = callers_name(&state, &caller).await?;
+    let accepted = answer_by_link(
+        &state,
+        &record,
+        SystemMessage::LinkAccepted {
+            seat: record.seat_id,
+            by: by.clone(),
+            display_name,
+        },
+    )
+    .await?;
+    if accepted.applied.event.is_some() {
+        record_answer_of_saved_change(
+            &state,
+            &record.game_id,
+            &invitation_id,
+            "accepted",
+            Some(&caller),
+        )
+        .await;
+        tracing::info!(
+            invitation_id,
+            game_id = %record.game_id,
+            "invitation accepted"
         );
-        let dto = game.to_dto();
-        persistence::save_game(&state.db, game)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        let access = resolve_viewer_access(game, Some(&caller_player_id));
-        (dto, access)
-    };
-    stats::attach_current_ratings(&state.db, &mut dto)
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
+    }
+    let told = accepted.told_to(&state, &Viewer::Account(by)).await?;
+    Ok(Json(api::game::InvitationAcceptedDto {
+        game: game_wire::accepted_to_dto(&told).game,
+        seat: record.seat_id.0,
+    }))
+}
 
+/// Declines by the emailed link, which takes no account and names nobody
+/// (INV-2): the request's headers are not read, so a token changes nothing.
+/// Refused as [`accept_invitation_by_link`] is, the session aside. Never a
+/// `GET`.
+pub(crate) async fn decline_invitation_by_link(
+    Path(invitation_id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiProblem> {
+    let record = linked_invitation(&state, &invitation_id).await?;
+    answer_by_link(
+        &state,
+        &record,
+        SystemMessage::LinkDeclined {
+            seat: record.seat_id,
+        },
+    )
+    .await?;
+    record_answer_of_saved_change(&state, &record.game_id, &invitation_id, "rejected", None).await;
     tracing::info!(
         invitation_id,
         game_id = %record.game_id,
-        seat_number = record.seat_number,
-        player_id = %caller_player_id,
-        "invitation accepted; seat claimed"
+        "invitation declined"
     );
-
-    // Broadcast the unredacted dto — per-connection redaction happens in
-    // `stream_events`, not here (see the identical note in `start_game`).
-    let _ = state
-        .events
-        .send(GameEventDto::StateUpdated { game: dto.clone() });
-    Ok(Json(redact_game_state(dto, &access)))
+    Ok(StatusCode::NO_CONTENT)
 }
 
-pub(crate) async fn reject_invitation(
-    Path(invitation_id): Path<String>,
+fn invitation_not_found() -> ApiProblem {
+    ApiProblem::new(Reason::InvitationNotFound, "Invitation not found")
+}
+
+/// The row behind an emailed link.
+async fn linked_invitation(
+    state: &AppState,
+    invitation_id: &str,
+) -> Result<persistence::InvitationRecord, ApiProblem> {
+    persistence::get_invitation_by_id(&state.db, invitation_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?
+        .ok_or_else(invitation_not_found)
+}
+
+/// Applies an answer by link to the row's game.
+async fn answer_by_link(
+    state: &AppState,
+    record: &persistence::InvitationRecord,
+    answer: SystemMessage,
+) -> Result<Accepted, ApiProblem> {
+    submit_with(state, &record.game_id, |_| {
+        Ok(Submission::new(GameCommand::System(answer)).with_snapshot())
+    })
+    .await
+    .map_err(ApiProblem::from)
+}
+
+/// The seats anybody may take (GAME-10): `Invited` with an `Open` invitation, in
+/// a game still `Waiting`, the caller's own games included, since a seated
+/// player may take one. Each shows the game, the seat's id, who made the game
+/// and how full it is, and nothing of the invitation: the seat is taken with
+/// `InvitationAccepted { seat }`.
+pub(crate) async fn list_open_seats(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiProblem> {
-    let caller_player_id =
-        require_session(&state, &headers, "Sign in to reject an invitation").await?;
-
-    let invitations = persistence::get_invitations_for_player(&state.db, &caller_player_id)
+) -> Result<Json<Vec<api::game::OpenSeatDto>>, ApiProblem> {
+    require_session(&state, &headers, "Sign in to see the open seats").await?;
+    let created = persistence::created_at_by_game(&state.db)
         .await
         .map_err(ApiProblem::from_sqlx)?;
-    let invitation = invitations
-        .iter()
-        .find(|inv| inv.id == invitation_id)
-        .ok_or_else(|| {
-            // Either it doesn't exist, or it's an open invitation with no
-            // single invitee — either way, there's nothing for this caller
-            // to reject.
-            ApiProblem::new(Reason::InvitationNotFound, "Invitation not found")
-        })?;
-    if invitation.status != "pending" {
-        return Err(ApiProblem::new(
-            Reason::InvitationAlreadyAnswered,
-            "This invitation has already been responded to",
-        ));
+
+    // By creator and edition: a rating is one for each edition.
+    let mut creators: HashMap<(String, String), Option<api::game::PlayerRefDto>> = HashMap::new();
+    let mut open: Vec<api::game::OpenSeatDto> = Vec::new();
+    for handle in state.game_handles().await {
+        let Some(game) = read_saved_or_skip(&state, handle).await else {
+            continue;
+        };
+        let (api::GameStatus::Waiting, Some(creator_id)) =
+            (game.status, game.creator_player_id.clone())
+        else {
+            continue;
+        };
+        let seats: Vec<SeatId> = game
+            .seats()
+            .iter()
+            .filter(|seat| seat.is_pending() && seat.invitation == Some(Invitation::Open))
+            .map(|seat| seat.id)
+            .collect();
+        if seats.is_empty() {
+            continue;
+        }
+        let (seats_filled, seats_total) = game.seats_filled_and_total();
+        let (game_id, variant) = (game.id.clone(), game.variant.clone());
+        drop(game);
+
+        let key = (creator_id.clone(), variant.clone());
+        if !creators.contains_key(&key) {
+            let creator = creator_ref(&state, &creator_id, &variant).await?;
+            creators.insert(key.clone(), creator);
+        }
+        let Some(Some(creator)) = creators.get(&key) else {
+            // A creator whose account is gone has nobody to name.
+            continue;
+        };
+        for seat in seats {
+            open.push(api::game::OpenSeatDto {
+                game_id: game_id.clone(),
+                seat: seat.0,
+                creator: creator.clone(),
+                variant: variant.clone(),
+                seats_filled,
+                seats_total,
+                created_at: created.get(&game_id).copied().unwrap_or(0),
+            });
+        }
     }
-
-    persistence::update_invitation_status(&state.db, &invitation_id, "rejected")
-        .await
-        .map_err(ApiProblem::from_sqlx)?;
-
-    announce_invitation_change(&state, &invitation.game_id).await?;
-
-    tracing::info!(invitation_id, player_id = %caller_player_id, "invitation rejected");
-
-    Ok(Json(serde_json::json!({
-        "status": "rejected"
-    })))
+    open.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.game_id.cmp(&b.game_id))
+            .then_with(|| a.seat.cmp(&b.seat))
+    });
+    Ok(Json(open))
 }
 
-#[cfg(test)]
-mod database_failures {
-    use super::*;
-    use crate::app::tests::{create_test_state, test_database_url};
-
-    /// **A database failure here is a server fault, and the status has to say
-    /// so.** Until 2026-09-21 this endpoint answered `400 Database error`, so a
-    /// pool timeout that would clear in two seconds told the caller they had
-    /// made a bad request and that retrying was pointless. #399.
-    ///
-    /// **Closing the pool is the one transient failure a test can cause.**
-    /// `is_transient` classifies `PoolClosed` alongside `PoolTimedOut` and
-    /// SQLite's busy and locked codes, and those need real contention — which
-    /// is why #380's own classification rests on a throwaway measurement
-    /// against a live pool rather than on a unit test. What this asserts is the
-    /// half that matters here: the handler routes through `from_sqlx` at all,
-    /// rather than mapping to a status of its own.
-    #[tokio::test]
-    async fn listing_invitations_answers_503_when_the_pool_is_gone() {
-        let state = create_test_state(&test_database_url()).await;
-        state.db.close().await;
-
-        let problem = invitations_for_player(&state, "any-player")
-            .await
-            .expect_err("a closed pool cannot answer");
-
-        assert_eq!(
-            problem.status_for_test(),
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a closed pool is load, not a bad request: {}",
-            problem.message_for_test()
-        );
-        assert!(
-            !problem.message_for_test().contains("Database"),
-            "the message still names the subsystem: {}",
-            problem.message_for_test()
-        );
-    }
+/// A player as a game names one: the display name now and the rating now, in
+/// the game's edition.
+async fn creator_ref(
+    state: &AppState,
+    player_id: &str,
+    edition: &str,
+) -> Result<Option<api::game::PlayerRefDto>, ApiProblem> {
+    let Some(player) = persistence::get_player_by_id(&state.db, player_id)
+        .await
+        .map_err(ApiProblem::from_sqlx)?
+    else {
+        return Ok(None);
+    };
+    let current_rating = stats::current_player_rating(&state.db, player_id, edition)
+        .await
+        .ok();
+    Ok(Some(api::game::PlayerRefDto {
+        id: player.id,
+        display_name: player.display_name,
+        current_rating,
+    }))
 }

@@ -5,6 +5,7 @@ mod components;
 #[cfg(not(target_arch = "wasm32"))]
 mod config;
 mod edition_label;
+mod game_adapter;
 mod local_storage;
 mod seen_clock;
 mod tile_value;

@@ -2,7 +2,7 @@ use super::*;
 
 /// Whether `caller_player_id` may perform a game-*management* action —
 /// start, reorder, add/remove/invite a seat, force-resign. The creator is
-/// the game's manager; everyone else (including a seated participant) is
+/// the game's manager; everyone else (including a participant) is
 /// not. A game persisted before `creator_player_id` existed (`None`) falls
 /// back to the old, more permissive rule instead of becoming permanently
 /// unmanageable: any claimed-seat owner, or (for an all-engine game, which
@@ -12,36 +12,14 @@ pub(crate) fn caller_may_manage_game(game: &GameSession, caller_player_id: Optio
         Some(creator_id) => caller_player_id == Some(creator_id),
         None => {
             let claimed_owners: Vec<&str> = game
-                .participants
+                .seats()
                 .iter()
-                .filter_map(|participant| participant.player_id.as_deref())
+                .filter_map(|seat| seat.holder())
                 .collect();
             claimed_owners.is_empty()
                 || caller_player_id.is_some_and(|id| claimed_owners.contains(&id))
         }
     }
-}
-
-/// `game.to_dto()`, plus each unclaimed seat's `invitation_status` filled
-/// in — but only when the game is `Waiting`, the only status where an
-/// unclaimed seat (and thus a meaningful status for it) can exist at all;
-/// skipping the extra `game_invitations` fetch otherwise isn't a shortcut,
-/// it's simply unnecessary work (see `attach_invitation_status`'s own doc
-/// comment). Use this instead of a bare `game.to_dto()` in any handler
-/// where a caller might reasonably want to see seat status: viewing a
-/// game, creating one, or any of the seat-management endpoints.
-pub(crate) async fn game_dto_with_invitation_status(
-    state: &AppState,
-    game: &GameSession,
-) -> Result<api::GameStateDto, ApiProblem> {
-    let mut dto = game.to_dto();
-    if dto.status == api::GameStatus::Waiting {
-        let invitations = persistence::get_invitations_for_game(&state.db, &game.id)
-            .await
-            .map_err(ApiProblem::from_sqlx)?;
-        attach_invitation_status(&mut dto.participants, &invitations);
-    }
-    Ok(dto)
 }
 
 /// The raw bearer token from an `Authorization: Bearer <token>` header, if
