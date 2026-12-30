@@ -173,7 +173,8 @@ create table password_reset_tokens (
 --
 -- A `player` row whose account is gone is not copied, here or in the history
 -- below: before 0.4.11, deleting an account left them behind, and DEL-7 says
--- they go with it. Any other row with no account stops the migration.
+-- they go with it. Any other row this file copies that names no account stops
+-- the migration.
 create table player_ratings (
     player_id text not null references players (id) on delete cascade,
     edition text not null,

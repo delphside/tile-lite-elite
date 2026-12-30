@@ -568,7 +568,7 @@ async fn a_row_that_breaks_a_foreign_key_stops_the_migration() {
     assert_eq!(count(&pool, "games").await, 2);
 
     // A rating or a point of a kind nothing writes: only a deleted person's rows
-    // are left out, so any other row with no account still stops it.
+    // are left out, so any other copied row with no account still stops it.
     for sql in [
         "insert into player_ratings (subject_kind, subject_id, rating, games_rated, updated_at)
          values ('team', 'nobody', 1500, 1, 1)",

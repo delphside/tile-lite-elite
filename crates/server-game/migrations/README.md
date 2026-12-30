@@ -54,7 +54,8 @@ in number order. The tables they create are in
   deleting a game does not scan `rating_history`: it is in 0009 itself, as 0009
   is not deployed anywhere yet. It **deletes every game** and what is keyed to one,
   makes an account (no address, no password) for each engine that has ratings or rating history,
-  and keys ratings by account and edition. It stops, leaving the database at
+  and keys ratings by account and edition. It leaves out the ratings and history
+  of a player whose account is gone. It stops, leaving the database at
   0008, naming the account, for a player already holding a bot's name
   (`<engine> (bot)`), for a trigger or a view, or for a foreign key that a copy
   breaks. `0008_game_events.sql` is not edited: 0009 rebuilds the table it made.
