@@ -1488,8 +1488,22 @@ async fn a_decline_by_link_takes_no_account_and_names_nobody() {
     let alice = register_player(build_router(state.clone()), "Alice").await;
     let carol = register_player(build_router(state.clone()), "Carol").await;
 
-    // With no token, a valid one and a made-up one: the same answer.
-    for token in [None, Some(carol.session_token.as_str()), Some("made-up")] {
+    let dave = register_player(build_router(state.clone()), "Dave").await;
+    let expired = sqlx::query("update sessions set expires_at = 1 where player_id = ?1")
+        .bind(&dave.player_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+
+    // With no token, a valid one, an expired one and a made-up one: the same
+    // answer.
+    for token in [
+        None,
+        Some(carol.session_token.as_str()),
+        Some(dave.session_token.as_str()),
+        Some("made-up"),
+    ] {
         let (game_id, seat_of_link, link) = game_with_a_link(&state, &alice.session_token).await;
         let before = version_of(&state, &game_id).await;
         let rows = log_rows(&state, &game_id).await.len();
@@ -1518,6 +1532,7 @@ async fn a_decline_by_link_takes_no_account_and_names_nobody() {
         assert_eq!(kind, "invitation_declined");
         assert_eq!(actor, &None, "{token:?}");
         assert!(!payload.contains(&carol.player_id) && !payload.contains("@"));
+        assert!(!payload.contains(&dave.player_id));
         let row = row_of(&state, &link).await;
         assert_eq!(row.status, "rejected");
         assert_eq!(row.invited_player_id, None);
@@ -2043,6 +2058,43 @@ async fn the_preview_tells_an_addressee_that_the_game_was_aborted() {
             inviter: "Alice".to_string()
         }
     );
+}
+
+/// 71-04, *An invitation to an aborted game says the game was aborted*: so do
+/// the page and both answers of an emailed link, unanswered at the abort or
+/// declined before it, to a visitor signed in or not.
+#[tokio::test]
+async fn an_emailed_link_to_an_aborted_game_says_so_on_its_page_and_to_both_answers() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let (a, c) = (&alice.session_token, Some(carol.session_token.as_str()));
+
+    for declined_first in [false, true] {
+        let (game_id, _, link) = game_with_a_link(&state, a).await;
+        if declined_first {
+            let declined = decline_link(&state, None, &link).await;
+            assert_eq!(declined.status(), StatusCode::NO_CONTENT);
+        }
+        accepted(send(&state, a, &game_id, M::CallOff).await).await;
+
+        for visitor in [None, c] {
+            assert_eq!(
+                read_json::<Preview>(preview(&state, visitor, &link).await).await,
+                Preview::Aborted {
+                    inviter: "Alice".to_string()
+                },
+                "declined first: {declined_first}"
+            );
+        }
+        let answers = [
+            accept_link(&state, c, &link).await,
+            decline_link(&state, None, &link).await,
+        ];
+        for answer in answers {
+            refused(answer, 400, Reason::GameAborted).await;
+        }
+    }
 }
 
 /// Once the seat is withdrawn, by its player or by the creator, the account

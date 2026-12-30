@@ -18,6 +18,7 @@ use api::{CreateGameRequest, CreateSeatRequest, SeatClaim, SeatKind};
 use axum::http::Method;
 
 struct Three {
+    state: AppState,
     app: Router,
     game_id: String,
     alice: api::PlayerSessionDto,
@@ -33,7 +34,7 @@ const CAROL_SEAT: u32 = 2;
 /// name: every seat is as listed, `Waiting`, with the two invitations unanswered.
 async fn invited_game() -> Three {
     let state = create_test_state(&test_database_url()).await;
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let alice = register_player(app.clone(), "Alice").await;
     let bob = register_player(app.clone(), "Bob").await;
     let carol = register_player(app.clone(), "Carol").await;
@@ -70,6 +71,7 @@ async fn invited_game() -> Three {
     )
     .await;
     Three {
+        state,
         app,
         game_id: created.id,
         alice,
@@ -265,6 +267,57 @@ async fn a_seat_departed_from_a_game_in_play_keeps_it_listed_until_the_player_hi
     assert_eq!(
         game.relationships().await,
         [Some(YourTurn), None, Some(Participant)]
+    );
+}
+
+/// DEL-5: a timeout keeps the game listed too. Bob, not the creator, is the one
+/// who times out, so nothing but his own seat can list it to him.
+#[tokio::test]
+async fn a_seat_that_timed_out_keeps_its_game_listed_until_the_player_hides_it() {
+    let game = invited_game().await.accepted().await;
+    accepted(send_start(game.app.clone(), &game.alice.session_token, &game.game_id).await).await;
+    accepted(
+        send_pass(
+            game.app.clone(),
+            &game.alice.session_token,
+            &game.game_id,
+            0,
+        )
+        .await,
+    )
+    .await;
+    game.state
+        .lock_game(&game.game_id)
+        .await
+        .expect("the game exists")
+        .turn_started_at = now_unix_seconds() - 60 * 60 * 24 * 365;
+    expire_overdue_turns(&game.state).await;
+    let departed = {
+        let read = game.state.read_game(&game.game_id).await.unwrap();
+        read.seats()[1].has_left()
+    };
+    assert!(departed, "Bob timed out");
+
+    // Two seats still play, and it is Carol's turn.
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), Some(Participant), Some(YourTurn)]
+    );
+
+    accepted(
+        send_hide(
+            game.app.clone(),
+            &game.bob.session_token,
+            &game.game_id,
+            Some(BOB_SEAT),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(
+        game.relationships().await,
+        [Some(Participant), None, Some(YourTurn)]
     );
 }
 
