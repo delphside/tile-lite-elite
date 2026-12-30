@@ -2057,6 +2057,43 @@ async fn the_preview_tells_an_addressee_that_the_game_was_aborted() {
     );
 }
 
+/// 71-04, *An invitation to an aborted game says the game was aborted*: so do
+/// the page and both answers of an emailed link, unanswered at the abort or
+/// declined before it, to a visitor signed in or not.
+#[tokio::test]
+async fn an_emailed_link_to_an_aborted_game_says_so_on_its_page_and_to_both_answers() {
+    let state = create_test_state(&test_database_url()).await;
+    let alice = register_player(build_router(state.clone()), "Alice").await;
+    let carol = register_player(build_router(state.clone()), "Carol").await;
+    let (a, c) = (&alice.session_token, Some(carol.session_token.as_str()));
+
+    for declined_first in [false, true] {
+        let (game_id, _, link) = game_with_a_link(&state, a).await;
+        if declined_first {
+            let declined = decline_link(&state, None, &link).await;
+            assert_eq!(declined.status(), StatusCode::NO_CONTENT);
+        }
+        accepted(send(&state, a, &game_id, M::Abort).await).await;
+
+        for visitor in [None, c] {
+            assert_eq!(
+                read_json::<Preview>(preview(&state, visitor, &link).await).await,
+                Preview::Aborted {
+                    inviter: "Alice".to_string()
+                },
+                "declined first: {declined_first}"
+            );
+        }
+        let answers = [
+            accept_link(&state, c, &link).await,
+            decline_link(&state, None, &link).await,
+        ];
+        for answer in answers {
+            refused(answer, 400, Reason::GameAborted).await;
+        }
+    }
+}
+
 /// Once the seat is withdrawn, by its player or by the creator, the account
 /// that accepted by its link is answered as anybody else is (INV-8).
 #[tokio::test]

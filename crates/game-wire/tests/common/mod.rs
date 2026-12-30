@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine_core::{
     EngineAction, EngineMetadata, EnginePlayer, EngineRequest, EngineResponse, GameEngine,
@@ -22,6 +22,8 @@ pub type Answer = Result<Accepted, SubmitError>;
 pub struct ScriptedLink {
     pub updates: mpsc::UnboundedReceiver<GameUpdate>,
     pub sent: Arc<Mutex<Vec<GameMessage>>>,
+    /// When each submission arrived.
+    pub sent_at: Arc<Mutex<Vec<Instant>>>,
     pub answers: Arc<Mutex<Vec<Answer>>>,
 }
 
@@ -35,6 +37,7 @@ impl GameLink for ScriptedLink {
         _game_id: GameId,
         message: GameMessage,
     ) -> Result<Accepted, SubmitError> {
+        self.sent_at.lock().unwrap().push(Instant::now());
         self.sent.lock().unwrap().push(message);
         let mut answers = self.answers.lock().unwrap();
         if answers.is_empty() {
@@ -96,6 +99,7 @@ pub fn opening(on_turn: u8, status: GameStatus) -> GameView {
 pub struct Harness {
     pub updates: mpsc::UnboundedSender<GameUpdate>,
     pub sent: Arc<Mutex<Vec<GameMessage>>>,
+    pub sent_at: Arc<Mutex<Vec<Instant>>>,
     pub bot: tokio::task::JoinHandle<()>,
 }
 
@@ -117,9 +121,11 @@ pub fn start(answers: Vec<Answer>) -> Harness {
 pub fn start_with(answers: Vec<Answer>, engine: &dyn GameEngine, limit: SearchLimit) -> Harness {
     let (updates, receiver) = mpsc::unbounded_channel();
     let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent_at = Arc::new(Mutex::new(Vec::new()));
     let link = ScriptedLink {
         updates: receiver,
         sent: sent.clone(),
+        sent_at: sent_at.clone(),
         answers: Arc::new(Mutex::new(answers)),
     };
     let seat = SeatRef {
@@ -130,6 +136,7 @@ pub fn start_with(answers: Vec<Answer>, engine: &dyn GameEngine, limit: SearchLi
     Harness {
         updates,
         sent,
+        sent_at,
         bot: tokio::spawn(bot.run()),
     }
 }

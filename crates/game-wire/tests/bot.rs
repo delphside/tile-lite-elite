@@ -34,13 +34,11 @@ async fn a_bot_plays_its_own_seat_by_number_on_its_turn_and_ends_with_the_game()
     );
 }
 
+/// G6: the retry waits as long as the refusal asks.
 #[tokio::test]
 async fn a_failed_save_is_sent_once_more_and_then_left_to_the_time_limit() {
-    let busy = || -> Answer {
-        Err(SubmitError::NotSaved {
-            retry_after: Duration::from_millis(1),
-        })
-    };
+    let retry_after = Duration::from_millis(50);
+    let busy = || -> Answer { Err(SubmitError::NotSaved { retry_after }) };
     let h = start(vec![busy(), busy(), busy()]);
     h.updates
         .send(update(opening(1, GameStatus::Active)))
@@ -53,6 +51,9 @@ async fn a_failed_save_is_sent_once_more_and_then_left_to_the_time_limit() {
     let sent = h.sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 2, "the move and one retry: {sent:?}");
     assert_eq!(sent[0], sent[1], "the retry is the same move");
+    let sent_at = h.sent_at.lock().unwrap().clone();
+    let waited = sent_at[1].duration_since(sent_at[0]);
+    assert!(waited >= retry_after, "the retry came after {waited:?}");
 }
 
 #[tokio::test]
@@ -69,6 +70,7 @@ fn a_level_the_engine_does_not_have_is_refused_when_the_bot_is_made() {
     let link = ScriptedLink {
         updates: receiver,
         sent: Arc::default(),
+        sent_at: Arc::default(),
         answers: Arc::default(),
     };
     let seat = SeatRef {

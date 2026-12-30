@@ -166,6 +166,38 @@ fn the_creator_without_a_seat_and_an_outsider_see_no_rack_and_only_the_creator_t
     assert_eq!(alice.creator, id(CAROL));
 }
 
+/// A chat's author is named to those who may read the chat, and to nobody else.
+/// Dave chatted while invited and then declined, so once the game has started
+/// only the chat mentions him.
+#[test]
+fn a_chats_author_is_named_only_to_those_who_may_read_the_chat() {
+    let daves = Seat::invited(Invitation::ByName { player: id(DAVE) }, DAVE.to_string());
+    let mut game = session(vec![seat_of(ALICE), seat_of(BOB), daves], CAROL);
+    let seat = game.seats()[2].id;
+    let body = "sorry, not today".to_string();
+    for (who, message) in [
+        (DAVE, GameMessage::ChatPosted { body }),
+        (DAVE, GameMessage::InvitationDeclined { seat }),
+        (CAROL, GameMessage::Start),
+    ] {
+        game.apply(GameCommand::sent_by(id(who), message), 1000)
+            .expect("the message is applied");
+    }
+
+    for (viewer, reads) in [
+        (Some(id(ALICE)), true),
+        (Some(id(CAROL)), true),
+        (Some(id(DAVE)), false),
+        (Some(id(ERIN)), false),
+        (None, false),
+    ] {
+        let view = game.view_for(viewer.as_ref(), &lookup()).unwrap();
+        assert_eq!(view.messages.len(), usize::from(reads), "{viewer:?}");
+        let named = view.players.iter().any(|player| player.id == id(DAVE));
+        assert_eq!(named, reads, "Dave named to {viewer:?}");
+    }
+}
+
 #[test]
 fn a_view_has_no_bag_only_its_count_and_follows_the_game() {
     let game = started(vec![seat_of(ALICE), seat_of(BOB)], ALICE);
